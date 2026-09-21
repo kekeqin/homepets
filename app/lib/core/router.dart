@@ -28,85 +28,102 @@ final routerRefreshProvider = Provider<_RouterRefreshNotifier>((ref) {
   return notifier;
 });
 
+const appBootstrapPath = '/bootstrap';
+const appLoginPath = '/login';
+
+const _entitlementAllowedRoutes = {
+  '/paywall',
+  '/subscription/loading',
+  '/profile',
+  '/profile/legal/privacy',
+  '/profile/legal/terms',
+  '/support',
+  '/account/delete',
+};
+
+/// Resolves the next route from auth + subscription state.
+///
+/// Login is only returned after auth has finished and the user is signed out.
+String? resolveAppRedirect({
+  required AuthState authState,
+  required SubscriptionState subscriptionState,
+  required String location,
+  required Uri uri,
+}) {
+  if (!authState.isInitialized) {
+    return location == appBootstrapPath ? null : appBootstrapPath;
+  }
+
+  if (!authState.isAuthenticated) {
+    return location == appLoginPath ? null : appLoginPath;
+  }
+
+  String blockingPaywallRedirect(String returnRoute) {
+    final reason = Uri.encodeComponent(
+      subscriptionState.status?.reason ??
+          subscriptionState.lastEntitlementReason ??
+          'trial_expired',
+    );
+    return '/paywall?mode=blocking&reason=$reason&return=${Uri.encodeComponent(returnRoute)}';
+  }
+
+  if (location == appBootstrapPath || location == appLoginPath) {
+    if (!subscriptionState.isInitialized) {
+      return '/subscription/loading?return=${Uri.encodeComponent('/home')}';
+    }
+    if (subscriptionState.shouldBlockCoreAccess && !authState.viewOnly) {
+      return blockingPaywallRedirect('/home');
+    }
+    return '/home';
+  }
+
+  if (location == '/subscription/loading' && subscriptionState.isInitialized) {
+    final returnRoute = uri.queryParameters['return']?.trim().isNotEmpty == true
+        ? uri.queryParameters['return']!
+        : '/home';
+    if (subscriptionState.shouldBlockCoreAccess && !authState.viewOnly) {
+      return blockingPaywallRedirect(returnRoute);
+    }
+    return returnRoute;
+  }
+
+  if (!subscriptionState.isInitialized &&
+      !_entitlementAllowedRoutes.contains(location)) {
+    return '/subscription/loading?return=${Uri.encodeComponent(uri.toString())}';
+  }
+
+  if (subscriptionState.shouldBlockCoreAccess &&
+      !authState.viewOnly &&
+      !_entitlementAllowedRoutes.contains(location)) {
+    return blockingPaywallRedirect(uri.toString());
+  }
+
+  return null;
+}
+
 final routerProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = ref.watch(routerRefreshProvider);
 
   return GoRouter(
-    initialLocation: '/login',
+    initialLocation: appBootstrapPath,
     refreshListenable: refreshNotifier,
     redirect: (context, state) {
-      final authState = ref.read(authProvider);
-      if (!authState.isInitialized) {
-        return null;
-      }
-
-      final isLoggedIn = authState.isAuthenticated;
-      final location = state.matchedLocation;
-      final subscriptionState = ref.read(subscriptionProvider);
-      const authRoutes = {'/login'};
-      const entitlementAllowedRoutes = {
-        '/paywall',
-        '/subscription/loading',
-        '/profile',
-        '/profile/legal/privacy',
-        '/profile/legal/terms',
-        '/support',
-        '/account/delete',
-      };
-      String blockingPaywallRedirect(String returnRoute) {
-        final reason = Uri.encodeComponent(
-          subscriptionState.status?.reason ??
-              subscriptionState.lastEntitlementReason ??
-              'trial_expired',
-        );
-        return '/paywall?mode=blocking&reason=$reason&return=${Uri.encodeComponent(returnRoute)}';
-      }
-
-      if (isLoggedIn && authRoutes.contains(location)) {
-        if (!subscriptionState.isInitialized) {
-          return '/subscription/loading?return=${Uri.encodeComponent('/home')}';
-        }
-        if (subscriptionState.shouldBlockCoreAccess && !authState.viewOnly) {
-          return blockingPaywallRedirect('/home');
-        }
-        return '/home';
-      }
-
-      if (!isLoggedIn && !authRoutes.contains(location)) {
-        return '/login';
-      }
-
-      if (isLoggedIn &&
-          location == '/subscription/loading' &&
-          subscriptionState.isInitialized) {
-        final returnRoute =
-            state.uri.queryParameters['return']?.trim().isNotEmpty == true
-            ? state.uri.queryParameters['return']!
-            : '/home';
-        if (subscriptionState.shouldBlockCoreAccess && !authState.viewOnly) {
-          return blockingPaywallRedirect(returnRoute);
-        }
-        return returnRoute;
-      }
-
-      if (isLoggedIn &&
-          !subscriptionState.isInitialized &&
-          !entitlementAllowedRoutes.contains(location)) {
-        return '/subscription/loading?return=${Uri.encodeComponent(state.uri.toString())}';
-      }
-
-      if (isLoggedIn &&
-          subscriptionState.shouldBlockCoreAccess &&
-          !authState.viewOnly &&
-          !entitlementAllowedRoutes.contains(location) &&
-          !authRoutes.contains(location)) {
-        return blockingPaywallRedirect(state.uri.toString());
-      }
-
-      return null;
+      return resolveAppRedirect(
+        authState: ref.read(authProvider),
+        subscriptionState: ref.read(subscriptionProvider),
+        location: state.matchedLocation,
+        uri: state.uri,
+      );
     },
     routes: [
-      GoRoute(path: '/login', builder: (context, state) => const LoginScreen()),
+      GoRoute(
+        path: appBootstrapPath,
+        builder: (context, state) => const AppBootstrapScreen(),
+      ),
+      GoRoute(
+        path: appLoginPath,
+        builder: (context, state) => const LoginScreen(),
+      ),
       ShellRoute(
         builder: (context, state, child) => MainShell(child: child),
         routes: [
@@ -212,6 +229,18 @@ class MainShell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(backgroundColor: const Color(0xFFFDF6E3), body: child);
+  }
+}
+
+/// Neutral hold screen while local auth is restored. Not a login page.
+class AppBootstrapScreen extends StatelessWidget {
+  const AppBootstrapScreen({super.key});
+
+  static const screenKey = Key('app_bootstrap_screen');
+
+  @override
+  Widget build(BuildContext context) {
+    return const Scaffold(key: screenKey, backgroundColor: Color(0xFFFDF6E3));
   }
 }
 

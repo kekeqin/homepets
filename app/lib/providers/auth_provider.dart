@@ -130,6 +130,15 @@ class AuthNotifier extends StateNotifier<AuthState> {
       return;
     }
 
+    // Local credential is still valid — enter the app before network restore.
+    state = state.copyWith(
+      isAuthenticated: true,
+      isLoading: false,
+      isInitialized: true,
+      error: null,
+      viewOnly: false,
+    );
+
     try {
       await _authService.refreshAccessTokenIfNeeded();
       if (!_isAuthRequestActive(requestVersion)) {
@@ -160,13 +169,6 @@ class AuthNotifier extends StateNotifier<AuthState> {
         await _forceUnauthenticated();
         return;
       }
-
-      state = state.copyWith(
-        isAuthenticated: true,
-        isLoading: false,
-        isInitialized: true,
-        error: null,
-      );
     }
   }
 
