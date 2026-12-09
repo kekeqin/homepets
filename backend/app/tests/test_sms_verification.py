@@ -1,11 +1,16 @@
 import json
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
+from app.core.config import settings
 from app.services import sms_verification
 from app.services.sms_verification import AliyunSmsVerificationClient, MockSmsVerificationClient
 
 
-def test_mock_sms_verification_prints_and_accepts_generated_code(capsys) -> None:
+def test_mock_sms_verification_prints_and_accepts_generated_code(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     client = MockSmsVerificationClient(
         valid_seconds=300,
         now=lambda: datetime(2026, 6, 4, tzinfo=UTC),
@@ -39,8 +44,8 @@ def test_mock_sms_verification_rejects_expired_code() -> None:
     assert client.check_code("13800000001", "135790") is False
 
 
-def test_sms_client_factory_uses_mock_when_enabled(monkeypatch) -> None:
-    monkeypatch.setattr(sms_verification.settings, "SMS_VERIFICATION_MOCK_ENABLED", True)
+def test_sms_client_factory_uses_mock_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "SMS_VERIFICATION_MOCK_ENABLED", True)
 
     client = sms_verification.get_sms_verification_client()
 
@@ -92,7 +97,7 @@ class _CapturingAliyunSmsVerificationClient(AliyunSmsVerificationClient):
     action: str | None = None
     business_params: dict[str, str] | None = None
 
-    def _request(self, action: str, business_params: dict[str, str]) -> dict:
+    def _request(self, action: str, business_params: dict[str, str]) -> dict[str, str]:
         self.action = action
         self.business_params = business_params
         return {"Code": "OK"}

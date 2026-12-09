@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import Settings
 
@@ -64,3 +65,10 @@ def test_apple_sign_in_client_ids_empty_string_means_unconfigured(
     settings = Settings(_env_file=None)
 
     assert settings.apple_sign_in_client_ids == []
+
+
+@pytest.mark.parametrize("secret", ["", "   ", "change-me", "dev-secret-key-change-in-production"])
+def test_production_configuration_rejects_example_signing_keys(secret: str) -> None:
+    with pytest.raises(ValidationError, match="SECRET_KEY"):
+        Settings(_env_file=None, DEBUG=False, SECRET_KEY=secret)
+    assert Settings(_env_file=None, DEBUG=True, SECRET_KEY=secret).DEBUG

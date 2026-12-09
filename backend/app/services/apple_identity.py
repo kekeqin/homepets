@@ -1,11 +1,13 @@
 import hashlib
 import json
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from jose import JWTError, jwt
@@ -25,6 +27,13 @@ class AppleIdentity:
     subject: str
     email: str | None = None
     email_verified: bool = False
+    audience: str = ""
+    issued_at: int = 0
+
+    @property
+    def recent(self) -> bool:
+        """Require a fresh Apple credential for sensitive account operations."""
+        return -30 <= datetime.now(UTC).timestamp() - self.issued_at <= 300
 
 
 class AppleIdentityVerificationError(Exception):
@@ -151,6 +160,8 @@ class AppleIdentityVerifier:
         email = claims.get("email")
         return AppleIdentity(
             subject=subject,
+            audience=audience,
+            issued_at=claims["iat"] if isinstance(claims.get("iat"), int) else 0,
             email=email if isinstance(email, str) and email else None,
             email_verified=_truthy_claim(claims.get("email_verified")),
         )
@@ -166,3 +177,47 @@ def _truthy_claim(value: Any) -> bool:
 
 def get_apple_identity_verifier() -> AppleIdentityVerifierProtocol:
     return AppleIdentityVerifier.from_settings(settings)
+
+
+def _apple_token_request(path: str, fields: dict[str, str]) -> bytes:
+    request = Request(f"{APPLE_ISSUER}/auth/{path}", data=urlencode(fields).encode("ascii"))
+    with urlopen(request, timeout=settings.APPLE_SIGN_IN_TIMEOUT_SECONDS) as response:
+        return bytes(response.read())
+
+
+def revoke_apple_authorization(
+    code: str | None, identity: AppleIdentity, verifier: AppleIdentityVerifierProtocol
+) -> bool:
+    """Exchange the fresh code, bind the returned token to this account, then revoke."""
+    secret = settings.APPLE_SIGN_IN_CLIENT_SECRET
+    if not code or not secret:
+        return False
+    credentials = {"client_id": identity.audience, "client_secret": secret}
+    try:
+        tokens = json.loads(
+            _apple_token_request(
+                "token",
+                {
+                    **credentials,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                },
+            )
+        )
+        if not isinstance(tokens, dict) or not isinstance(tokens.get("id_token"), str):
+            return False
+        redeemed = verifier.verify(tokens["id_token"])
+        if redeemed.subject != identity.subject or redeemed.audience != identity.audience:
+            return False
+        for kind in ("refresh_token", "access_token"):
+            token = tokens.get(kind)
+            if isinstance(token, str) and token:
+                _apple_token_request(
+                    "revoke", {**credentials, "token": token, "token_type_hint": kind}
+                )
+                return True
+    except (OSError, ValueError, AppleIdentityVerificationError) as exc:
+        logging.getLogger(__name__).warning(
+            "Apple token revocation unavailable (%s)", type(exc).__name__
+        )
+    return False

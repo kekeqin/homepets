@@ -22,6 +22,12 @@ class AppleLoginRequest(BaseModel):
     full_name: str | None = Field(default=None, min_length=1, max_length=100)
 
 
+class AccountDeletionRequest(BaseModel):
+    public_id: str = Field(min_length=6, max_length=6)
+    sms_code: str | None = Field(default=None, pattern=r"^\d{4,8}$")
+    apple: AppleLoginRequest | None = None
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
@@ -30,6 +36,7 @@ class TokenResponse(BaseModel):
 
 class UserResponse(BaseModel):
     id: int
+    purchase_identity: str | None = None
     public_id: str
     phone: str | None
     nickname: str

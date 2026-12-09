@@ -1,4 +1,7 @@
+from collections.abc import Sequence
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import update
 from sqlmodel import Session, col, select
 
 from app.core.dependencies import (
@@ -17,25 +20,47 @@ from app.schemas.family import (
     MemberPetSelection,
     MemberResponse,
 )
+from app.services.account_deletion import erase_pets
+from app.services.family_capacity import has_family_capacity
 from app.services.pet_service import VALID_SELECTABLE_PET_TYPES, create_member_pet
 from app.services.user_public_id import allocate_public_id
 
 router = APIRouter(prefix="/api/families", tags=["families"])
 
 
-def _get_member_pet(db: Session, member_id: int) -> Pet | None:
+def _lock_family_member(db: Session, family_id: int, member_id: int) -> User:
+    """Serialize pet selection and removal for this membership in one transaction."""
+    member: User | None = db.execute(
+        update(User)
+        .where(col(User.id) == member_id, col(User.family_id) == family_id)
+        .values(points=User.points)
+        .returning(User)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if member is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
+    return member
+
+
+def _get_member_pet(db: Session, member: User) -> Pet | None:
     return db.exec(
-        select(Pet).where(Pet.owner_id == member_id).order_by(Pet.created_at.desc())
+        select(Pet)
+        .where(Pet.owner_id == member.id, Pet.family_id == member.family_id)
+        .order_by(col(Pet.created_at).desc(), col(Pet.id).desc())
     ).first()
 
 
-def _get_latest_member_pets(db: Session, members: list[User]) -> dict[int, Pet]:
+def _get_latest_member_pets(
+    db: Session, family_id: int | None, members: Sequence[User]
+) -> dict[int, Pet]:
     member_ids = [member.id for member in members if member.id is not None]
     if not member_ids:
         return {}
 
     pets = db.exec(
-        select(Pet).where(col(Pet.owner_id).in_(member_ids)).order_by(Pet.created_at.desc())
+        select(Pet)
+        .where(Pet.family_id == family_id, col(Pet.owner_id).in_(member_ids))
+        .order_by(col(Pet.created_at).desc(), col(Pet.id).desc())
     ).all()
     latest_pets: dict[int, Pet] = {}
     for pet in pets:
@@ -57,12 +82,12 @@ def _build_member_response(member: User, pet: Pet | None) -> MemberResponse:
 
 
 def _build_single_member_response(member: User, db: Session) -> MemberResponse:
-    return _build_member_response(member, _get_member_pet(db, member.id or 0))
+    return _build_member_response(member, _get_member_pet(db, member))
 
 
 def _build_family_response(family: Family, db: Session) -> FamilyResponse:
     members = db.exec(select(User).where(User.family_id == family.id)).all()
-    latest_pets = _get_latest_member_pets(db, members)
+    latest_pets = _get_latest_member_pets(db, family.id, members)
     return FamilyResponse(
         id=family.id,
         name=family.name,
@@ -152,6 +177,8 @@ def add_member(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
 
     pet_selection = _validate_member_pet_selection(body)
+    if not has_family_capacity(db, family_id, "members"):
+        raise HTTPException(status_code=409, detail="当前家庭最多支持 8 位成员")
     member = User(
         nickname=body.nickname,
         role="child",
@@ -191,9 +218,7 @@ def set_member_pet(
     if family.owner_id != admin.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
 
-    member = db.get(User, member_id)
-    if not member or member.family_id != family_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
+    member = _lock_family_member(db, family_id, member_id)
 
     pet_type = body.pet_type.strip().lower()
     pet_name = body.name.strip()
@@ -208,7 +233,7 @@ def set_member_pet(
             detail="宠物名称不能为空",
         )
 
-    existing_pet = _get_member_pet(db, member_id)
+    existing_pet = _get_member_pet(db, member)
     if existing_pet is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该成员已经拥有宠物")
 
@@ -231,7 +256,7 @@ def list_members(
     if current_user.family_id != family_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看此家庭")
     members = db.exec(select(User).where(User.family_id == family_id)).all()
-    latest_pets = _get_latest_member_pets(db, members)
+    latest_pets = _get_latest_member_pets(db, family_id, members)
     return [_build_member_response(member, latest_pets.get(member.id or 0)) for member in members]
 
 
@@ -248,16 +273,13 @@ def delete_member(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
     if family.owner_id != admin.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
-    member = db.get(User, member_id)
-    if not member or member.family_id != family_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
+    member = _lock_family_member(db, family_id, member_id)
     if member.id == admin.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能删除自己")
 
-    pets = db.exec(select(Pet).where(Pet.owner_id == member.id)).all()
-    for pet in pets:
-        db.delete(pet)
+    erase_pets(db, (col(Pet.owner_id) == member_id) & (col(Pet.family_id) == family_id))
     member.family_id = None
+    member.points = 0
     db.add(member)
     db.commit()
 

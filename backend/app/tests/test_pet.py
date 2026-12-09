@@ -1,3 +1,5 @@
+from typing import Any
+
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
@@ -34,7 +36,7 @@ def _auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _get_pets(client: TestClient, token: str, family_id: int) -> list[dict]:
+def _get_pets(client: TestClient, token: str, family_id: int) -> list[dict[str, Any]]:
     response = client.get(f"/api/families/{family_id}/pets", headers=_auth_header(token))
     return list(response.json())
 
@@ -46,14 +48,14 @@ def _assign_pet(
     member_id: int,
     pet_type: str = "cat",
     name: str = "Mimi",
-) -> dict:
+) -> dict[str, Any]:
     response = client.put(
         f"/api/families/{family_id}/members/{member_id}/pet",
         json={"pet_type": pet_type, "name": name},
         headers=_auth_header(token),
     )
     assert response.status_code == 200
-    return response.json()
+    return dict(response.json())
 
 
 def test_add_member_no_longer_auto_creates_pet(client: TestClient, db: Session) -> None:

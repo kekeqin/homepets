@@ -30,6 +30,7 @@ class TaskListItemResponse(TaskResponse):
 
 class CompletionSubmit(BaseModel):
     member_id: int | None = None
+    submission_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class CompletionResponse(BaseModel):

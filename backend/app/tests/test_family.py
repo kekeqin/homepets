@@ -1,8 +1,18 @@
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from typing import Any
+
+import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlalchemy import Engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.models.family import Family
+from app.models.pet import Pet
 from app.models.user import User
+from app.tests import conftest
 
 
 def _create_admin(db: Session, phone: str = "13800000001") -> User:
@@ -29,11 +39,11 @@ def _auth_header(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _get_me(client: TestClient, token: str) -> dict:
-    return client.get("/api/auth/me", headers=_auth_header(token)).json()
+def _get_me(client: TestClient, token: str) -> dict[str, Any]:
+    return dict(client.get("/api/auth/me", headers=_auth_header(token)).json())
 
 
-def _list_pets(client: TestClient, token: str, family_id: int) -> list[dict]:
+def _list_pets(client: TestClient, token: str, family_id: int) -> list[dict[str, Any]]:
     response = client.get(f"/api/families/{family_id}/pets", headers=_auth_header(token))
     return list(response.json())
 
@@ -209,3 +219,115 @@ def test_delete_member_removes_bound_pet_from_family_pets(
 
     assert response.status_code == 204
     assert all(pet["owner_id"] != member_id for pet in _list_pets(client, token, family_id))
+
+
+def test_member_with_previous_family_pet_can_adopt_and_keep_histories_separate(
+    client: TestClient, db: Session
+) -> None:
+    _create_admin(db)
+    token = _login(client)
+    family = _get_me(client, token)["family_id"]
+    member = _create_admin(db, "13800000002")
+    old_family = Family(name="原来的家庭", owner_id=member.account_id)
+    db.add(old_family)
+    db.flush()
+    assert old_family.id is not None
+    old_pet = Pet(name="小橘", owner_id=member.account_id, family_id=old_family.id)
+    member.family_id = family
+    member.points = 15
+    db.add_all([old_pet, member])
+    db.commit()
+    headers = _auth_header(token)
+    members_url = f"/api/families/{family}/members"
+    for records in (
+        client.get(members_url, headers=headers).json(),
+        client.get(f"/api/families/{family}", headers=headers).json()["members"],
+    ):
+        row = next(row for row in records if row["id"] == member.id)
+        assert row["pet_id"] is None
+        assert row["needs_pet_selection"]
+    chosen = client.put(
+        f"{members_url}/{member.id}/pet",
+        headers=headers,
+        json={"pet_type": "rabbit", "name": "新伙伴"},
+    )
+    assert chosen.status_code == 200
+    assert chosen.json()["pet_type"] == "rabbit"
+    assert client.delete(f"{members_url}/{member.id}", headers=headers).status_code == 204
+    mid, pid = member.account_id, old_pet.id
+    db.expire_all()
+    assert db.get(Pet, pid) is not None
+    remaining = db.exec(select(Pet).where(Pet.owner_id == mid)).all()
+    assert [pet.name for pet in remaining] == ["小橘"]
+    db.refresh(member)
+    assert member.family_id is None
+    assert member.points == 0
+
+
+@pytest.fixture
+def concurrent_family_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+    original_engine = conftest.test_engine
+    engine = original_engine
+    if engine.url.database in (None, ":memory:"):
+        engine = create_engine(f"sqlite:///{tmp_path / 'choose_pet.db'}")
+        SQLModel.metadata.create_all(engine)
+        monkeypatch.setattr(conftest, "test_engine", engine)
+    try:
+        yield engine
+    finally:
+        if engine is not original_engine:
+            engine.dispose()
+
+
+def test_parallel_pet_selections_create_one_pet(
+    client: TestClient, concurrent_family_engine: Engine
+) -> None:
+    with Session(concurrent_family_engine) as db:
+        _create_admin(db)
+    token = _login(client)
+    family = _get_me(client, token)["family_id"]
+    headers = _auth_header(token)
+    members_url = f"/api/families/{family}/members"
+    member = client.post(members_url, headers=headers, json={"nickname": "小禾"}).json()["id"]
+
+    def choose(i: int) -> int:
+        return client.put(
+            f"{members_url}/{member}/pet",
+            headers=headers,
+            json={"pet_type": "rabbit", "name": f"兔子{i}"},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(choose, range(6)))
+    assert sorted(results) == [200] + [409] * 5
+    assert len(_list_pets(client, token, family)) == 1
+
+
+@pytest.mark.parametrize(("resource", "cap"), [("members", 8), ("tasks", 12)])
+def test_parallel_additions_share_final_slot(
+    client: TestClient, concurrent_family_engine: Engine, resource: str, cap: int
+) -> None:
+    with Session(concurrent_family_engine) as db:
+        _create_admin(db)
+    token = _login(client)
+    family = _get_me(client, token)["family_id"]
+    headers = _auth_header(token)
+    url = f"/api/families/{family}/{resource}"
+    body = {"nickname": "儿童档案"} if resource == "members" else {"title": "打扫房间"}
+    used = len(client.get(url, headers=headers).json())
+    for _ in range(cap - 1 - used):
+        client.post(url, headers=headers, json=body).raise_for_status()
+    barrier = Barrier(3)
+
+    def add(_: int) -> int:
+        barrier.wait(timeout=5)
+        return client.post(url, headers=headers, json=body).status_code
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert sorted(pool.map(add, range(3))) == [201, 409, 409]
+    rows = client.get(url, headers=headers).json()
+    assert len(rows) == cap
+    removable = next(row for row in rows if row.get("role") != "admin")
+    delete_url = url if resource == "members" else "/api/tasks"
+    client.delete(f"{delete_url}/{removable['id']}", headers=headers).raise_for_status()
+    assert client.post(url, headers=headers, json=body).status_code == 201

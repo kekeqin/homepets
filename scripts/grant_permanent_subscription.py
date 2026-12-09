@@ -14,6 +14,8 @@ Usage (inside container):
   python /path/to/grant_permanent_subscription.py --user-id 42 --dry-run
 """
 
+# ruff: noqa: E402
+# Backend imports below require bootstrapping the path for standalone invocation.
 from __future__ import annotations
 
 import argparse
@@ -64,7 +66,8 @@ from app.models.user import User
 from app.services.subscription_service import (
     build_subscription_status,
     ensure_subscription_for_user,
-    revenuecat_app_user_id_for,
+    existing_subscription,
+    owned_family_id,
 )
 
 ADMIN_PROVIDER = "admin"
@@ -130,17 +133,6 @@ def load_user(db: Session, *, user_id: int | None, public_id: str | None) -> Use
     return user
 
 
-def _find_existing_subscription(db: Session, user: User) -> Subscription | None:
-    if user.family_id is not None:
-        statement = select(Subscription).where(Subscription.family_id == user.family_id)
-    else:
-        statement = select(Subscription).where(
-            Subscription.user_id == user.id,
-            Subscription.family_id.is_(None),  # type: ignore[union-attr]
-        )
-    return db.exec(statement).first()
-
-
 def _print_user(user: User) -> None:
     print("---- user ----")
     print(f"  users.id     : {user.id}")
@@ -153,7 +145,7 @@ def _print_user(user: User) -> None:
 def grant_permanent(db: Session, user: User, *, dry_run: bool) -> Subscription | None:
     """Ensure subscription row exists and mark it as permanent premium."""
     current_time = now_utc()
-    existing = _find_existing_subscription(db, user)
+    existing = existing_subscription(db, user)
 
     _print_user(user)
 
@@ -161,7 +153,7 @@ def grant_permanent(db: Session, user: User, *, dry_run: bool) -> Subscription |
         print("---- dry-run plan ----")
         if existing is None:
             print("  would create subscription row, then set permanent premium")
-            print(f"  scope: {'family' if user.family_id is not None else 'user'}")
+            print(f"  scope: {'family' if owned_family_id(db, user) is not None else 'user'}")
         else:
             print(f"  existing subscription id: {existing.id}")
             print(f"  status: {existing.status} -> subscribed_active")
@@ -190,7 +182,6 @@ def grant_permanent(db: Session, user: User, *, dry_run: bool) -> Subscription |
     subscription.provider = ADMIN_PROVIDER
     subscription.product_id = ADMIN_PRODUCT_ID
     subscription.entitlement_id = settings.REVENUECAT_ENTITLEMENT_ID
-    subscription.revenuecat_app_user_id = revenuecat_app_user_id_for(user)
     subscription.last_verified_at = current_time
     subscription.updated_at = current_time
 

@@ -4,32 +4,21 @@ from typing import Any
 from urllib import error, parse, request
 
 from fastapi import HTTPException, status
-from sqlmodel import Session, select
+from sqlalchemy import update
+from sqlmodel import Session, col, select
 
 from app.core.config import settings
+from app.models.family import Family
 from app.models.subscription import Subscription
 from app.models.user import User
-from app.schemas.subscription import SubscriptionStatusResponse, SubscriptionSyncRequest
+from app.schemas.subscription import SubscriptionStatusResponse
 
-ACCESS_ALLOWED_STATUSES = {
-    "trial_active",
-    "trial_expiring",
-    "subscribed_active",
-    "subscription_grace_period",
-    "offline_cached_active",
-}
-PAYWALL_REQUIRED_STATUSES = {
-    "trial_expired_unsubscribed",
-    "subscription_expired",
-    "offline_unverified_or_expired",
-    "blocked",
-}
 REVENUECAT_PURCHASE_EVENTS = {
     "INITIAL_PURCHASE",
     "RENEWAL",
     "UNCANCELLATION",
     "PRODUCT_CHANGE",
-    "TRANSFER",
+    "NON_RENEWING_PURCHASE",
 }
 REVENUECAT_BLOCKING_EVENTS = {"EXPIRATION", "CANCELLATION"}
 
@@ -46,40 +35,54 @@ def as_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-def revenuecat_app_user_id_for(user: User) -> str:
-    """Return the stable RevenueCat app user id used by Flutter and webhooks."""
-    return f"family_{user.family_id}" if user.family_id is not None else f"user_{user.id}"
+def owned_family_id(db: Session, user: User) -> int | None:
+    """Only the purchasing family owner inherits the legacy personal entitlement."""
+    family = db.get(Family, user.family_id) if user.family_id is not None else None
+    return family.id if family and family.owner_id == user.id else None
+
+
+def existing_subscription(db: Session, user: User) -> Subscription | None:
+    """Preserve an existing personal purchase identity when a family is created later."""
+    personal = db.exec(select(Subscription).where(Subscription.user_id == user.account_id)).first()
+    if personal is not None:
+        return personal
+    family_id = owned_family_id(db, user)
+    if family_id is None:
+        return None
+    return db.exec(select(Subscription).where(Subscription.family_id == family_id)).first()
 
 
 def ensure_subscription_for_user(db: Session, user: User) -> Subscription:
-    """Create or return the family/user entitlement record for a PickStarPet user."""
-    if user.family_id is not None:
-        statement = select(Subscription).where(Subscription.family_id == user.family_id)
-    else:
-        statement = select(Subscription).where(
-            Subscription.user_id == user.id,
-            Subscription.family_id.is_(None),  # type: ignore[union-attr]
-        )
-    subscription = db.exec(statement).first()
+    """Create or return the purchasing account's stable entitlement record."""
+    subscription = existing_subscription(db, user)
     if subscription is not None:
-        expected_app_user_id = revenuecat_app_user_id_for(user)
-        if subscription.revenuecat_app_user_id != expected_app_user_id:
-            subscription.revenuecat_app_user_id = expected_app_user_id
-            subscription.updated_at = now_utc()
-            db.add(subscription)
-            db.commit()
-            db.refresh(subscription)
         return subscription
-
+    current_user: User | None = db.execute(
+        update(User)
+        .where(col(User.id) == user.account_id)
+        .values(points=User.points)
+        .returning(User)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="账号已注销，请重新登录"
+        )
+    subscription = existing_subscription(db, current_user)
+    if subscription is not None:
+        return subscription
+    family_id = owned_family_id(db, current_user)
     started_at = now_utc()
     subscription = Subscription(
-        user_id=user.id if user.family_id is None else None,
-        family_id=user.family_id,
+        user_id=current_user.account_id if family_id is None else None,
+        family_id=family_id,
         trial_started_at=started_at,
         trial_ends_at=started_at + timedelta(days=7),
         status="trial_active",
         entitlement_id=settings.REVENUECAT_ENTITLEMENT_ID,
-        revenuecat_app_user_id=revenuecat_app_user_id_for(user),
+        revenuecat_app_user_id=f"family_{family_id}"
+        if family_id is not None
+        else f"user_{current_user.account_id}",
         last_verified_at=started_at,
     )
     db.add(subscription)
@@ -126,10 +129,6 @@ def trial_days_remaining(subscription: Subscription, *, at: datetime | None = No
     return max(1, (remaining.days + (1 if remaining.seconds or remaining.microseconds else 0)))
 
 
-def access_allowed_for(status_value: str) -> bool:
-    return status_value in ACCESS_ALLOWED_STATUSES
-
-
 def reason_for(status_value: str) -> str | None:
     return {
         "trial_expired_unsubscribed": "trial_expired",
@@ -145,7 +144,7 @@ def build_subscription_status(
     at: datetime | None = None,
 ) -> SubscriptionStatusResponse:
     computed_status = calculate_status(subscription, at=at)
-    access_allowed = access_allowed_for(computed_status)
+    access_allowed = computed_status != "blocked"
     return SubscriptionStatusResponse(
         status=computed_status,
         access_allowed=access_allowed,
@@ -154,15 +153,19 @@ def build_subscription_status(
         scope="family" if subscription.family_id is not None else "user",
         family_id=subscription.family_id,
         user_id=subscription.user_id,
-        trial_started_at=subscription.trial_started_at,
-        trial_ends_at=subscription.trial_ends_at,
+        trial_started_at=as_utc(subscription.trial_started_at),
+        trial_ends_at=as_utc(subscription.trial_ends_at),
         trial_days_remaining=trial_days_remaining(subscription, at=at),
         is_premium_active=computed_status in {"subscribed_active", "subscription_grace_period"},
         entitlement_id=subscription.entitlement_id,
         product_id=subscription.product_id,
-        subscription_expires_at=subscription.expires_at,
+        subscription_expires_at=as_utc(subscription.expires_at)
+        if subscription.expires_at
+        else None,
         will_renew=subscription.will_renew,
-        last_verified_at=subscription.last_verified_at,
+        last_verified_at=as_utc(subscription.last_verified_at)
+        if subscription.last_verified_at
+        else None,
         revenuecat_app_user_id=subscription.revenuecat_app_user_id,
     )
 
@@ -172,60 +175,70 @@ def sync_subscription_from_customer_payload(
     payload: dict[str, Any] | None,
 ) -> None:
     """Update a subscription from a RevenueCat-style current entitlement payload."""
-    current_time = now_utc()
-    entitlement = _extract_entitlement(payload, subscription.entitlement_id)
-    subscription.last_verified_at = current_time
-    subscription.updated_at = current_time
-
-    if entitlement is None:
-        subscription.status = calculate_status(subscription, at=current_time)
+    if subscription.provider == "admin" or subscription.status == "blocked" or payload is None:
         return
-
-    expires_at = _parse_datetime(
-        entitlement.get("expires_date")
-        or entitlement.get("expires_at")
-        or entitlement.get("expiration_at_ms")
-        or entitlement.get("expires_date_ms")
-    )
-    subscription.expires_at = expires_at
-    subscription.product_id = _string_or_none(
-        entitlement.get("product_identifier") or entitlement.get("product_id")
-    )
-    subscription.will_renew = bool(
-        entitlement.get("will_renew")
-        or entitlement.get("unsubscribe_detected_at") is None
-        and entitlement.get("billing_issues_detected_at") is None
-    )
-    subscription.status = (
-        "subscribed_active"
-        if expires_at is None or as_utc(expires_at) > current_time
-        else "subscription_expired"
-    )
-
-
-def sync_subscription_from_client_entitlement(
-    subscription: Subscription,
-    entitlement: SubscriptionSyncRequest,
-) -> None:
-    """Update a subscription from an active entitlement already verified by the app SDK."""
     current_time = now_utc()
+    subscriber = payload.get("subscriber", payload)
+    if not isinstance(subscriber, dict) or not isinstance(subscriber.get("entitlements"), dict):
+        raise HTTPException(502, "商店返回的会员信息不完整，请稍后重试")
+    entitlement = _extract_entitlement(subscriber["entitlements"], subscription.entitlement_id)
+    if entitlement is None:
+        if subscription.status in {"subscribed_active", "subscription_grace_period"}:
+            subscription.status = "subscription_expired"
+        subscription.will_renew = False
+    else:
+        expiry_fields = ("expires_date", "expires_at", "expiration_at_ms", "expires_date_ms")
+        expiry_key = next((field for field in expiry_fields if field in entitlement), None)
+        product = _string_or_none(
+            entitlement.get("product_identifier") or entitlement.get("product_id")
+        )
+        if expiry_key is None or not product:
+            raise HTTPException(502, "商店尚未返回完整的会员期限，请稍后重试")
+        raw_expiry = entitlement[expiry_key]
+        expires_at = _parse_datetime(raw_expiry)
+        if raw_expiry is not None and expires_at is None:
+            raise HTTPException(502, "无法确认商店会员的到期时间，请稍后重试")
+        plans = subscriber.get("subscriptions") or {}
+        plan = plans.get(product) if isinstance(plans, dict) else None
+        if not isinstance(plan, dict):
+            plan = {}
+        grace = _parse_datetime(plan.get("grace_period_expires_date"))
+        status_value = "subscribed_active"
+        if expires_at is not None and expires_at <= current_time:
+            if grace is not None and grace > current_time:
+                expires_at = grace
+                status_value = "subscription_grace_period"
+            else:
+                status_value = "subscription_expired"
+        will_renew = entitlement.get("will_renew")
+        subscription.will_renew = (
+            expires_at is not None
+            and status_value != "subscription_expired"
+            and (
+                will_renew
+                if isinstance(will_renew, bool)
+                else not any(
+                    details.get(field)
+                    for details in (entitlement, plan)
+                    for field in ("unsubscribe_detected_at", "billing_issues_detected_at")
+                )
+            )
+        )
+        subscription.expires_at = expires_at
+        subscription.product_id = product
+        subscription.status = status_value
     subscription.last_verified_at = current_time
     subscription.updated_at = current_time
 
-    if entitlement.entitlement_id:
-        subscription.entitlement_id = entitlement.entitlement_id
-    subscription.expires_at = (
-        as_utc(entitlement.subscription_expires_at)
-        if entitlement.subscription_expires_at is not None
-        else None
+
+def lock_subscription(db: Session, subscription: Subscription) -> None:
+    """Refresh a store record under a write lock before reconciling its entitlements."""
+    db.execute(
+        update(Subscription)
+        .where(col(Subscription.id) == subscription.id)
+        .values(updated_at=Subscription.updated_at)
     )
-    subscription.product_id = entitlement.product_id
-    subscription.will_renew = entitlement.will_renew
-    subscription.status = (
-        "subscribed_active"
-        if subscription.expires_at is None or as_utc(subscription.expires_at) > current_time
-        else "subscription_expired"
-    )
+    db.refresh(subscription)
 
 
 def fetch_revenuecat_customer_info(app_user_id: str) -> dict[str, Any] | None:
@@ -268,66 +281,120 @@ def apply_revenuecat_event(
     """Apply one RevenueCat webhook event and return whether it changed state."""
     event_payload = payload.get("event")
     event: dict[str, Any] = dict(event_payload) if isinstance(event_payload, dict) else payload
-    event_id = _string_or_none(
-        event.get("id")
-        or event.get("event_id")
-        or event.get("transaction_id")
-        or event.get("original_transaction_id")
+    kind = str(event.get("type", ""))
+    supported = (
+        REVENUECAT_PURCHASE_EVENTS | REVENUECAT_BLOCKING_EVENTS | {"TRANSFER", "BILLING_ISSUE"}
     )
-    app_user_id = _string_or_none(event.get("app_user_id") or event.get("original_app_user_id"))
-    aliases = event.get("aliases")
-    if app_user_id is None and isinstance(aliases, list) and aliases:
-        app_user_id = _string_or_none(aliases[0])
-    if app_user_id is None:
+    if kind not in supported:
         return None, False
+    identities: set[str] = set()
+    for key in (
+        ("transferred_from", "transferred_to")
+        if kind == "TRANSFER"
+        else ("app_user_id", "original_app_user_id", "aliases")
+    ):
+        value = event.get(key)
+        identities.update(
+            v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str) and v
+        )
+    matches = db.exec(
+        select(Subscription)
+        .where(col(Subscription.revenuecat_app_user_id).in_(identities))
+        .order_by(col(Subscription.id))
+    ).all()
+    if kind != "TRANSFER" and len(matches) > 1:
+        by_identity = {record.revenuecat_app_user_id: record for record in matches}
+        # Aliases are lookup hints. A purchase updates only the identified local owner.
+        owner = by_identity.get(str(event.get("app_user_id"))) or by_identity.get(
+            str(event.get("original_app_user_id"))
+        )
+        if owner is None:
+            return None, False
+        matches = [owner]
+    event_id = _string_or_none(event.get("id") or event.get("event_id"))
+    changed = False
+    for sub in matches:
+        lock_subscription(db, sub)
+        if (
+            sub.provider == "admin"
+            or sub.status == "blocked"
+            or (event_id and sub.last_event_id == event_id)
+        ):
+            continue
+        entitlements = event.get("entitlement_ids")
+        if (
+            kind != "TRANSFER"
+            and isinstance(entitlements, list)
+            and sub.entitlement_id not in entitlements
+        ):
+            continue
+        snapshot = fetch_revenuecat_customer_info(sub.revenuecat_app_user_id)
+        if snapshot is not None:
+            sync_subscription_from_customer_payload(sub, snapshot)
+        elif kind == "TRANSFER":
+            raise HTTPException(503, "需要配置商店订阅查询以核对购买账号")
+        elif not _apply_dated_event(sub, event, kind):
+            continue
+        sub.last_event_id = event_id
+        db.add(sub)
+        changed = True
+    if changed:
+        db.commit()
+    return (matches[0] if matches else None), changed
 
-    subscription = db.exec(
-        select(Subscription).where(Subscription.revenuecat_app_user_id == app_user_id)
-    ).first()
-    if subscription is None:
-        return None, False
-    if event_id is not None and subscription.last_event_id == event_id:
-        return subscription, False
 
-    event_type = _string_or_none(event.get("type")) or ""
+def _apply_dated_event(sub: Subscription, event: dict[str, Any], kind: str) -> bool:
+    """Handle dated single-owner notifications when the subscriber API is unavailable."""
     current_time = now_utc()
-    subscription.original_app_user_id = _string_or_none(event.get("original_app_user_id"))
-    subscription.product_id = _string_or_none(
-        event.get("product_id") or event.get("product_identifier")
-    )
-    subscription.expires_at = _parse_datetime(
+    stamp = _parse_datetime(event.get("event_timestamp_ms"))
+    if (
+        stamp
+        and sub.last_event_id
+        and sub.last_verified_at
+        and stamp < as_utc(sub.last_verified_at)
+    ):
+        return False
+    expires = _parse_datetime(
         event.get("expiration_at_ms")
         or event.get("expiration_date_ms")
         or event.get("expires_date_ms")
         or event.get("expires_at")
         or event.get("expiration_date")
     )
-    subscription.will_renew = bool(event.get("will_renew") or event.get("auto_resume_at_ms"))
-    subscription.last_verified_at = current_time
-    subscription.updated_at = current_time
-    subscription.last_event_id = event_id
-
-    if event_type in REVENUECAT_PURCHASE_EVENTS:
-        subscription.status = "subscribed_active"
-    elif event_type == "BILLING_ISSUE":
-        subscription.status = "subscription_grace_period"
-    elif event_type in REVENUECAT_BLOCKING_EVENTS:
-        subscription.status = (
-            "subscription_expired"
-            if subscription.expires_at is None or as_utc(subscription.expires_at) <= current_time
-            else "subscribed_active"
-        )
-    else:
-        subscription.status = calculate_status(subscription, at=current_time)
-
-    db.add(subscription)
-    db.commit()
-    db.refresh(subscription)
-    return subscription, True
+    if expires is None:
+        return False
+    product = _string_or_none(event.get("product_id") or event.get("product_identifier"))
+    if sub.product_id and product != sub.product_id and kind in REVENUECAT_BLOCKING_EVENTS:
+        return False
+    if kind == "BILLING_ISSUE":
+        grace = _parse_datetime(event.get("grace_period_expiration_at_ms"))
+        if grace and grace > expires:
+            expires = grace
+    sub.status = (
+        "subscription_expired"
+        if expires <= current_time
+        else "subscription_grace_period"
+        if kind == "BILLING_ISSUE"
+        else "subscribed_active"
+    )
+    sub.expires_at = expires
+    sub.product_id = product or sub.product_id
+    sub.original_app_user_id = (
+        _string_or_none(event.get("original_app_user_id")) or sub.original_app_user_id
+    )
+    sub.will_renew = (
+        kind in REVENUECAT_PURCHASE_EVENTS
+        and kind != "NON_RENEWING_PURCHASE"
+        and event.get("will_renew", True) is True
+        and expires > current_time
+    )
+    sub.last_verified_at = stamp or current_time
+    sub.updated_at = current_time
+    return True
 
 
 def require_subscription_access(db: Session, current_user: User) -> Subscription:
-    """Raise 402 unless the current user has trial or subscription access."""
+    """Keep family and personal core features accessible unless the account is blocked."""
     subscription = ensure_subscription_for_user(db, current_user)
     entitlement = build_subscription_status(subscription)
     if entitlement.access_allowed:
@@ -337,7 +404,7 @@ def require_subscription_access(db: Session, current_user: User) -> Subscription
         status_code=status.HTTP_402_PAYMENT_REQUIRED,
         detail={
             "code": "ENTITLEMENT_REQUIRED",
-            "message": "试用期已结束，请订阅后继续使用。",
+            "message": "账号访问受限，请联系客服。",
             "reason": entitlement.reason,
             "trial_ends_at": entitlement.trial_ends_at.isoformat()
             if entitlement.trial_ends_at
@@ -347,27 +414,17 @@ def require_subscription_access(db: Session, current_user: User) -> Subscription
 
 
 def _extract_entitlement(
-    payload: dict[str, Any] | None,
-    entitlement_id: str,
+    entitlements: dict[str, Any], entitlement_id: str
 ) -> dict[str, Any] | None:
-    if payload is None:
-        return None
-    entitlements = payload.get("entitlements")
-    if isinstance(entitlements, dict):
-        active = entitlements.get("active")
-        if isinstance(active, dict) and isinstance(active.get(entitlement_id), dict):
-            return dict(active[entitlement_id])
-        entitlement = entitlements.get(entitlement_id)
-        if isinstance(entitlement, dict):
+    active = entitlements.get("active", {})
+    if not isinstance(active, dict):
+        raise HTTPException(502, "商店返回的会员信息不完整，请稍后重试")
+    for entries in (active, entitlements):
+        if entitlement_id in entries:
+            entitlement = entries[entitlement_id]
+            if not isinstance(entitlement, dict):
+                raise HTTPException(502, "商店返回的会员信息不完整，请稍后重试")
             return dict(entitlement)
-    subscriber = payload.get("subscriber")
-    if isinstance(subscriber, dict):
-        subscriber_entitlements = subscriber.get("entitlements")
-        if isinstance(subscriber_entitlements, dict) and isinstance(
-            subscriber_entitlements.get(entitlement_id),
-            dict,
-        ):
-            return dict(subscriber_entitlements[entitlement_id])
     return None
 
 
@@ -378,7 +435,10 @@ def _parse_datetime(value: Any) -> datetime | None:
         return as_utc(value)
     if isinstance(value, int | float):
         timestamp = value / 1000 if value > 10_000_000_000 else value
-        return datetime.fromtimestamp(timestamp, UTC)
+        try:
+            return datetime.fromtimestamp(timestamp, UTC)
+        except (ValueError, OverflowError, OSError):
+            return None
     if isinstance(value, str):
         normalized = value.replace("Z", "+00:00")
         try:

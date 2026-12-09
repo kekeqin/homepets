@@ -15,13 +15,16 @@ RUN uv sync --frozen --no-dev --no-install-project
 FROM python:3.12-slim AS runtime
 
 ENV PATH="/app/.venv/bin:$PATH" \
+    DEBUG=false \
+    DATABASE_URL=sqlite:////app/data/pickstarpet.db \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
 RUN groupadd --system pickstarpet \
-    && useradd --system --gid pickstarpet --home-dir /app pickstarpet
+    && useradd --system --gid pickstarpet --home-dir /app pickstarpet \
+    && install -d -o pickstarpet -g pickstarpet /app/data
 
 COPY --from=builder /app/.venv /app/.venv
 COPY backend/app ./app

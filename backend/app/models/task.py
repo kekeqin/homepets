@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
-from sqlmodel import Field, SQLModel
+from sqlalchemy import ColumnElement, Index
+from sqlmodel import Field, SQLModel, col
 
 
 class Task(SQLModel, table=True):
@@ -16,6 +17,9 @@ class Task(SQLModel, table=True):
 
 class TaskCompletion(SQLModel, table=True):
     __tablename__ = "task_completions"
+    __table_args__ = (
+        Index("uq_completion_submission", "member_id", "task_id", "submission_id", unique=True),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     task_id: int = Field(foreign_key="tasks.id", index=True)
@@ -23,3 +27,29 @@ class TaskCompletion(SQLModel, table=True):
     status: str = Field(default="pending")  # pending, approved, rejected
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     reviewed_at: datetime | None = Field(default=None)
+    submission_id: str | None = Field(default=None, max_length=64)
+    title_snapshot: str | None = Field(default=None, max_length=200)
+    points_snapshot: int | None = None
+
+    @classmethod
+    def in_task_family(cls, family_id: int) -> ColumnElement[bool]:
+        """Select this family's tasks and anonymous older rows with a missing task."""
+        return (col(Task.family_id) == family_id) | (
+            col(Task.id).is_(None)
+            & col(cls.title_snapshot).is_(None)
+            & col(cls.points_snapshot).is_(None)
+        )
+
+    def recorded_title(self, task: Task | None) -> str:
+        return (
+            self.title_snapshot
+            if self.title_snapshot is not None
+            else (task.title if task else f"已删除任务 #{self.task_id}")
+        )
+
+    def recorded_points(self, task: Task | None) -> int:
+        return (
+            self.points_snapshot
+            if self.points_snapshot is not None
+            else (task.points if task else 0)
+        )

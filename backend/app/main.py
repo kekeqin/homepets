@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.auth import router as auth_router
 from app.api.family import router as family_router
+from app.api.personal import router as personal_router
 from app.api.pet import router as pet_router
 from app.api.subscription import router as subscription_router
 from app.api.task import router as task_router
@@ -49,7 +50,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title=settings.APP_NAME,
-    description="家庭宠物养成系统 API",
+    description="拾星小宠个人陪伴与家庭宠物养成 API",
     version="0.1.0",
     lifespan=lifespan,
 )
@@ -62,6 +63,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(personal_router)
 app.include_router(auth_router)
 app.include_router(subscription_router)
 app.include_router(family_router)

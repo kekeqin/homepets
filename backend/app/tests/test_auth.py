@@ -1,19 +1,26 @@
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
+from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.api import auth as auth_api
+from app.core.config import settings
 from app.main import app
 from app.models.family import Family
+from app.models.subscription import Subscription
 from app.models.user import User
 from app.services.apple_identity import (
     AppleIdentity,
     AppleIdentityVerificationError,
     get_apple_identity_verifier,
 )
+from app.services.user_public_id import allocate_public_id
+from app.tests import conftest
 
 
 @pytest.fixture(autouse=True)
@@ -24,8 +31,8 @@ def clear_apple_verifier_override() -> Generator[None, None, None]:
 
 @pytest.fixture(autouse=True)
 def use_real_sms_rate_limits_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(auth_api.settings, "DEBUG", False)
-    monkeypatch.setattr(auth_api.settings, "SMS_VERIFICATION_MOCK_ENABLED", False)
+    monkeypatch.setattr(settings, "DEBUG", False)
+    monkeypatch.setattr(settings, "SMS_VERIFICATION_MOCK_ENABLED", False)
 
 
 def _create_admin(db: Session, phone: str = "13800000001") -> User:
@@ -34,6 +41,51 @@ def _create_admin(db: Session, phone: str = "13800000001") -> User:
     db.commit()
     db.refresh(user)
     return user
+
+
+@pytest.mark.parametrize("method", ["login", "apple"])
+def test_concurrent_first_sign_in_reuses_account_and_family(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str
+) -> None:
+    original_engine = conftest.test_engine
+    engine = original_engine
+    if engine.url.database in (None, ":memory:"):
+        engine = create_engine(f"sqlite:///{tmp_path / 'new_account.db'}")
+        SQLModel.metadata.create_all(engine)
+        monkeypatch.setattr(conftest, "test_engine", engine)
+    first_sign_ins = Barrier(2)
+
+    def simultaneous_registration(db: Session) -> str:
+        public_id = allocate_public_id(db)
+        first_sign_ins.wait(timeout=10)
+        return public_id
+
+    monkeypatch.setattr(auth_api, "allocate_public_id", simultaneous_registration)
+    identity = AppleIdentity(subject="same-apple-account")
+    app.dependency_overrides[get_apple_identity_verifier] = lambda: _FakeAppleVerifier(identity)
+    body = (
+        {"phone": "13800000001", "code": "123456"}
+        if method == "login"
+        else {"identity_token": "verified"}
+    )
+
+    def sign_in(_: int) -> int:
+        response = client.post(f"/api/auth/{method}", json=body)
+        response.raise_for_status()
+        token = response.json()["access_token"]
+        me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+        return int(me.json()["id"])
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            users = list(pool.map(sign_in, range(2)))
+        with Session(engine) as session:
+            assert users[0] == users[1] == session.exec(select(User)).one().id
+            family = session.exec(select(Family)).one()
+            assert session.exec(select(Subscription)).one().family_id == family.id
+    finally:
+        if engine is not original_engine:
+            engine.dispose()
 
 
 def test_send_sms_code_success(client: TestClient, fake_sms_client: Any) -> None:
@@ -68,7 +120,7 @@ def test_send_sms_code_mock_mode_skips_send_rate_limit(
     fake_sms_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(auth_api.settings, "SMS_VERIFICATION_MOCK_ENABLED", True)
+    monkeypatch.setattr(settings, "SMS_VERIFICATION_MOCK_ENABLED", True)
 
     first = client.post("/api/auth/sms-code", json={"phone": "13800000001"})
     second = client.post("/api/auth/sms-code", json={"phone": "13800000001"})
@@ -85,7 +137,7 @@ def test_send_sms_code_debug_mode_skips_send_rate_limit(
     fake_sms_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(auth_api.settings, "DEBUG", True)
+    monkeypatch.setattr(settings, "DEBUG", True)
 
     first = client.post("/api/auth/sms-code", json={"phone": "13800000001"})
     second = client.post("/api/auth/sms-code", json={"phone": "13800000001"})
@@ -363,3 +415,21 @@ class _UnconfiguredAppleVerifier:
         from app.services.apple_identity import AppleIdentityConfigurationError
 
         raise AppleIdentityConfigurationError("Apple Sign in client ids are not configured")
+
+
+@pytest.mark.parametrize(("age", "expected"), [(600, 403), (0, 200)])
+def test_private_journal_requires_recent_apple_verification(
+    client: TestClient, db: Session, age: int, expected: int
+) -> None:
+    from datetime import UTC, datetime
+
+    db.add(User(apple_sub="journal-owner", nickname="Apple", role="admin"))
+    db.commit()
+    identity = AppleIdentity(
+        subject="journal-owner", issued_at=int(datetime.now(UTC).timestamp()) - age
+    )
+    app.dependency_overrides[get_apple_identity_verifier] = lambda: _FakeAppleVerifier(identity)
+    response = client.post(
+        "/api/auth/apple?journal=true", json={"identity_token": "test-identity-token"}
+    )
+    assert response.status_code == expected, response.text

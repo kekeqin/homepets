@@ -25,3 +25,10 @@ class User(SQLModel, table=True):
     points: int = Field(default=0)
     family_id: int | None = Field(default=None, foreign_key="families.id", index=True)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def account_id(self) -> int:
+        """Return the database identity of an authenticated account."""
+        if self.id is None:
+            raise ValueError("Account has not been persisted")
+        return self.id

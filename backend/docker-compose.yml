@@ -6,9 +6,14 @@ services:
       POSTGRES_PASSWORD: pickstarpet
       POSTGRES_DB: pickstarpet
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   backend:
     build:
@@ -17,13 +22,19 @@ services:
     ports:
       - "8000:8000"
     environment:
+      DEBUG: "true"
       DATABASE_URL: postgresql://pickstarpet:pickstarpet@db:5432/pickstarpet
+      REVENUECAT_SECRET_API_KEY: ${REVENUECAT_SECRET_API_KEY:-}
+      REVENUECAT_PROJECT_ID: ${REVENUECAT_PROJECT_ID:-}
+      REVENUECAT_WEBHOOK_AUTH: ${REVENUECAT_WEBHOOK_AUTH:-}
+      REVENUECAT_ENTITLEMENT_ID: ${REVENUECAT_ENTITLEMENT_ID:-premium}
       APPLE_SIGN_IN_CLIENT_IDS: ${APPLE_SIGN_IN_CLIENT_IDS:-com.kkqin.pickstarpet}
       APPLE_SIGN_IN_KEYS_URL: ${APPLE_SIGN_IN_KEYS_URL:-https://appleid.apple.com/auth/keys}
       APPLE_SIGN_IN_TIMEOUT_SECONDS: ${APPLE_SIGN_IN_TIMEOUT_SECONDS:-5}
       APPLE_SIGN_IN_KEYS_CACHE_SECONDS: ${APPLE_SIGN_IN_KEYS_CACHE_SECONDS:-3600}
     depends_on:
-      - db
+      db:
+        condition: service_healthy
 
 volumes:
   postgres_data:

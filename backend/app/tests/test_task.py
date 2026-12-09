@@ -1,11 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Barrier
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlmodel import Session, SQLModel, create_engine, select
 
-from app.models.task import TaskCompletion
+from app.models.family import Family
+from app.models.pet import Pet
+from app.models.task import Task, TaskCompletion
 from app.models.user import User
+from app.tests import conftest
 
 
 def _setup_family(client: TestClient, db: Session) -> tuple[str, int, int, int]:
@@ -168,3 +175,240 @@ def test_list_completions(client: TestClient, db: Session) -> None:
     assert response.status_code == 200
     assert len(response.json()) == 1
     assert response.json()[0]["task_title"] == "Wash bowl"
+
+
+def test_member_home_limits_history_after_filtering_and_reports_own_task_status(
+    client: TestClient, db: Session
+) -> None:
+    token, family, child, _ = _setup_family(client, db)
+    headers = _auth_header(token)
+    owner = client.get("/api/auth/me", headers=headers).json()["id"]
+    mine = _create_task(client, token, family, "给植物浇水")
+    theirs = _create_task(client, token, family, "收好绘本")
+    now = datetime.now(UTC)
+    db.add(TaskCompletion(task_id=mine["id"], member_id=owner, status="approved", created_at=now))
+    for i in range(21):
+        db.add(
+            TaskCompletion(
+                task_id=theirs["id"],
+                member_id=child,
+                status="approved",
+                created_at=now + timedelta(seconds=i + 1),
+            )
+        )
+    db.commit()
+
+    path = f"/api/families/{family}"
+    household = client.get(f"{path}/completions", headers=headers).json()
+    assert len(household) == 20 and all(row["member_id"] == child for row in household)
+    history = client.get(f"{path}/completions?mine=true", headers=headers).json()
+    assert [(row["member_id"], row["task_title"]) for row in history] == [(owner, "给植物浇水")]
+    assert datetime.fromisoformat(history[0]["created_at"]).utcoffset() == timedelta(0)
+    tasks = client.get(f"{path}/tasks?mine=true", headers=headers).json()
+    assert {row["title"]: row["status"] for row in tasks} == {
+        "给植物浇水": "completed",
+        "收好绘本": "pending",
+    }
+
+
+def test_retry_keeps_one_reward_and_history_keeps_original_task(
+    client: TestClient, db: Session
+) -> None:
+    token, family, member, pet_id = _setup_family(client, db)
+    h = _auth_header(token)
+    task = _create_task(client, token, family, "整理书架", 25)
+    url = f"/api/tasks/{task['id']}"
+    data = {"member_id": member, "submission_id": "first-check-in"}
+    first = client.post(url + "/completions", headers=h, json=data).json()
+    assert (first["task_title"], first["task_points"], first["member_nickname"]) == (
+        "整理书架",
+        25,
+        "Ming",
+    )
+    client.put(url, headers=h, json={"points": 45, "title": "整理书桌"}).raise_for_status()
+    again = client.post(url + "/completions", headers=h, json=data).json()
+    assert again == first
+    assert db.get(User, member).points == 25  # type: ignore[union-attr]
+    for path in (f"/api/families/{family}/completions", f"/api/pets/{pet_id}/history"):
+        rows = client.get(path, headers=h).json()
+        assert [(row["task_title"], row["task_points"]) for row in rows] == [("整理书架", 25)]
+    client.post(
+        url + "/completions", headers=h, json={**data, "submission_id": "second-check-in"}
+    ).raise_for_status()
+    db.expire_all()
+    assert db.get(User, member).points == 70  # type: ignore[union-attr]
+    client.delete(url, headers=h).raise_for_status()
+    replay = client.post(url + "/completions", headers=h, json=data).json()
+    assert replay == {**first, "task_is_active": False}
+    assert (
+        client.post(
+            url + "/completions", headers=h, json={**data, "submission_id": "fresh"}
+        ).status_code
+        == 404
+    )
+
+
+def test_failed_reward_rolls_back_completion(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token, family, member, pet_id = _setup_family(client, db)
+    task = _create_task(client, token, family)
+
+    def fail(_: int) -> int:
+        raise RuntimeError("simulated interrupted settlement")
+
+    url = f"/api/tasks/{task['id']}/completions"
+    data = {"member_id": member, "submission_id": "retry-after-interruption"}
+    with monkeypatch.context() as patch:
+        patch.setattr("app.api.task.calculate_level", fail)
+        with pytest.raises(RuntimeError, match="simulated interrupted settlement"):
+            client.post(url, headers=_auth_header(token), json=data)
+    assert not db.exec(select(TaskCompletion)).all()
+    assert db.get(User, member).points == 0  # type: ignore[union-attr]
+    assert db.get(Pet, pet_id).experience == 0  # type: ignore[union-attr]
+    client.post(url, headers=_auth_header(token), json=data).raise_for_status()
+    db.expire_all()
+    assert len(db.exec(select(TaskCompletion)).all()) == 1
+    assert db.get(User, member).points == db.get(Pet, pet_id).experience == 20  # type: ignore[union-attr]
+
+
+def test_history_and_rewards_stay_with_the_family_that_owns_the_task(
+    client: TestClient, db: Session
+) -> None:
+    token, family, member, pet_id = _setup_family(client, db)
+    local = _create_task(client, token, family, "本家庭任务", 15)
+    old_family = Family(name="原家庭", owner_id=member)
+    db.add(old_family)
+    db.commit()
+    assert old_family.id is not None
+    old_task = Task(title="原家庭记录", points=99, family_id=old_family.id)
+    old_pet = Pet(name="原来的猫", owner_id=member, family_id=old_family.id)
+    db.add_all([old_task, old_pet])
+    db.commit()
+    assert old_task.id is not None
+    client.post(
+        f"/api/tasks/{local['id']}/completions",
+        headers=_auth_header(token),
+        json={"member_id": member},
+    ).raise_for_status()
+    db.expire_all()
+    assert old_pet.experience == 0
+    for _ in range(20):
+        db.add(
+            TaskCompletion(
+                member_id=member,
+                task_id=old_task.id,
+                title_snapshot=old_task.title,
+                status="approved",
+            )
+        )
+    db.commit()
+    for path in (f"/api/families/{family}/completions", f"/api/pets/{pet_id}/history"):
+        rows = client.get(path, headers=_auth_header(token)).json()
+        assert [(row["task_title"], row["task_points"]) for row in rows] == [("本家庭任务", 15)]
+
+
+def test_old_history_retains_last_known_values_before_edits(
+    client: TestClient, db: Session
+) -> None:
+    token, family, member, pet_id = _setup_family(client, db)
+    task = _create_task(client, token, family, "旧任务", 12)
+    db.add_all(
+        [
+            TaskCompletion(member_id=member, task_id=task["id"], status="approved"),
+            TaskCompletion(
+                member_id=member,
+                task_id=task["id"],
+                title_snapshot="已记录的标题",
+                points_snapshot=0,
+                status="approved",
+            ),
+        ]
+    )
+    db.commit()
+    client.put(
+        f"/api/tasks/{task['id']}", headers=_auth_header(token), json={"title": "改名", "points": 7}
+    ).raise_for_status()
+    for path in (f"/api/families/{family}/completions", f"/api/pets/{pet_id}/history"):
+        rows = client.get(path, headers=_auth_header(token)).json()
+        assert {(row["task_title"], row["task_points"]) for row in rows} == {
+            ("旧任务", 12),
+            ("已记录的标题", 0),
+        }
+
+
+def test_concurrent_submissions_credit_each_distinct_check_in_once(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each concurrent request needs its own DB connection, including on SQLite.
+    engine = conftest.test_engine
+    if engine.url.database in (None, ":memory:"):
+        engine = create_engine(f"sqlite:///{tmp_path / 'concurrent.db'}")
+        SQLModel.metadata.create_all(engine)
+        monkeypatch.setattr(conftest, "test_engine", engine)
+    try:
+        with Session(engine) as db:
+            token, family, member, pet_id = _setup_family(client, db)
+        first = _create_task(client, token, family, "洗碗", 20)["id"]
+        second = _create_task(client, token, family, "整理", 15)["id"]
+        requests = [(first, "same")] * 4 + [(first, "another"), (second, "same")]
+        ready = Barrier(len(requests))
+
+        def check_in(request: tuple[int, str]) -> int:
+            task, key = request
+            ready.wait(timeout=15)
+            response = client.post(
+                f"/api/tasks/{task}/completions",
+                headers=_auth_header(token),
+                json={"member_id": member, "submission_id": key},
+            )
+            response.raise_for_status()
+            return int(response.json()["id"])
+
+        with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+            ids = list(pool.map(check_in, requests))
+        assert len(set(ids[:4])) == 1
+        assert len(set(ids)) == 3
+        with Session(engine) as db:
+            assert len(db.exec(select(TaskCompletion)).all()) == 3
+            assert db.get(User, member).points == db.get(Pet, pet_id).experience == 55  # type: ignore[union-attr]
+    finally:
+        engine.dispose()
+
+
+def test_local_week_and_four_hour_status_are_independent(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token, family, member, _ = _setup_family(client, db)
+    sunday = _create_task(client, token, family, "周日")
+    monday = _create_task(client, token, family, "周一")
+
+    class Clock:
+        @staticmethod
+        def now(tz: Any = None) -> datetime:
+            return clock.astimezone(tz)
+
+    clock = datetime(2026, 11, 22, 17, tzinfo=UTC)  # Monday 01:00 in Shanghai.
+    monkeypatch.setattr("app.api.task.datetime", Clock)
+    db.add(
+        TaskCompletion(
+            task_id=sunday["id"],
+            member_id=member,
+            status="approved",
+            created_at=clock - timedelta(hours=2),
+        )
+    )
+    db.add(
+        TaskCompletion(task_id=monday["id"], member_id=member, status="approved", created_at=clock)
+    )
+    db.commit()
+
+    def states() -> dict[str, tuple[bool, bool]]:
+        return {
+            t["title"]: (t["completed_this_week"], t["completed_today"])
+            for t in client.get(f"/api/families/{family}/tasks", headers=_auth_header(token)).json()
+        }
+
+    assert states() == {"周日": (False, True), "周一": (True, True)}
+    clock += timedelta(days=1)
+    assert states() == {"周日": (False, False), "周一": (True, False)}

@@ -1,0 +1,13 @@
+# The backend image is built from the repository root.
+**
+!backend/
+!backend/Dockerfile
+!backend/pyproject.toml
+!backend/uv.lock
+!backend/app/
+!backend/app/**
+!website/
+!website/**
+backend/app/tests/
+**/__pycache__/
+**/*.py[cod]

@@ -1,8 +1,9 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import desc
-from sqlmodel import Session, select
+from sqlalchemy import func, update
+from sqlmodel import Session, col, select
 
 from app.core.dependencies import (
     get_current_admin_with_active_access,
@@ -21,6 +22,7 @@ from app.schemas.task import (
     TaskResponse,
     TaskUpdate,
 )
+from app.services.family_capacity import has_family_capacity
 from app.services.pet_service import calculate_level
 
 router = APIRouter(prefix="/api", tags=["tasks"])
@@ -73,7 +75,7 @@ def _serialize_task(
     *,
     completed_today_ids: set[int],
     completed_week_counts: dict[int, int],
-) -> dict:
+) -> dict[str, object]:
     task_id = task.id or 0
     completed_today = task_id in completed_today_ids
     return {
@@ -93,11 +95,12 @@ def _list_active_tasks(
     family_id: int,
     db: Session,
     current_user: User,
-) -> list[dict]:
+    mine: bool,
+) -> list[dict[str, object]]:
     _require_family_access(family_id, current_user)
 
     task_map = _family_task_map(db, family_id)
-    member_ids = list(_family_member_map(db, family_id).keys())
+    member_ids = [current_user.account_id] if mine else list(_family_member_map(db, family_id))
     active_tasks = sorted(
         (task for task in task_map.values() if task.is_active),
         key=lambda task: _as_utc(task.created_at),
@@ -106,16 +109,16 @@ def _list_active_tasks(
 
     now = datetime.now(UTC)
     today_start = _local_day_start_utc(now)
-    week_start = today_start - timedelta(days=today_start.weekday())
+    week_start = today_start - timedelta(days=now.astimezone(LOCAL_DAY_ZONE).weekday())
     completion_reset_cutoff = _as_utc(now) - TASK_COMPLETION_RESET_WINDOW
 
-    approved_completions: list[TaskCompletion] = []
+    approved_completions: Sequence[TaskCompletion] = []
     if member_ids:
         approved_completions = db.exec(
             select(TaskCompletion).where(
-                TaskCompletion.member_id.in_(member_ids),  # type: ignore[arg-type]
+                col(TaskCompletion.member_id).in_(member_ids),
                 TaskCompletion.status == "approved",
-                TaskCompletion.created_at >= week_start,
+                TaskCompletion.created_at >= min(week_start, completion_reset_cutoff),
             )
         ).all()
 
@@ -126,10 +129,11 @@ def _list_active_tasks(
         if task is None or task.family_id != family_id:
             continue
 
-        completed_week_counts[completion.task_id] = (
-            completed_week_counts.get(completion.task_id, 0) + 1
-        )
         completion_created_at = _as_utc(completion.created_at)
+        if completion_created_at >= week_start:
+            completed_week_counts[completion.task_id] = (
+                completed_week_counts.get(completion.task_id, 0) + 1
+            )
         if completion_created_at >= completion_reset_cutoff:
             completed_today_ids.add(completion.task_id)
 
@@ -149,6 +153,8 @@ def _create_task_for_family(
     family_id: int,
     body: TaskCreate,
 ) -> Task:
+    if not has_family_capacity(db, family_id, "tasks"):
+        raise HTTPException(status_code=409, detail="最多可添加 12 个有效任务")
     task = Task(title=body.title, points=body.points, family_id=family_id)
     db.add(task)
     db.commit()
@@ -156,50 +162,47 @@ def _create_task_for_family(
     return task
 
 
+def _completion_payload(
+    completion: TaskCompletion, task: Task | None, nickname: str
+) -> dict[str, object]:
+    return {
+        "id": completion.id,
+        "task_id": completion.task_id,
+        "member_id": completion.member_id,
+        "status": completion.status,
+        "created_at": _as_utc(completion.created_at),
+        "reviewed_at": _as_utc(completion.reviewed_at) if completion.reviewed_at else None,
+        "task_title": completion.recorded_title(task),
+        "task_points": completion.recorded_points(task),
+        "task_is_active": task.is_active if task else False,
+        "member_nickname": nickname,
+    }
+
+
 def _list_family_completion_payload(
     family_id: int,
     db: Session,
     current_user: User,
     *,
+    mine: bool,
     limit: int = 20,
-) -> list[dict]:
+) -> list[dict[str, object]]:
     _require_family_access(family_id, current_user)
 
-    task_map = _family_task_map(db, family_id)
-    member_map = _family_member_map(db, family_id)
-    member_ids = list(member_map.keys())
-    if not member_ids or limit <= 0:
-        return []
-
-    completions = db.exec(
-        select(TaskCompletion)
-        .where(TaskCompletion.member_id.in_(member_ids))  # type: ignore[arg-type]
-        .order_by(desc(TaskCompletion.created_at))  # type: ignore[arg-type]
-        .limit(limit)
+    history = (
+        select(TaskCompletion, Task, User.nickname)
+        .join(User, col(User.id) == col(TaskCompletion.member_id))
+        .outerjoin(Task, col(Task.id) == col(TaskCompletion.task_id))
+        .where(User.family_id == family_id, TaskCompletion.in_task_family(family_id))
+    )
+    if mine:
+        history = history.where(TaskCompletion.member_id == current_user.account_id)
+    rows = db.exec(
+        history.order_by(
+            col(TaskCompletion.created_at).desc(), col(TaskCompletion.id).desc()
+        ).limit(limit)
     ).all()
-
-    payload = []
-    for completion in completions:
-        task = task_map.get(completion.task_id)
-        if task is not None and task.family_id != family_id:
-            continue
-
-        member = member_map.get(completion.member_id)
-        payload.append(
-            {
-                "id": completion.id,
-                "task_id": completion.task_id,
-                "member_id": completion.member_id,
-                "status": completion.status,
-                "created_at": completion.created_at,
-                "reviewed_at": completion.reviewed_at,
-                "task_title": task.title if task else f"已删除任务 #{completion.task_id}",
-                "task_points": task.points if task else 0,
-                "task_is_active": task.is_active if task else False,
-                "member_nickname": member.nickname if member else None,
-            }
-        )
-    return payload
+    return [_completion_payload(completion, task, name) for completion, task, name in rows]
 
 
 @router.post(
@@ -227,8 +230,9 @@ def list_tasks(
     family_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-) -> list[dict]:
-    return _list_active_tasks(family_id, db, current_user)
+    mine: bool = False,
+) -> list[dict[str, object]]:
+    return _list_active_tasks(family_id, db, current_user, mine)
 
 
 # 管理员修改任务标题或奖励分值。
@@ -245,6 +249,19 @@ def update_task(
     if task.family_id != admin.family_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此任务")
 
+    # Old completions have no snapshot. Freeze their last known values before editing.
+    db.execute(
+        update(TaskCompletion)
+        .where(
+            col(TaskCompletion.task_id) == task_id,
+            col(TaskCompletion.title_snapshot).is_(None)
+            | col(TaskCompletion.points_snapshot).is_(None),
+        )
+        .values(
+            title_snapshot=func.coalesce(TaskCompletion.title_snapshot, task.title),
+            points_snapshot=func.coalesce(TaskCompletion.points_snapshot, task.points),
+        )
+    )
     if body.title is not None:
         task.title = body.title
     if body.points is not None:
@@ -285,45 +302,61 @@ def submit_completion(
     body: CompletionSubmit | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user_with_active_access),
-) -> TaskCompletion:
+) -> dict[str, object]:
     task = db.get(Task, task_id)
-    if not task or not task.is_active:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="任务不存在")
+    if task is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
     if current_user.family_id != task.family_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权提交此任务")
+        raise HTTPException(status_code=403, detail="无权提交此任务")
 
-    member_id = current_user.id
-    if body and body.member_id:
-        target = db.get(User, body.member_id)
-        if not target or target.family_id != current_user.family_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
-        member_id = body.member_id
+    member_id = body.member_id if body and body.member_id is not None else current_user.account_id
+    # Serialize submissions to this member, including rewards from different tasks.
+    member = db.execute(
+        update(User)
+        .where(col(User.id) == member_id, col(User.family_id) == task.family_id)
+        .values(points=User.points)
+        .returning(User)
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
+    if member is None:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    submission_id = body.submission_id if body else None
+    if submission_id:
+        previous = db.exec(
+            select(TaskCompletion).where(
+                TaskCompletion.task_id == task_id,
+                TaskCompletion.member_id == member_id,
+                TaskCompletion.submission_id == submission_id,
+            )
+        ).first()
+        if previous is not None:
+            return _completion_payload(previous, task, member.nickname)
+    db.refresh(task, with_for_update=True)
+    if not task.is_active:
+        raise HTTPException(status_code=404, detail="任务不存在")
 
     completion = TaskCompletion(
         task_id=task_id,
         member_id=member_id,
         status="approved",
         reviewed_at=datetime.now(UTC),
+        submission_id=submission_id,
+        title_snapshot=task.title,
+        points_snapshot=task.points,
     )
     db.add(completion)
-    db.commit()
-    db.refresh(completion)
-
-    pets = db.exec(select(Pet).where(Pet.owner_id == member_id)).all()
+    pets = db.exec(
+        select(Pet).where(Pet.owner_id == member_id, Pet.family_id == task.family_id)
+    ).all()
     for pet in pets:
         pet.experience = max(0, pet.experience + task.points)
-        new_level = calculate_level(pet.experience)
-        if new_level != pet.level:
-            pet.level = new_level
+        pet.level = calculate_level(pet.experience)
         db.add(pet)
-
-    member = db.get(User, member_id)
-    if member:
-        member.points = max(0, member.points + task.points)
-        db.add(member)
-
+    member.points = max(0, member.points + task.points)
+    db.add(member)
     db.commit()
-    return completion
+    db.refresh(completion)
+    return _completion_payload(completion, task, member.nickname)
 
 
 # 查询家庭近期任务完成动态，用于成员页或家庭动态展示。
@@ -335,5 +368,6 @@ def list_completions(
     family_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-) -> list[dict]:
-    return _list_family_completion_payload(family_id, db, current_user, limit=20)
+    mine: bool = False,
+) -> list[dict[str, object]]:
+    return _list_family_completion_payload(family_id, db, current_user, mine=mine)

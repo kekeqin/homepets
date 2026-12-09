@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve backend/.env even when the process is started from the monorepo root.
@@ -11,6 +12,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "拾星小宠"
     DEBUG: bool = True
 
+    PERSONAL_ENROLLMENT_OPEN: bool = True
     DATABASE_URL: str | None = None
     TEST_DATABASE_URL: str = "sqlite:///./test.db"
 
@@ -44,13 +46,26 @@ class Settings(BaseSettings):
     APPLE_SIGN_IN_CLIENT_IDS: str = "com.kkqin.pickstarpet"
     APPLE_SIGN_IN_KEYS_URL: str = "https://appleid.apple.com/auth/keys"
     APPLE_SIGN_IN_TIMEOUT_SECONDS: float = 5.0
+    APPLE_SIGN_IN_CLIENT_SECRET: str | None = None
     APPLE_SIGN_IN_KEYS_CACHE_SECONDS: int = 3600
 
     model_config = SettingsConfigDict(
         env_file=str(_ENV_FILE) if _ENV_FILE.is_file() else ".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
+
+    @field_validator("SECRET_KEY")
+    @classmethod
+    def validate_signing_key(cls, value: str, info: ValidationInfo) -> str:
+        if info.data.get("DEBUG") is False and value.strip() in {
+            "",
+            "change-me",
+            "dev-secret-key-change-in-production",
+        }:
+            raise ValueError("Set a private SECRET_KEY before starting in production.")
+        return value
 
     @property
     def database_url(self) -> str:

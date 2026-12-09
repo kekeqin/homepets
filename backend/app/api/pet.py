@@ -1,6 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import desc
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.core.dependencies import get_current_user, get_db
 from app.models.pet import Pet
@@ -11,29 +10,18 @@ from app.services.pet_service import get_emoji, get_image, get_next_level_thresh
 
 router = APIRouter(prefix="/api", tags=["pets"])
 
-_user_cache: dict[int, str] = {}
 
-
-def _get_owner_nickname(db: Session, owner_id: int) -> str:
-    if owner_id in _user_cache:
-        return _user_cache[owner_id]
-    user = db.get(User, owner_id)
-    name = user.nickname if user else "未知"
-    _user_cache[owner_id] = name
-    return name
-
-
-def _build_pet_response(pet: Pet, db: Session) -> PetResponse:
+def _build_pet_response(pet: Pet, nickname: str) -> PetResponse:
     next_threshold = get_next_level_threshold(pet.level)
     next_image = get_image(pet.pet_type, pet.level + 1) if next_threshold else None
     return PetResponse(
-        id=pet.id,  # type: ignore[arg-type]
+        id=pet.id,
         name=pet.name,
         pet_type=pet.pet_type,
         level=pet.level,
         experience=pet.experience,
         owner_id=pet.owner_id,
-        owner_nickname=_get_owner_nickname(db, pet.owner_id),
+        owner_nickname=nickname,
         family_id=pet.family_id,
         created_at=pet.created_at,
         level_threshold=next_threshold or 0,
@@ -51,13 +39,12 @@ def list_pets(
 ) -> list[PetResponse]:
     if current_user.family_id != family_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看此家庭的宠物")
-    _user_cache.clear()
     pets = db.exec(
-        select(Pet)
-        .join(User, Pet.owner_id == User.id)
+        select(Pet, User.nickname)
+        .join(User, col(Pet.owner_id) == col(User.id))
         .where(Pet.family_id == family_id, User.family_id == family_id)
     ).all()
-    return [_build_pet_response(pet, db) for pet in pets]
+    return [_build_pet_response(pet, name) for pet, name in pets]
 
 
 @router.get("/pets/{pet_id}/history", response_model=list[PetHistoryEntryResponse])
@@ -65,36 +52,29 @@ def list_pet_history(
     pet_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-) -> list[dict]:
+) -> list[dict[str, object]]:
     pet = db.get(Pet, pet_id)
     if not pet:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="宠物不存在")
     if current_user.family_id != pet.family_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看此宠物")
 
-    completions = db.exec(
-        select(TaskCompletion)
+    rows = db.exec(
+        select(TaskCompletion, Task)
+        .outerjoin(Task, col(Task.id) == col(TaskCompletion.task_id))
         .where(
             TaskCompletion.member_id == pet.owner_id,
             TaskCompletion.status == "approved",
+            TaskCompletion.in_task_family(pet.family_id),
         )
-        .order_by(desc(TaskCompletion.created_at))  # type: ignore[arg-type]
+        .order_by(col(TaskCompletion.created_at).desc(), col(TaskCompletion.id).desc())
         .limit(20)
     ).all()
-    if not completions:
-        return []
 
-    task_ids = {completion.task_id for completion in completions}
-    tasks = db.exec(select(Task).where(Task.id.in_(task_ids))).all()  # type: ignore[union-attr]
-    task_map = {task.id: task for task in tasks if task.id is not None}
-
-    payload: list[dict] = []
-    for completion in completions:
-        task = task_map.get(completion.task_id)
-        if task is not None and task.family_id != pet.family_id:
-            continue
-        task_title = task.title if task else f"已删除任务 #{completion.task_id}"
-        task_points = task.points if task else 0
+    payload: list[dict[str, object]] = []
+    for completion, task in rows:
+        task_title = completion.recorded_title(task)
+        task_points = completion.recorded_points(task)
         payload.append(
             {
                 "id": completion.id,

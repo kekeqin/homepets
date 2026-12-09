@@ -1,10 +1,56 @@
-from sqlalchemy import text
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import create_engine
 
-from app.core.database import migrate_sqlite_legacy_tables
+from app.core.database import create_db_and_tables, migrate_sqlite_legacy_tables
 
 
-def test_migrate_sqlite_legacy_tables_drops_removed_task_columns(tmp_path) -> None:
+def test_startup_upgrades_existing_completion_table_and_keeps_old_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy_completions.db'}")
+    monkeypatch.setattr("app.core.database.engine", engine)
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+            CREATE TABLE task_completions (
+                id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, member_id INTEGER NOT NULL,
+                status VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL, reviewed_at TIMESTAMP
+            )""")
+        )
+        conn.execute(
+            text("""
+            INSERT INTO task_completions (task_id, member_id, status, created_at)
+            VALUES (7, 9, 'approved', CURRENT_TIMESTAMP), (7, 9, 'approved', CURRENT_TIMESTAMP)
+        """)
+        )
+    create_db_and_tables()
+    create_db_and_tables()
+    with engine.begin() as conn:
+        historical = conn.execute(
+            text("""
+            SELECT task_id, member_id, submission_id, title_snapshot, points_snapshot
+            FROM task_completions ORDER BY id
+        """)
+        ).all()
+        assert [tuple(row) for row in historical] == [(7, 9, None, None, None)] * 2
+        indexes = inspect(conn).get_indexes("task_completions")
+        assert any(
+            i["unique"] and i["column_names"] == ["member_id", "task_id", "submission_id"]
+            for i in indexes
+        )
+        conn.execute(text("UPDATE task_completions SET submission_id='one' WHERE id=1"))
+        with pytest.raises(IntegrityError), conn.begin_nested():
+            conn.execute(text("UPDATE task_completions SET submission_id='one' WHERE id=2"))
+    engine.dispose()
+
+
+def test_migrate_sqlite_legacy_tables_drops_removed_task_columns(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy_tasks.db"
     engine = create_engine(f"sqlite:///{db_path}")
 
@@ -88,7 +134,7 @@ def test_migrate_sqlite_legacy_tables_drops_removed_task_columns(tmp_path) -> No
         assert created["points"] == 20
 
 
-def test_migrate_sqlite_legacy_tables_drops_removed_pet_columns(tmp_path) -> None:
+def test_migrate_sqlite_legacy_tables_drops_removed_pet_columns(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy_pets.db"
     engine = create_engine(f"sqlite:///{db_path}")
 
@@ -203,7 +249,7 @@ def test_migrate_sqlite_legacy_tables_drops_removed_pet_columns(tmp_path) -> Non
         assert created["pet_type"] == "rabbit"
 
 
-def test_migrate_sqlite_legacy_tables_drops_removed_user_password_hash(tmp_path) -> None:
+def test_migrate_sqlite_legacy_tables_drops_removed_user_password_hash(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy_users.db"
     engine = create_engine(f"sqlite:///{db_path}")
 
@@ -295,12 +341,122 @@ def test_migrate_sqlite_legacy_tables_drops_removed_user_password_hash(tmp_path)
         )
         created = (
             connection.execute(
-                text(
-                    "SELECT phone, nickname, public_id FROM users WHERE phone = '13800000002'"
-                )
+                text("SELECT phone, nickname, public_id FROM users WHERE phone = '13800000002'")
             )
             .mappings()
             .one()
         )
         assert created["nickname"] == "Parent"
         assert created["public_id"] == "ABC234"
+
+
+def test_startup_backfills_partial_legacy_public_ids_and_keeps_existing_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'partial.db'}")
+    monkeypatch.setattr("app.core.database.engine", engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, public_id TEXT, nickname TEXT)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO users VALUES (1, 'ABCD23', '甲'), (2, NULL, '乙'), (3, '', '丙')"
+        )
+    candidates = iter(["ABCD23", "NEW234", "NEW234", "NEW345"])
+    monkeypatch.setattr("app.core.database.generate_public_id", lambda: next(candidates))
+    create_db_and_tables()
+    create_db_and_tables()
+    with engine.connect() as conn:
+        ids = conn.exec_driver_sql("SELECT public_id FROM users ORDER BY id").scalars().all()
+    assert ids[0] == "ABCD23"
+    assert len(set(ids)) == 3 and all(len(value) == 6 for value in ids)
+    engine.dispose()
+
+
+def test_concurrent_startup_creates_one_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'workers.db'}")
+    monkeypatch.setattr("app.core.database.engine", engine)
+    start = Barrier(4)
+
+    def boot() -> None:
+        start.wait(timeout=10)
+        create_db_and_tables()
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        jobs = [workers.submit(boot) for _ in range(4)]
+        for job in jobs:
+            job.result(timeout=30)
+    assert "task_completions" in inspect(engine).get_table_names()
+    engine.dispose()
+
+
+def test_legacy_companion_identity_survives_restart_and_is_new_for_each_adoption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'companions.db'}")
+    monkeypatch.setattr("app.core.database.engine", engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE companion (user_id INTEGER PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO companion VALUES (1), (2)")
+    create_db_and_tables()
+    with engine.begin() as conn:
+        ids = (
+            conn.exec_driver_sql("SELECT companion_id FROM companion ORDER BY user_id")
+            .scalars()
+            .all()
+        )
+        conn.exec_driver_sql("INSERT INTO companion (user_id) VALUES (3)")
+    create_db_and_tables()
+    with engine.connect() as conn:
+        current = (
+            conn.exec_driver_sql("SELECT companion_id FROM companion ORDER BY user_id")
+            .scalars()
+            .all()
+        )
+    assert current[:2] == ids
+    assert len(set(current)) == 3 and all(len(value) == 32 for value in current)
+    engine.dispose()
+
+
+def test_old_personal_trips_and_completed_one_time_goals_survive_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'early-beta.db'}")
+    monkeypatch.setattr("app.core.database.engine", engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE dailygoal (id INTEGER PRIMARY KEY, user_id INTEGER, weekdays TEXT)"
+        )
+        conn.exec_driver_sql("CREATE TABLE checkin (goal_id INTEGER, day DATE)")
+        conn.exec_driver_sql(
+            "CREATE TABLE journey (id INTEGER PRIMARY KEY, user_id INTEGER, story INTEGER, answer INTEGER)"
+        )
+        conn.exec_driver_sql("CREATE TABLE companion (user_id INTEGER PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO companion VALUES (1)")
+        conn.exec_driver_sql("INSERT INTO dailygoal VALUES (1,1,''),(2,1,'1234567'),(3,1,'')")
+        conn.exec_driver_sql("INSERT INTO checkin VALUES (1,'2026-11-25'),(2,'2026-11-25')")
+        conn.exec_driver_sql(
+            "INSERT INTO journey VALUES (4,1,3,1),(5,1,3,0),(6,2,3,0),(7,1,2,NULL)"
+        )
+    create_db_and_tables()
+    create_db_and_tables()
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT finished FROM dailygoal ORDER BY id"
+        ).scalars().all() == [1, 0, 0]
+        assert (
+            conn.exec_driver_sql("SELECT journal_key FROM companion WHERE user_id=1").scalar_one()
+            is None
+        )
+        journeys = conn.exec_driver_sql(
+            "SELECT answer,read_on,new_keepsake FROM journey ORDER BY id"
+        )
+        assert [tuple(row) for row in journeys] == [
+            (1, None, 1),
+            (0, None, 0),
+            (0, None, 1),
+            (None, None, None),
+        ]
+    engine.dispose()

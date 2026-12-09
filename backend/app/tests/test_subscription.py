@@ -1,8 +1,8 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import desc
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from app.models.subscription import Subscription
 from app.models.user import User
@@ -34,7 +34,7 @@ def _auth_header(token: str) -> dict[str, str]:
 
 
 def _subscription(db: Session) -> Subscription:
-    subscription = db.exec(select(Subscription).order_by(desc(Subscription.id))).first()
+    subscription = db.exec(select(Subscription).order_by(col(Subscription.id).desc())).first()
     assert subscription is not None
     db.refresh(subscription)
     return subscription
@@ -74,7 +74,7 @@ def test_subscription_status_returns_trial_active(client: TestClient, db: Sessio
     assert data["scope"] == "family"
 
 
-def test_expired_trial_allows_read_api_but_blocks_write_with_402(
+def test_expired_trial_allows_family_reads_and_writes(
     client: TestClient,
     db: Session,
 ) -> None:
@@ -135,14 +135,11 @@ def test_expired_trial_allows_read_api_but_blocks_write_with_402(
 
     write_response = client.post(
         f"/api/families/{family_id}/tasks",
-        json={"title": "Read-only blocked task", "points": 10},
+        json={"title": "Free family task", "points": 10},
         headers=headers,
     )
 
-    assert write_response.status_code == 402
-    detail = write_response.json()["detail"]
-    assert detail["code"] == "ENTITLEMENT_REQUIRED"
-    assert detail["reason"] == "trial_expired"
+    assert write_response.status_code == 201
 
 
 def test_expired_trial_still_allows_status_query(client: TestClient, db: Session) -> None:
@@ -158,7 +155,7 @@ def test_expired_trial_still_allows_status_query(client: TestClient, db: Session
 
     assert response.status_code == 200
     assert response.json()["status"] == "trial_expired_unsubscribed"
-    assert response.json()["paywall_required"] is True
+    assert response.json()["paywall_required"] is False
 
 
 def test_active_subscription_unlocks_expired_trial(client: TestClient, db: Session) -> None:
@@ -180,7 +177,9 @@ def test_active_subscription_unlocks_expired_trial(client: TestClient, db: Sessi
     assert response.status_code == 200
 
 
-def test_revenuecat_webhook_auth_failure(client: TestClient, db: Session, monkeypatch) -> None:
+def test_revenuecat_webhook_auth_failure(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "secret")
     _create_admin(db)
     _login(client)
@@ -209,7 +208,7 @@ def test_revenuecat_webhook_requires_configured_auth(client: TestClient, db: Ses
 def test_revenuecat_webhook_updates_and_deduplicates(
     client: TestClient,
     db: Session,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "secret")
     _create_admin(db)
@@ -250,7 +249,7 @@ def test_revenuecat_webhook_updates_and_deduplicates(
 def test_subscription_sync_uses_revenuecat_payload(
     client: TestClient,
     db: Session,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _create_admin(db)
     token = _login(client)
@@ -290,7 +289,7 @@ def test_subscription_sync_uses_revenuecat_payload(
     assert data["product_id"] == "pickstarpet_monthly"
 
 
-def test_subscription_sync_uses_active_client_entitlement_without_secret(
+def test_subscription_sync_rejects_unverified_client_entitlement(
     client: TestClient,
     db: Session,
 ) -> None:
@@ -318,17 +317,15 @@ def test_subscription_sync_uses_active_client_entitlement_without_secret(
 
     assert response.status_code == 200
     data = response.json()["subscription"]
-    assert data["status"] == "subscribed_active"
-    assert data["access_allowed"] is True
-    assert data["paywall_required"] is False
-    assert data["product_id"] == "pickstarpet_annual"
-    assert data["subscription_expires_at"] is not None
+    assert data["is_premium_active"] is False
+    assert data["product_id"] is None
+    assert data["subscription_expires_at"] is None
 
 
-def test_subscription_sync_extends_short_revenuecat_expiration_from_client_entitlement(
+def test_subscription_sync_preserves_verified_expiration(
     client: TestClient,
     db: Session,
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _create_admin(db)
     token = _login(client)
@@ -377,7 +374,7 @@ def test_subscription_sync_extends_short_revenuecat_expiration_from_client_entit
     data = response.json()["subscription"]
     assert data["status"] == "subscribed_active"
     assert data["access_allowed"] is True
-    assert as_utc(datetime.fromisoformat(data["subscription_expires_at"])) > short_expires_at
+    assert as_utc(datetime.fromisoformat(data["subscription_expires_at"])) == short_expires_at
 
 
 def test_subscription_sync_does_not_unlock_expired_client_entitlement(
@@ -407,6 +404,242 @@ def test_subscription_sync_does_not_unlock_expired_client_entitlement(
 
     assert response.status_code == 200
     data = response.json()["subscription"]
-    assert data["status"] == "subscription_expired"
-    assert data["access_allowed"] is False
-    assert data["paywall_required"] is True
+    assert data["is_premium_active"] is False
+    assert data["access_allowed"] is True
+    assert data["paywall_required"] is False
+
+
+def test_only_legacy_purchaser_receives_personal_membership(
+    client: TestClient, db: Session
+) -> None:
+    owner = _create_admin(db)
+    headers = _auth_header(_login(client, owner.phone or ""))
+    family = client.get("/api/auth/me", headers=headers).json()["family_id"]
+    legacy = db.exec(select(Subscription).where(Subscription.family_id == family)).one()
+    legacy.status = "subscribed_active"
+    db.add(legacy)
+    second = User(phone="13800000003", nickname="家人", role="admin", family_id=family)
+    db.add(second)
+    db.commit()
+    member_headers = _auth_header(_login(client, second.phone or ""))
+    member = client.get("/api/subscription/status", headers=member_headers).json()
+    assert member["access_allowed"] and not member["is_premium_active"]
+    assert member["revenuecat_app_user_id"] != legacy.revenuecat_app_user_id
+    assert client.get("/api/subscription/status", headers=headers).json()["is_premium_active"]
+
+
+def test_webhook_ignores_unrelated_and_incomplete_events(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "test")
+    monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_SECRET_API_KEY", "")
+    _login(client)
+    sub = _subscription(db)
+    events: list[dict[str, object]] = [
+        {"type": "TEST"},
+        {"type": "RENEWAL"},
+        {"type": "RENEWAL", "entitlement_ids": ["another"], "expiration_at_ms": 1999999999000},
+    ]
+    for fields in events:
+        result = client.post(
+            "/api/revenuecat/webhook",
+            headers={"Authorization": "test"},
+            json={"event": {"id": "unused", "app_user_id": sub.revenuecat_app_user_id, **fields}},
+        )
+        assert result.json()["processed"] is False
+    db.refresh(sub)
+    assert sub.status == "trial_active" and sub.last_event_id is None
+
+
+def test_store_grace_cancellation_and_malformed_expiry(client: TestClient, db: Session) -> None:
+    from app.services.subscription_service import sync_subscription_from_customer_payload
+
+    _login(client)
+    sub = _subscription(db)
+    end = datetime.now(UTC) - timedelta(days=1)
+    grace = end + timedelta(days=3)
+
+    def sync(expiry: str) -> None:
+        sync_subscription_from_customer_payload(
+            sub,
+            {
+                "subscriber": {
+                    "entitlements": {
+                        "premium": {
+                            "product_identifier": "monthly",
+                            "will_renew": False,
+                            "expires_date": expiry,
+                        }
+                    },
+                    "subscriptions": {"monthly": {"grace_period_expires_date": grace.isoformat()}},
+                }
+            },
+        )
+
+    sync(end.isoformat())
+    assert sub.status == "subscription_grace_period" and not sub.will_renew
+    assert sub.expires_at == grace
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException):
+        sync("invalid date")
+    assert sub.expires_at == grace
+
+
+def test_purchase_transfer_reconciles_both_accounts_atomically(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    original = _subscription(db)
+    original.status = "subscribed_active"
+    db.add(original)
+    db.commit()
+    _login(client, "13800000002")
+    recipient = _subscription(db)
+    sender_id, recipient_id = original.revenuecat_app_user_id, recipient.revenuecat_app_user_id
+    unavailable = True
+
+    def lookup(identity: str) -> dict[str, object]:
+        if identity == recipient_id and unavailable:
+            raise HTTPException(502, "商店暂不可用")
+        entitlements = (
+            {}
+            if identity == sender_id
+            else {"premium": {"product_identifier": "lifetime", "expires_date": None}}
+        )
+        return {"subscriber": {"entitlements": entitlements}}
+
+    monkeypatch.setattr("app.services.subscription_service.fetch_revenuecat_customer_info", lookup)
+    payload = {
+        "event": {
+            "type": "TRANSFER",
+            "id": "transfer-1",
+            "transferred_from": [sender_id],
+            "transferred_to": [recipient_id],
+        }
+    }
+
+    def notify() -> int:
+        return client.post(
+            "/api/revenuecat/webhook", headers={"Authorization": "test"}, json=payload
+        ).status_code
+
+    assert notify() == 502
+    db.refresh(original)
+    assert original.status == "subscribed_active"
+    unavailable = False
+    assert notify() == 200
+    db.refresh(original)
+    db.refresh(recipient)
+    assert original.status == "subscription_expired"
+    assert recipient.status == "subscribed_active" and recipient.expires_at is None
+    assert not recipient.will_renew
+    assert notify() == 200
+
+
+def test_purchase_alias_does_not_grant_another_local_account(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    purchaser = _subscription(db)
+    _login(client, "13800000002")
+    other = _subscription(db)
+
+    def snapshot(identity: str) -> dict[str, object]:
+        return {
+            "subscriber": {
+                "entitlements": {
+                    "premium": {"expires_date": None, "product_identifier": "lifetime"}
+                }
+            }
+        }
+
+    monkeypatch.setattr(
+        "app.services.subscription_service.fetch_revenuecat_customer_info", snapshot
+    )
+    event = {
+        "id": "alias-1",
+        "type": "RENEWAL",
+        "app_user_id": purchaser.revenuecat_app_user_id,
+        "aliases": [other.revenuecat_app_user_id],
+    }
+    response = client.post(
+        "/api/revenuecat/webhook", headers={"Authorization": "test"}, json={"event": event}
+    )
+    response.raise_for_status()
+    db.refresh(purchaser)
+    db.refresh(other)
+    assert purchaser.status == "subscribed_active"
+    assert other.status == "trial_active"
+
+
+def test_first_membership_lookup_keeps_family_purchase_created_by_parallel_login(
+    db: Session,
+) -> None:
+    from app.api.auth import ensure_admin_family
+    from app.services.subscription_service import ensure_subscription_for_user
+
+    user = _create_admin(db)
+    uid = user.account_id
+    assert user.family_id is None
+    with Session(db.get_bind()) as other:
+        current = other.get(User, uid)
+        assert current is not None
+        ensure_admin_family(other, current)
+        purchase = ensure_subscription_for_user(other, current)
+        purchase.status = "subscribed_active"
+        other.add(purchase)
+        other.commit()
+        identity = purchase.revenuecat_app_user_id
+
+    result = ensure_subscription_for_user(db, user)
+    assert result.revenuecat_app_user_id == identity
+    assert result.status == "subscribed_active"
+    assert len(db.exec(select(Subscription)).all()) == 1
+
+
+@pytest.mark.parametrize("store_data", [{"premium": None}, {"active": []}, {"active": None}])
+def test_malformed_store_entitlement_preserves_active_membership_until_verified(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, store_data: dict[str, object]
+) -> None:
+    token = _login(client)
+    sub = _subscription(db)
+    sub.status = "subscribed_active"
+    sub.product_id = "lifetime"
+    db.add(sub)
+    db.commit()
+    entitlements = dict(store_data)
+    monkeypatch.setattr(
+        "app.api.subscription.fetch_revenuecat_customer_info",
+        lambda _: {"subscriber": {"entitlements": entitlements}},
+    )
+    response = client.post("/api/subscription/sync", headers=_auth_header(token))
+    assert response.status_code == 502
+    db.refresh(sub)
+    assert sub.status == "subscribed_active"
+    entitlements.clear()
+    response = client.post("/api/subscription/sync", headers=_auth_header(token))
+    response.raise_for_status()
+    assert response.json()["subscription"]["status"] == "subscription_expired"
+
+
+def test_membership_dates_preserve_utc_across_database_and_app(
+    client: TestClient, db: Session
+) -> None:
+    token = _login(client)
+    sub = _subscription(db)
+    sub.status = "subscribed_active"
+    expiry = datetime.now(UTC).replace(hour=22, minute=0, second=0, microsecond=0) + timedelta(
+        days=1
+    )
+    sub.expires_at = expiry
+    db.add(sub)
+    db.commit()
+    data = client.get("/api/subscription/status", headers=_auth_header(token)).json()
+    assert datetime.fromisoformat(data["subscription_expires_at"]) == expiry
+    for field in ["trial_started_at", "trial_ends_at", "last_verified_at"]:
+        assert datetime.fromisoformat(data[field]).tzinfo is not None

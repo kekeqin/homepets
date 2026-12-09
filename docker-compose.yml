@@ -6,10 +6,10 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-pickstarpet}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pickstarpet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a private POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB:-pickstarpet}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${POSTGRES_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
@@ -24,9 +24,18 @@ services:
     image: pickstarpet:latest
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-pickstarpet}:${POSTGRES_PASSWORD:-pickstarpet}@db:5432/${POSTGRES_DB:-pickstarpet}
+      PERSONAL_ENROLLMENT_OPEN: ${PERSONAL_ENROLLMENT_OPEN:-true}
+      DATABASE_URL: "postgresql://"
+      PGHOST: db
+      PGUSER: ${POSTGRES_USER:-pickstarpet}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set a private POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-pickstarpet}
       DEBUG: ${DEBUG:-false}
-      SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-in-production}
+      SECRET_KEY: ${SECRET_KEY:-}
+      REVENUECAT_SECRET_API_KEY: ${REVENUECAT_SECRET_API_KEY:-}
+      REVENUECAT_PROJECT_ID: ${REVENUECAT_PROJECT_ID:-}
+      REVENUECAT_WEBHOOK_AUTH: ${REVENUECAT_WEBHOOK_AUTH:-}
+      REVENUECAT_ENTITLEMENT_ID: ${REVENUECAT_ENTITLEMENT_ID:-premium}
       ALIBABA_CLOUD_ACCESS_KEY_ID: ${ALIBABA_CLOUD_ACCESS_KEY_ID:-}
       ALIBABA_CLOUD_ACCESS_KEY_SECRET: ${ALIBABA_CLOUD_ACCESS_KEY_SECRET:-}
       ALIYUN_SMS_SIGN_NAME: ${ALIYUN_SMS_SIGN_NAME:-}
@@ -44,6 +53,7 @@ services:
       SMS_VERIFY_FAILURE_LIMIT_PER_IP: ${SMS_VERIFY_FAILURE_LIMIT_PER_IP:-30}
       SMS_VERIFY_FAILURE_WINDOW_SECONDS: ${SMS_VERIFY_FAILURE_WINDOW_SECONDS:-600}
       APPLE_SIGN_IN_CLIENT_IDS: ${APPLE_SIGN_IN_CLIENT_IDS:-com.kkqin.pickstarpet}
+      APPLE_SIGN_IN_CLIENT_SECRET: ${APPLE_SIGN_IN_CLIENT_SECRET:-}
       APPLE_SIGN_IN_KEYS_URL: ${APPLE_SIGN_IN_KEYS_URL:-https://appleid.apple.com/auth/keys}
       APPLE_SIGN_IN_TIMEOUT_SECONDS: ${APPLE_SIGN_IN_TIMEOUT_SECONDS:-5}
       APPLE_SIGN_IN_KEYS_CACHE_SECONDS: ${APPLE_SIGN_IN_KEYS_CACHE_SECONDS:-3600}

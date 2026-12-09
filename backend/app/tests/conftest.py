@@ -1,3 +1,4 @@
+import secrets
 from collections.abc import Generator
 
 import pytest
@@ -5,8 +6,9 @@ from fastapi.testclient import TestClient
 from sqlmodel import Session, SQLModel, create_engine
 from sqlmodel.pool import StaticPool
 
-from app.api import subscription as subscription_api
 from app.api.auth import sms_rate_limiter
+from app.core import database
+from app.core.config import settings
 from app.core.database import get_session
 from app.main import app
 
@@ -47,12 +49,17 @@ class FakeSmsVerificationClient:
 
 
 @pytest.fixture(autouse=True)
-def setup_db() -> Generator[None, None, None]:
-    subscription_api.settings.REVENUECAT_WEBHOOK_AUTH = None
+def setup_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    # TestClient also runs application startup, including schema migrations.
+    monkeypatch.setattr(database, "engine", test_engine)
+    monkeypatch.setattr(settings, "SECRET_KEY", secrets.token_urlsafe(32))
+    monkeypatch.setattr(settings, "REVENUECAT_SECRET_API_KEY", None)
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", None)
     sms_rate_limiter.reset()
     SQLModel.metadata.create_all(test_engine)
     yield
-    SQLModel.metadata.drop_all(test_engine)
+    # Closing the sole StaticPool connection discards the entire in-memory database.
+    test_engine.dispose()
 
 
 @pytest.fixture(autouse=True)
