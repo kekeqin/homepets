@@ -43,7 +43,7 @@ flutter build appbundle --dart-define=REVENUECAT_ANDROID_API_KEY=你的_android_
 
 ## 后端配置
 
-后端不要使用 Flutter 的 public SDK key。只有需要服务端验证订阅、同步会员状态、处理退款/过期事件或调用 RevenueCat REST API 时，才需要在 `backend/.env` 中配置：
+服务端验证订阅、同步会员状态和处理退款或过期事件时，需要以下配置。本地直接运行后端时填写 `backend/.env`。通过根目录 Docker Compose 部署时，将这些变量提供给运行 Compose 的进程，或通过 `docker compose --env-file` 指定部署环境文件。
 
 ```env
 REVENUECAT_SECRET_API_KEY=

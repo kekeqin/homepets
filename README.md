@@ -1,5 +1,19 @@
 ## 拾星小宠
 
+当前版本提供个人自我照顾和家庭养宠两种空间。个人用户通过完成日常小事带星芽旅行、读故事和装扮房间；旧家庭仍可使用原来的成员、任务和宠物。当前实施范围和上架顺序见[实施计划](plan.md)，iOS 真机流程见[TestFlight 验收](docs/personal-testflight.md)。
+
+## 运行与升级
+
+- 单机开发可在 `backend/` 运行 `uv sync` 和 `uv run uvicorn app.main:app --reload`。Flutter 在 `app/` 下运行。后端测试在 `backend/` 执行 `uv run pytest`，测试请求与启动迁移均使用隔离测试库。
+- 根目录 Compose 使用生产配置。启动之前通过运行环境提供私有 `SECRET_KEY`，并提供 `POSTGRES_PASSWORD`。数据库端口默认只绑定本机，已有远程数据库运维入口可显式设置 `POSTGRES_BIND_ADDRESS`。签名密钥生成方式见 [backend/.env.example](backend/.env.example)。升级已有部署时沿用现有私有密钥，更换密钥会使已签发的会话失效。
+- 根目录 Compose 从运行环境读取 RevenueCat 的项目、密钥、webhook 验证值和权益 ID。启用付费内容时按 [backend/.env.example](backend/.env.example) 填写。
+- 单独运行后端镜像时，默认 SQLite 数据目录为 `/app/data`。把具名卷挂载到该目录可在替换容器后保留数据。
+- `backend/docker-compose.yml` 用于本地开发。PostgreSQL 18 的具名卷应挂载到 `/var/lib/postgresql`。如果以前用这份开发配置启动过数据库，先从旧实例导出并核实数据，再切换卷。旧版子目录挂载可能将实际数据库留在匿名卷中。
+- Android 调试使用 debug 构建。签发 Android 内测或上架包时，在已被 Git 忽略的 `app/android/key.properties` 提供 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`；相对密钥库路径以 `app/android/app/` 为起点。缺少签名配置时，release 产物为未签名包。发布环境的 API 使用 HTTPS。
+
+<details>
+<summary>家庭版早期需求记录</summary>
+
 ## 介绍
 一款以家庭为主的宠物养成系统，可以帮助家长更好的与孩子进行沟通交流。家长与孩子之间可以进行多种互动。主要以完成各项任务来对宠物进行喂养，使宠物进行升级。这款软件可以有效提高家庭氛围，以及家长与孩子之间的互动。不仅可以使家长能监督孩子，也可以是孩子监督家长，使家庭更加和谐。父母与孩子之间形成一种相互进步的状态。
 
@@ -66,3 +80,4 @@ app 为 flutter 程序
 
 ## 依赖问题
 如果某个依赖没有安装，例如 uv flutter 等，请你指导我进行安装，或者询问我之后自动安装。
+</details>

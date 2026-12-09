@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 340" role="img" aria-labelledby="title">
+<title id="title">个人伙伴的三款轮廓草案。首版采用星芽。</title>
+<rect width="900" height="340" fill="#fff9ed"/>
+<g stroke="#52443e" stroke-width="4" stroke-linejoin="round">
+<g transform="translate(150,220)" fill="#ffdbaf">
+<path d="M30 -12 Q56 -18 66 -43 Q82 -48 69 -22 Q58 0 27 0Z"/>
+<path fill="#ffd377" d="m68 -57 4 9 10 1 -7 7 2 10 -9 -5 -9 4 2 -10 -7 -6 10 -1Z"/>
+<path d="M-42 -29 Q-49 -49 -39 -68 Q-60 -105 -39 -109 Q-26 -110 -20 -83 Q0 -94 23 -81 Q33 -109 49 -104 Q60 -99 44 -70 Q59 -39 43 -18 Q48 -2 29 -1 Q20 3 14 -4 Q-2 2 -18 -4 Q-40 6 -44 -5Z"/>
+</g>
+<g transform="translate(450,220)" fill="#cee0cb">
+<path d="M-70 -28 Q-90 -65 -51 -73 Q-48 -112 -11 -101 Q-2 -124 15 -113 Q24 -108 22 -95 Q59 -101 66 -70 Q94 -58 71 -29 Q61 -15 41 -15 L36 -1 Q16 6 9 -10 Q-12 -7 -23 -11 Q-38 5 -52 -3 L-54 -17Z"/>
+</g>
+<g transform="translate(750,220)" fill="#d4c6e9">
+<path d="M-42 -12 Q-59 -22 -45 -50 Q-36 -77 -8 -107 Q13 -131 14 -149 Q47 -121 28 -83 Q58 -66 55 -38 Q54 -9 31 -8 Q20 3 7 -6 Q-12 1 -23 -7Z"/>
+</g>
+</g>
+<g fill="#52443e"><circle cx="133" cy="164" r="3"/><circle cx="168" cy="164" r="3"/><circle cx="432" cy="165" r="3"/><circle cx="467" cy="165" r="3"/><circle cx="735" cy="169" r="3"/><circle cx="765" cy="169" r="3"/></g>
+<g text-anchor="middle" fill="#52443e" font-family="Microsoft YaHei,sans-serif"><g font-size="22"><text x="150" y="267">星芽 · 星尾睡鼠</text><text x="450" y="267">棉屿 · 云团伙伴</text><text x="750" y="267">小汐 · 潮汐精灵</text></g><g font-size="15"><text x="150" y="299">双耳支撑头饰，星尾露在衣物之外</text><text x="450" y="299">宽肩适合披肩，轮廓柔软舒展</text><text x="750" y="299">水滴形态，波纹随动作起伏</text></g></g></svg>
