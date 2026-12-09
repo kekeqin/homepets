@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart' show Options;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -7,12 +8,12 @@ import 'package:go_router/go_router.dart';
 import '../../core/api_error_helper.dart';
 import '../../core/support_links.dart';
 import '../../models/pet.dart';
+import '../../providers/family_provider.dart';
 import '../../models/user.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/subscription_provider.dart';
 import '../../widgets/pickstarpet_button.dart';
 import '../home/about_dialog.dart';
-import '../home/delete_account_dialog.dart';
 import '../home/edit_profile_dialog.dart';
 import '../home/logout_confirm_dialog.dart';
 import '../member/member_home_screen.dart';
@@ -47,57 +48,7 @@ class ProfileScreen extends ConsumerStatefulWidget {
 }
 
 class _ProfileScreenState extends ConsumerState<ProfileScreen> {
-  String _avatarEmoji = '';
-  int _petExperience = 0;
-  bool _loadingPetSummary = false;
   bool _paywallDialogVisible = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadAvatar();
-  }
-
-  Future<void> _loadAvatar() async {
-    final user = ref.read(authProvider).user;
-    if (user?.familyId == null) {
-      return;
-    }
-
-    setState(() => _loadingPetSummary = true);
-
-    try {
-      final dio = ref.read(apiClientProvider).dio;
-      final response = await dio.get('/api/families/${user!.familyId}/pets');
-      final pets = (response.data as List<dynamic>)
-          .map((item) => Pet.fromJson(item as Map<String, dynamic>))
-          .toList(growable: false);
-
-      Pet? myPet;
-      for (final pet in pets) {
-        if (pet.ownerId == user.id) {
-          myPet = pet;
-          break;
-        }
-      }
-
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _avatarEmoji = myPet?.displayEmoji ?? '';
-        _petExperience = myPet?.experience ?? 0;
-        _loadingPetSummary = false;
-      });
-    } catch (error) {
-      debugPrint('加载个人宠物摘要失败: $error');
-      if (!mounted) {
-        return;
-      }
-      setState(() => _loadingPetSummary = false);
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -150,6 +101,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   ) {
     final bottomPadding = MediaQuery.paddingOf(context).bottom;
     final readOnly = ref.watch(coreMutationBlockedProvider);
+    final familyId = user.familyId;
+    final pet = familyId == null
+        ? const AsyncData<Pet?>(null)
+        : ref.watch(profilePetProvider((user.id, familyId)));
     final roleLabel = readOnly
         ? '观看模式'
         : user.isAdmin
@@ -165,7 +120,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
           const SizedBox(height: 18),
           _ProfileHeroCard(
             nickname: user.nickname,
-            avatarEmoji: _avatarEmoji,
+            avatarEmoji: pet.asData?.value?.displayEmoji ?? '',
             roleLabel: roleLabel,
             points: user.points,
             hasFamily: user.familyId != null,
@@ -173,8 +128,11 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
           const SizedBox(height: 14),
           _ProfileMetricRow(
             points: user.points,
-            petExperience: _petExperience,
-            loadingPetSummary: _loadingPetSummary,
+            petExperience: pet.when(
+              data: (value) => '${value?.experience ?? 0}',
+              error: (_, _) => '暂未获取',
+              loading: () => '…',
+            ),
           ),
           const SizedBox(height: 26),
           const _ProfileSectionTitle('家庭与资料'),
@@ -242,7 +200,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             tone: _ProfilePalette.berry,
             toneSoft: _ProfilePalette.berrySoft,
             title: '删除账号/数据',
-            subtitle: '申请删除账号和家庭数据',
+            subtitle: '验证身份，注销账号及自己创建的家庭',
             onTap: _showDeleteAccountDialog,
           ),
           const SizedBox(height: 10),
@@ -297,27 +255,12 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   }
 
   Future<void> _editProfile(WidgetRef ref) async {
-    // Always allow opening edit profile so expired-trial users can still
-    // view/copy their public_id. Paywall is enforced only when saving changes.
-    User? loadedUser = ref.read(authProvider).user;
-    if (loadedUser == null) {
-      return;
-    }
-
-    try {
-      await ref.read(authProvider.notifier).refreshUser();
-      if (!mounted) {
-        return;
-      }
-      loadedUser = ref.read(authProvider).user ?? loadedUser;
-    } catch (_) {
-      // Keep the existing in-memory user if refresh fails.
-    }
-
-    final user = loadedUser;
-    if (user == null) {
-      return;
-    }
+    final owner = ref.read(authProvider).user?.id;
+    if (owner == null) return;
+    await ref.read(authProvider.notifier).refreshUser();
+    if (!mounted) return;
+    final user = ref.read(authProvider).user;
+    if (user == null || user.id != owner) return;
 
     final publicId = user.publicId;
     final result = await showEditProfileDialog(
@@ -327,7 +270,9 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       onPublicIdCopied: () => _showProfileSnackBar('专属 ID 已复制'),
     );
 
-    if (!mounted || result == null) {
+    if (!mounted ||
+        result == null ||
+        ref.read(authProvider).user?.id != owner) {
       return;
     }
 
@@ -343,7 +288,12 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
     try {
       final dio = ref.read(apiClientProvider).dio;
-      await dio.put('/api/users/${user.id}', data: {'nickname': nickname});
+      await dio.put(
+        '/api/users/${user.id}',
+        data: {'nickname': nickname},
+        options: Options(extra: {'expectedUserId': owner}),
+      );
+      if (!mounted || ref.read(authProvider).user?.id != owner) return;
       await ref.read(authProvider.notifier).refreshUser();
       if (!mounted) {
         return;
@@ -395,8 +345,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   }
 
   Future<void> _showDeleteAccountDialog() async {
-    final publicId = ref.read(authProvider).user?.publicId ?? '';
-    await showDeleteAccountDialog(context, expectedPublicId: publicId);
+    await context.push('/account/delete');
   }
 
   Future<bool> _showLogoutConfirmDialog(BuildContext context) {
@@ -550,15 +499,10 @@ class _ProfileHeroCard extends StatelessWidget {
 }
 
 class _ProfileMetricRow extends StatelessWidget {
-  const _ProfileMetricRow({
-    required this.points,
-    required this.petExperience,
-    required this.loadingPetSummary,
-  });
+  const _ProfileMetricRow({required this.points, required this.petExperience});
 
   final int points;
-  final int petExperience;
-  final bool loadingPetSummary;
+  final String petExperience;
 
   @override
   Widget build(BuildContext context) {
@@ -578,7 +522,7 @@ class _ProfileMetricRow extends StatelessWidget {
           child: _ProfileMetricCard(
             icon: Icons.pets_rounded,
             label: '宠物经验',
-            value: loadingPetSummary ? '...' : '$petExperience',
+            value: petExperience,
             tone: _ProfilePalette.sage,
             toneSoft: _ProfilePalette.sageSoft,
           ),
@@ -1060,4 +1004,3 @@ class _RoundIconButton extends StatelessWidget {
     );
   }
 }
-

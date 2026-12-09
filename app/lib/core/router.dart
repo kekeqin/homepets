@@ -5,6 +5,8 @@ import 'package:go_router/go_router.dart';
 import '../providers/auth_provider.dart';
 import '../providers/subscription_provider.dart';
 import '../screens/auth/login_screen.dart';
+import '../screens/personal/personal_screen.dart';
+import '../screens/personal/mode_entry.dart';
 import '../screens/home/home_scene_screen.dart';
 import '../screens/paywall/paywall_screen.dart';
 import '../screens/profile/legal_info_screen.dart';
@@ -31,16 +33,6 @@ final routerRefreshProvider = Provider<_RouterRefreshNotifier>((ref) {
 const appBootstrapPath = '/bootstrap';
 const appLoginPath = '/login';
 
-const _entitlementAllowedRoutes = {
-  '/paywall',
-  '/subscription/loading',
-  '/profile',
-  '/profile/legal/privacy',
-  '/profile/legal/terms',
-  '/support',
-  '/account/delete',
-};
-
 /// Resolves the next route from auth + subscription state.
 ///
 /// Login is only returned after auth has finished and the user is signed out.
@@ -58,46 +50,11 @@ String? resolveAppRedirect({
     return location == appLoginPath ? null : appLoginPath;
   }
 
-  String blockingPaywallRedirect(String returnRoute) {
-    final reason = Uri.encodeComponent(
-      subscriptionState.status?.reason ??
-          subscriptionState.lastEntitlementReason ??
-          'trial_expired',
-    );
-    return '/paywall?mode=blocking&reason=$reason&return=${Uri.encodeComponent(returnRoute)}';
+  if (location == appBootstrapPath ||
+      location == appLoginPath ||
+      location == '/subscription/loading') {
+    return '/start';
   }
-
-  if (location == appBootstrapPath || location == appLoginPath) {
-    if (!subscriptionState.isInitialized) {
-      return '/subscription/loading?return=${Uri.encodeComponent('/home')}';
-    }
-    if (subscriptionState.shouldBlockCoreAccess && !authState.viewOnly) {
-      return blockingPaywallRedirect('/home');
-    }
-    return '/home';
-  }
-
-  if (location == '/subscription/loading' && subscriptionState.isInitialized) {
-    final returnRoute = uri.queryParameters['return']?.trim().isNotEmpty == true
-        ? uri.queryParameters['return']!
-        : '/home';
-    if (subscriptionState.shouldBlockCoreAccess && !authState.viewOnly) {
-      return blockingPaywallRedirect(returnRoute);
-    }
-    return returnRoute;
-  }
-
-  if (!subscriptionState.isInitialized &&
-      !_entitlementAllowedRoutes.contains(location)) {
-    return '/subscription/loading?return=${Uri.encodeComponent(uri.toString())}';
-  }
-
-  if (subscriptionState.shouldBlockCoreAccess &&
-      !authState.viewOnly &&
-      !_entitlementAllowedRoutes.contains(location)) {
-    return blockingPaywallRedirect(uri.toString());
-  }
-
   return null;
 }
 
@@ -123,6 +80,27 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: appLoginPath,
         builder: (context, state) => const LoginScreen(),
+      ),
+      GoRoute(path: '/start', builder: (context, state) => const ModeEntry()),
+      GoRoute(
+        path: '/personal',
+        builder: (context, state) => const PersonalScreen(),
+        routes: [
+          GoRoute(
+            path: 'privacy',
+            builder: (context, state) => const LegalInfoScreen(
+              kind: LegalInfoKind.privacy,
+              personal: true,
+            ),
+          ),
+          GoRoute(
+            path: 'account-delete',
+            builder: (context, state) => const LegalInfoScreen(
+              kind: LegalInfoKind.accountDelete,
+              personal: true,
+            ),
+          ),
+        ],
       ),
       ShellRoute(
         builder: (context, state, child) => MainShell(child: child),
@@ -153,27 +131,9 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             path: '/paywall',
             builder: (context, state) {
-              final subscriptionState = ref.read(subscriptionProvider);
-              final mode =
-                  state.uri.queryParameters['mode'] == 'blocking' ||
-                      subscriptionState.shouldBlockCoreAccess
-                  ? PaywallMode.blocking
-                  : PaywallMode.optional;
-              final returnRoute = state.uri.queryParameters['return'];
-              final paywall = PaywallScreen(
-                mode: mode,
-                reason:
-                    state.uri.queryParameters['reason'] ??
-                    subscriptionState.status?.reason,
-                returnRoute: returnRoute,
+              return PaywallScreen(
+                returnRoute: state.uri.queryParameters['return'],
               );
-              if (_shouldShowHomeBehindPaywall(mode, returnRoute)) {
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [const HomeSceneScreen(), paywall],
-                );
-              }
-              return paywall;
             },
           ),
           GoRoute(
@@ -209,17 +169,6 @@ final routerProvider = Provider<GoRouter>((ref) {
     ],
   );
 });
-
-bool _shouldShowHomeBehindPaywall(PaywallMode mode, String? returnRoute) {
-  if (mode != PaywallMode.blocking) {
-    return false;
-  }
-  final route = returnRoute?.trim();
-  return route == null ||
-      route.isEmpty ||
-      route == '/home' ||
-      route.startsWith('/home?');
-}
 
 class MainShell extends StatelessWidget {
   const MainShell({super.key, required this.child});

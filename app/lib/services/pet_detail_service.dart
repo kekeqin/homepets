@@ -7,17 +7,13 @@ class PetDetailService {
   final ApiClient _apiClient;
 
   Future<List<PetHistoryEntry>> loadHistory(int petId) async {
-    try {
-      final response = await _apiClient.dio.get('/api/pets/$petId/history');
-      return _parseHistory(response.data);
-    } catch (_) {
-      return const <PetHistoryEntry>[];
-    }
+    final response = await _apiClient.dio.get('/api/pets/$petId/history');
+    return _parseHistory(response.data);
   }
 
   List<PetHistoryEntry> _parseHistory(dynamic payload) {
     if (payload is! List) {
-      return const <PetHistoryEntry>[];
+      throw const FormatException('宠物记录返回异常');
     }
 
     return payload

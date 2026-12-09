@@ -4,18 +4,18 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 120
 
-    integrations:
+    integrations: &ios_integrations
       # App Store Connect API key integration name in Codemagic UI (Team settings > Team integrations).
       app_store_connect: kkqin
 
-    environment:
+    environment: &ios_environment
       flutter: stable
       xcode: latest
       cocoapods: default
       ios_signing:
         distribution_type: app_store
         bundle_identifier: com.kkqin.pickstarpet
-      vars:
+      vars: &ios_vars
         XCODE_WORKSPACE: ios/Runner.xcworkspace
         XCODE_SCHEME: Runner
         APP_BUNDLE_ID: com.kkqin.pickstarpet
@@ -37,13 +37,13 @@ workflows:
           include: true
       cancel_previous_builds: true
 
-    cache:
+    cache: &ios_cache
       cache_paths:
         - $HOME/.pub-cache
         - $HOME/Library/Caches/CocoaPods
         - app/ios/Pods
 
-    scripts:
+    scripts: &ios_scripts
       - name: Show build tool versions
         working_directory: app
         script: |
@@ -94,6 +94,28 @@ workflows:
           # with "unbound variable" before you've configured them.
           : "${REVENUECAT_IOS_API_KEY:=}"
           : "${REVENUECAT_ANDROID_API_KEY:=}"
+          if [[ "${PERSONAL_TESTFLIGHT:-false}" == "true" ]]; then
+            API_BASE_URL=$(python3 - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+
+          base = os.environ.get("PERSONAL_BETA_API_URL", "").strip().rstrip("/")
+          try:
+              url = urlsplit(base)
+              port = url.port
+          except ValueError:
+              raise SystemExit("Set PERSONAL_BETA_API_URL to the HTTPS staging backend.")
+          if (url.scheme != "https" or not url.hostname or url.username is not None
+                  or port == 0 or url.netloc.endswith(":")
+                  or url.hostname.rstrip(".") == "pickstarpet.kkqin.com" or "?" in base or "#" in base
+                  or any(c.isspace() for c in base)):
+              raise SystemExit("Set PERSONAL_BETA_API_URL to the HTTPS staging backend.")
+          if not os.environ.get("REVENUECAT_IOS_API_KEY", "").startswith("appl_"):
+              raise SystemExit("Set the iOS app's RevenueCat public SDK key.")
+          print(base)
+          PY
+            )
+          fi
           flutter build ipa --release --verbose \
             --build-number=$PROJECT_BUILD_NUMBER \
             --dart-define=API_BASE_URL="$API_BASE_URL" \
@@ -108,13 +130,31 @@ workflows:
           mkdir -p ../build/ios/ipa
           cp build/ios/ipa/*.ipa ../build/ios/ipa/
 
-    artifacts:
+    artifacts: &ios_artifacts
       - app/build/ios/ipa/*.ipa
       - app/build/ios/archive/*.xcarchive
       - /tmp/xcodebuild_logs/*.log
 
-    publishing:
+    publishing: &ios_publishing
       app_store_connect:
         auth: integration
         submit_to_testflight: true
         submit_to_app_store: false
+
+  ios-personal-testflight:
+    name: 个人陪伴版 TestFlight
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    integrations: *ios_integrations
+    environment:
+      <<: *ios_environment
+      groups:
+        - personal_testflight
+      vars:
+        <<: *ios_vars
+        PERSONAL_TESTFLIGHT: "true"
+        API_BASE_URL: ""
+    cache: *ios_cache
+    scripts: *ios_scripts
+    artifacts: *ios_artifacts
+    publishing: *ios_publishing

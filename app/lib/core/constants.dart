@@ -6,10 +6,6 @@ class ApiConstants {
   static const String _developmentBaseUrl = 'http://10.0.2.2:8000';
   static const String productionBaseUrl = 'https://pickstarpet.kkqin.com';
 
-  /// 推广阶段：隐藏首页「7 天免费体验」提示条。
-  /// 推广结束后改为 `false` 即可恢复显示。
-  static const bool hideHomeFreeTrialBanner = true;
-
   static String get baseUrl => resolveBaseUrl(
     isProductionBuild: isProductionBuild,
     configuredBaseUrl: _configuredBaseUrl,
@@ -21,6 +17,20 @@ class ApiConstants {
   }) {
     final trimmedConfiguredBaseUrl = configuredBaseUrl.trim();
     if (trimmedConfiguredBaseUrl.isNotEmpty) {
+      if (isProductionBuild) {
+        final uri = Uri.tryParse(trimmedConfiguredBaseUrl);
+        if (uri == null ||
+            uri.scheme != 'https' ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty ||
+            uri.hasQuery ||
+            uri.hasFragment ||
+            uri.port < 1 ||
+            uri.port > 65535 ||
+            RegExp(r'\s').hasMatch(trimmedConfiguredBaseUrl)) {
+          throw StateError('发布版的 API_BASE_URL 需要有效的 HTTPS 服务地址');
+        }
+      }
       return trimmedConfiguredBaseUrl;
     }
     return isProductionBuild ? productionBaseUrl : _developmentBaseUrl;

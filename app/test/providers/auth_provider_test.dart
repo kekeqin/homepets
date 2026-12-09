@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pickstarpet/core/api_client.dart';
 import 'package:pickstarpet/core/auth_session_bus.dart';
 import 'package:pickstarpet/models/user.dart';
@@ -10,6 +11,7 @@ import 'package:pickstarpet/services/apple_sign_in_service.dart';
 import 'package:pickstarpet/services/auth_service.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late _HarnessAuthService authService;
   late AuthSessionBus sessionBus;
   late AuthNotifier notifier;
@@ -26,7 +28,7 @@ void main() {
   setUp(() {
     authService = _HarnessAuthService();
     sessionBus = AuthSessionBus();
-    notifier = AuthNotifier(authService, AppleSignInService(), sessionBus);
+    notifier = AuthNotifier(authService, _Apple(), sessionBus);
   });
 
   tearDown(() {
@@ -51,6 +53,89 @@ void main() {
     expect(notifier.state.isAuthenticated, isTrue);
     expect(notifier.state.user?.id, 1);
     expect(notifier.state.user?.familyId, 99);
+  });
+
+  test('启动时重新获取账号后，迟到的旧资料不会覆盖当前家庭', () async {
+    authService.tokenCompleter.complete('token');
+    await _flushMicrotasks();
+    final startup = authService.getMeCompleter;
+    expect(authService.getMeCalls, 1);
+
+    authService.getMeCompleter = Completer<User>()..complete(user);
+    await notifier.refreshUser();
+    expect(notifier.state.user?.familyId, 99);
+
+    startup.complete(
+      User(id: user.id, publicId: user.publicId, nickname: '家长', role: 'admin'),
+    );
+    await _flushMicrotasks();
+    expect(notifier.state.user?.familyId, 99);
+  });
+
+  for (final method in ['短信', 'Apple']) {
+    test('$method 登录成功后获取资料超时，恢复网络即可继续', () async {
+      authService.tokenCompleter.complete(null);
+      await _flushMicrotasks();
+      authService.getMeError = DioException(
+        requestOptions: RequestOptions(path: '/api/auth/me'),
+        type: DioExceptionType.receiveTimeout,
+      );
+      final accepted = method == 'Apple'
+          ? await notifier.loginWithApple()
+          : await notifier.login('13800000001', '123456');
+      expect(accepted, isTrue);
+      expect(authService.logoutCalls, 0);
+      expect(notifier.state.isAuthenticated, isTrue);
+      expect(notifier.state.user, isNull);
+      authService.getMeError = null;
+      authService.getMeCompleter.complete(user);
+      await notifier.refreshUser();
+      expect(notifier.state.user?.id, user.id);
+    });
+  }
+
+  test('退出后迟到的个人资料不能重新填进页面', () async {
+    authService.tokenCompleter.complete('token');
+    authService.getMeCompleter.complete(user);
+    await _flushMicrotasks();
+    authService.getMeCompleter = Completer<User>();
+    final refresh = notifier.refreshUser();
+    await notifier.logout();
+    authService.getMeCompleter.complete(user);
+    await refresh;
+    expect(notifier.state.user, isNull);
+    expect(notifier.state.isAuthenticated, isFalse);
+  });
+
+  test('服务端已注销后即使本地退出报错仍能正常结束并清理旧账号', () async {
+    SharedPreferences.setMockInitialValues({
+      'home_space_1': '/personal',
+      'pending_completion_1_9_8_7': 'retry',
+      'pending_completion_10_9_8_7': 'other',
+      'active_reminder_uid': 1,
+    });
+    authService.tokenCompleter.complete('token');
+    authService.getMeCompleter.complete(user);
+    await _flushMicrotasks();
+    authService.failLogout = true;
+    expect(
+      await notifier.deleteAccount(1, {'public_id': user.publicId}),
+      isTrue,
+    );
+    expect(notifier.state.isAuthenticated, isFalse);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('home_space_1'), isNull);
+    expect(prefs.getString('pending_completion_1_9_8_7'), isNull);
+    expect(prefs.getInt('active_reminder_uid'), isNull);
+    expect(prefs.getString('pending_completion_10_9_8_7'), 'other');
+  });
+
+  test('短信被限流时提示稍后再试', () async {
+    authService.tokenCompleter.complete(null);
+    await _flushMicrotasks();
+    final result = await notifier.sendSmsCode('13800000001');
+    expect(result, isNull);
+    expect(notifier.state.error, contains('频繁'));
   });
 
   test('goes to signed-out state when no saved token exists', () async {
@@ -122,11 +207,40 @@ class _HarnessAuthService extends AuthService {
   _HarnessAuthService() : super(_FakeApiClient());
 
   final tokenCompleter = Completer<String?>();
-  final getMeCompleter = Completer<User>();
+  var getMeCompleter = Completer<User>();
   DateTime? expiresAt = DateTime.now().toUtc().add(const Duration(days: 20));
   Object? getMeError;
   int getMeCalls = 0;
   int logoutCalls = 0;
+  bool failLogout = false;
+
+  @override
+  Future<String> login({required String phone, required String code}) async =>
+      'token';
+
+  @override
+  Future<String> loginWithApple({
+    required String identityToken,
+    required String authorizationCode,
+    String? nonce,
+    String? fullName,
+  }) async => 'token';
+
+  @override
+  Future<bool> deleteAccount(
+    int accountId,
+    Map<String, dynamic> confirmation,
+  ) async => true;
+
+  @override
+  Future<SmsCodeSendResult> sendSmsCode({required String phone}) async {
+    final request = RequestOptions(path: '/api/auth/sms');
+    throw DioException(
+      requestOptions: request,
+      response: Response<void>(requestOptions: request, statusCode: 429),
+      type: DioExceptionType.badResponse,
+    );
+  }
 
   @override
   Future<String?> getSavedToken() => tokenCompleter.future;
@@ -150,9 +264,19 @@ class _HarnessAuthService extends AuthService {
   @override
   Future<void> logout() async {
     logoutCalls++;
+    if (failLogout) throw Exception("设备暂时不能写入");
   }
 }
 
 class _FakeApiClient extends ApiClient {
   _FakeApiClient() : super(AuthSessionBus());
+}
+
+class _Apple extends AppleSignInService {
+  @override
+  Future<AppleSignInCredential> signIn() async => const AppleSignInCredential(
+    identityToken: 'identity',
+    authorizationCode: 'approved',
+    nonce: 'nonce',
+  );
 }

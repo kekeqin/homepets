@@ -3,10 +3,11 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/support_links.dart';
 import '../../widgets/app_modal_shell.dart';
 import '../../widgets/pickstarpet_button.dart';
 import '../../widgets/pickstarpet_text_field.dart';
+import '../personal/personal_paper_dialog.dart';
+import '../personal/personal_theme.dart';
 
 const String _deleteFrameAsset = 'assets/images/ui/setup/frame.webp';
 
@@ -47,21 +48,36 @@ const AppModalLayout _deleteDialogLayout = AppModalLayout(
 
 const List<String> _deleteRiskLines = [
   '删除后将无法再登录该账号。',
-  '家庭成员、宠物成长、任务与积分等数据通常会被一并清除，且无法恢复。',
-  '若你是家庭管理员，整户家庭相关数据也可能受到影响。',
-  '进行中的会员订阅不会因删号自动退款，需在应用商店自行管理。',
-  '提交后需人工核实处理，请确保专属 ID 填写正确。',
+  '个人伙伴、目标、旅行和心情记录将被删除，无法恢复。',
+  '你创建的家庭、儿童档案、宠物和任务也会删除。有独立账号的成员会保留自己的个人空间。',
+  '如有自动续费，请在应用商店管理订阅。',
+  '核对专属 ID 后，还需使用当前账号验证身份。',
 ];
 
 /// Settings-style wood panel to confirm account deletion by public ID.
 ///
-/// Returns `true` when the user confirms with a matching ID and the delete
-/// request email flow is started; `false` when cancelled.
+/// Returns `true` when the user confirms with a matching ID and the
+/// app may proceed to identity verification; `false` when cancelled.
 Future<bool> showDeleteAccountDialog(
   BuildContext context, {
   required String expectedPublicId,
   bool useRootNavigator = true,
+  bool personal = false,
 }) async {
+  Widget panel(BuildContext dialogContext) => _DeleteAccountDialogPanel(
+    expectedPublicId: expectedPublicId.trim(),
+    personal: personal,
+    onCancel: () => Navigator.of(dialogContext).pop(false),
+    onConfirmed: () => Navigator.of(dialogContext).pop(true),
+  );
+  if (personal) {
+    return await showDialog<bool>(
+          context: context,
+          useRootNavigator: useRootNavigator,
+          builder: panel,
+        ) ==
+        true;
+  }
   final result = await showAppModalDialog<bool>(
     context: context,
     useRootNavigator: useRootNavigator,
@@ -70,13 +86,7 @@ Future<bool> showDeleteAccountDialog(
     barrierTint: PickStarPetDialogTheme.barrierTint,
     beginScale: 0.96,
     beginYOffset: 16,
-    pageBuilder: (dialogContext) {
-      return _DeleteAccountDialogPanel(
-        expectedPublicId: expectedPublicId.trim(),
-        onCancel: () => Navigator.of(dialogContext).pop(false),
-        onConfirmed: () => Navigator.of(dialogContext).pop(true),
-      );
-    },
+    pageBuilder: panel,
   );
   return result == true;
 }
@@ -84,11 +94,13 @@ Future<bool> showDeleteAccountDialog(
 class _DeleteAccountDialogPanel extends StatefulWidget {
   const _DeleteAccountDialogPanel({
     required this.expectedPublicId,
+    required this.personal,
     required this.onCancel,
     required this.onConfirmed,
   });
 
   final String expectedPublicId;
+  final bool personal;
   final VoidCallback onCancel;
   final VoidCallback onConfirmed;
 
@@ -100,7 +112,6 @@ class _DeleteAccountDialogPanel extends StatefulWidget {
 class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
   late final TextEditingController _idController;
   String? _errorText;
-  bool _submitting = false;
 
   @override
   void initState() {
@@ -123,11 +134,7 @@ class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
     return input == expected;
   }
 
-  Future<void> _handleConfirm() async {
-    if (_submitting) {
-      return;
-    }
-
+  void _handleConfirm() {
     final input = _idController.text;
     if (widget.expectedPublicId.trim().isEmpty) {
       setState(() {
@@ -143,29 +150,76 @@ class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
       return;
     }
 
-    setState(() {
-      _errorText = null;
-      _submitting = true;
-    });
+    widget.onConfirmed();
+  }
 
-    try {
-      await SupportLinks.openDeleteAccountEmail(
-        context,
-        publicId: widget.expectedPublicId.trim().toUpperCase(),
-      );
-      if (!mounted) {
-        return;
-      }
-      widget.onConfirmed();
-    } finally {
-      if (mounted) {
-        setState(() => _submitting = false);
-      }
-    }
+  String get _idHelp => widget.expectedPublicId.isEmpty
+      ? '可在「编辑资料」中查看专属 ID'
+      : '当前专属 ID 为 ${widget.expectedPublicId}';
+
+  List<TextInputFormatter> get _idFormatters => [
+    FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9]')),
+    _UpperCaseTextFormatter(),
+  ];
+
+  Widget _paperPanel(BuildContext context) {
+    final theme = Theme.of(context);
+    return PersonalPaperDialog(
+      title: '删除账号',
+      actions: [
+        TextButton(onPressed: widget.onCancel, child: const Text('取消')),
+        FilledButton(
+          onPressed: _handleConfirm,
+          style: FilledButton.styleFrom(
+            backgroundColor: theme.colorScheme.error,
+            foregroundColor: theme.colorScheme.onError,
+          ),
+          child: const Text('确定'),
+        ),
+      ],
+      children: [
+        Text(
+          '删除账号前请仔细阅读以下风险：',
+          style: theme.textTheme.titleSmall?.copyWith(
+            color: theme.colorScheme.error,
+          ),
+        ),
+        const SizedBox(height: 8),
+        for (final line in _deleteRiskLines)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(
+              line,
+              style: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
+            ),
+          ),
+        const SizedBox(height: 12),
+        Text('请输入你的专属 ID 以确认删除', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 4),
+        Text(
+          _idHelp,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: PersonalPalette.muted,
+          ),
+        ),
+        const SizedBox(height: 10),
+        TextFormField(
+          controller: _idController,
+          maxLength: 16,
+          inputFormatters: _idFormatters,
+          textInputAction: TextInputAction.done,
+          decoration: personalFieldDecoration(
+            hintText: '请输入专属 ID',
+          ).copyWith(errorText: _errorText, errorMaxLines: 3, counterText: ''),
+          onFieldSubmitted: (_) => _handleConfirm(),
+        ),
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    if (widget.personal) return _paperPanel(context);
     return AppModalShell(
       layout: _deleteDialogLayout,
       minimumSafeArea: PickStarPetDialogGutter.mediumInsets,
@@ -250,9 +304,7 @@ class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
                                     ),
                                     const SizedBox(height: 8),
                                     Text(
-                                      widget.expectedPublicId.trim().isEmpty
-                                          ? '可在「编辑资料」中查看专属 ID'
-                                          : '专属 ID 可在「编辑资料」中查看或复制',
+                                      _idHelp,
                                       style: const TextStyle(
                                         color: _deleteMutedColor,
                                         fontFamily: 'PickStarPetFont',
@@ -269,12 +321,7 @@ class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
                                       textInputAction: TextInputAction.done,
                                       keyboardType: TextInputType.text,
                                       maxLength: 16,
-                                      inputFormatters: [
-                                        FilteringTextInputFormatter.allow(
-                                          RegExp(r'[A-Za-z0-9]'),
-                                        ),
-                                        _UpperCaseTextFormatter(),
-                                      ],
+                                      inputFormatters: _idFormatters,
                                       onFieldSubmitted: (_) {
                                         _handleConfirm();
                                       },
@@ -304,19 +351,15 @@ class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
                                     label: '取消',
                                     variant: PickStarPetButtonVariant.secondary,
                                     height: 52,
-                                    onPressed: _submitting
-                                        ? null
-                                        : widget.onCancel,
+                                    onPressed: widget.onCancel,
                                   ),
                                 ),
                                 const SizedBox(width: 12),
                                 Expanded(
                                   child: PickStarPetButton(
-                                    label: _submitting ? '处理中…' : '确定',
+                                    label: '确定',
                                     height: 52,
-                                    onPressed: _submitting
-                                        ? null
-                                        : _handleConfirm,
+                                    onPressed: _handleConfirm,
                                   ),
                                 ),
                               ],

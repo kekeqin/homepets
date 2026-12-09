@@ -1,6 +1,7 @@
 class User {
   final int id;
   final String publicId;
+  final String? purchaseIdentity;
   final String? phone;
   final String nickname;
   final String role;
@@ -11,6 +12,7 @@ class User {
   User({
     required this.id,
     required this.publicId,
+    this.purchaseIdentity,
     this.phone,
     required this.nickname,
     required this.role,
@@ -22,6 +24,7 @@ class User {
   factory User.fromJson(Map<String, dynamic> json) {
     return User(
       id: json['id'] as int,
+      purchaseIdentity: json['purchase_identity'] as String?,
       publicId: json['public_id']?.toString() ?? '',
       phone: json['phone'] as String?,
       nickname: json['nickname'] as String,

@@ -39,7 +39,7 @@ class SupportLinks {
     return mailtoUri(
       subject: '申请删除账号与数据',
       body: [
-        '请协助删除我的拾星小宠账号及相关家庭数据。',
+        '请协助删除我的拾星小宠账号及相关个人空间和家庭数据。',
         '',
         '注册方式（手机号 / Apple）：',
         if (normalizedPublicId.isNotEmpty) '专属 ID：$normalizedPublicId',

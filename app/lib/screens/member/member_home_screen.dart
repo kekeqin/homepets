@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -22,18 +25,32 @@ class _MemberHomeColors {
   static const pinkText = Color(0xFF8E4B6C);
 }
 
-class MemberHomeScreen extends ConsumerStatefulWidget {
+class MemberHomeScreen extends ConsumerWidget {
   const MemberHomeScreen({super.key});
 
   @override
-  ConsumerState<MemberHomeScreen> createState() => _MemberHomeScreenState();
+  Widget build(BuildContext context, WidgetRef ref) {
+    final member = ref.watch(
+      authProvider.select((state) => (state.user?.id, state.user?.familyId)),
+    );
+    return _MemberOverview(key: ValueKey(member));
+  }
 }
 
-class _MemberHomeScreenState extends ConsumerState<MemberHomeScreen> {
+class _MemberOverview extends ConsumerStatefulWidget {
+  const _MemberOverview({super.key});
+
+  @override
+  ConsumerState<_MemberOverview> createState() => _MemberOverviewState();
+}
+
+class _MemberOverviewState extends ConsumerState<_MemberOverview> {
   List<Pet> _myPets = [];
   List<Map<String, dynamic>> _todayTasks = [];
   List<Map<String, dynamic>> _recentActivities = [];
   bool _loading = true;
+  bool _loadFailed = false;
+  int _loadVersion = 0;
 
   @override
   void initState() {
@@ -42,29 +59,39 @@ class _MemberHomeScreenState extends ConsumerState<MemberHomeScreen> {
   }
 
   Future<void> _loadData() async {
+    if (!mounted) return;
+    final load = ++_loadVersion;
     final user = ref.read(authProvider).user;
     if (user?.familyId == null) {
-      if (!mounted) {
-        return;
-      }
       setState(() {
         _myPets = [];
         _todayTasks = [];
         _recentActivities = [];
         _loading = false;
+        _loadFailed = false;
       });
       return;
     }
 
     try {
+      unawaited(ref.read(authProvider.notifier).refreshUser());
       final dio = ref.read(apiClientProvider).dio;
       final familyId = user!.familyId!;
       final userId = user.id;
+      final options = Options(extra: {'expectedUserId': userId});
 
       final results = await Future.wait([
-        dio.get('/api/families/$familyId/pets'),
-        dio.get('/api/families/$familyId/tasks'),
-        dio.get('/api/families/$familyId/completions'),
+        dio.get('/api/families/$familyId/pets', options: options),
+        dio.get(
+          '/api/families/$familyId/tasks',
+          queryParameters: {'mine': true},
+          options: options,
+        ),
+        dio.get(
+          '/api/families/$familyId/completions',
+          queryParameters: {'mine': true},
+          options: options,
+        ),
       ]);
 
       final pets = (results[0].data as List)
@@ -74,42 +101,33 @@ class _MemberHomeScreenState extends ConsumerState<MemberHomeScreen> {
 
       final tasks = (results[1].data as List)
           .map((item) => Map<String, dynamic>.from(item as Map))
+          .where((task) => task['is_active'] != false)
           .toList();
-      final now = DateTime.now();
-      final today = DateTime(now.year, now.month, now.day);
-      final todayTasks = tasks.where((task) {
-        final dueDate = DateTime.tryParse((task['due_date'] ?? '').toString());
-        if (dueDate == null) {
-          return false;
-        }
-        final dueDay = DateTime(dueDate.year, dueDate.month, dueDate.day);
-        return dueDay == today;
-      }).toList();
 
-      final activities =
-          (results[2].data as List)
-              .map((item) => Map<String, dynamic>.from(item as Map))
-              .where((completion) => completion['member_id'] == userId)
-              .toList()
-            ..sort((a, b) {
-              final timeA = (a['created_at'] ?? '').toString();
-              final timeB = (b['created_at'] ?? '').toString();
-              return timeB.compareTo(timeA);
-            });
+      final activities = (results[2].data as List)
+          .map((item) => Map<String, dynamic>.from(item as Map))
+          .where((completion) => completion['member_id'] == userId)
+          .take(10)
+          .toList();
 
-      if (!mounted) {
+      if (!mounted || load != _loadVersion) {
         return;
       }
 
       setState(() {
         _myPets = pets;
-        _todayTasks = todayTasks;
-        _recentActivities = activities.take(10).toList();
+        _todayTasks = tasks;
+        _recentActivities = activities;
         _loading = false;
+        _loadFailed = false;
       });
-    } catch (_) {
-      if (mounted) {
-        setState(() => _loading = false);
+    } catch (error) {
+      debugPrint('成员主页加载失败：${error.runtimeType}');
+      if (mounted && load == _loadVersion) {
+        setState(() {
+          _loading = false;
+          _loadFailed = true;
+        });
       }
     }
   }
@@ -128,7 +146,9 @@ class _MemberHomeScreenState extends ConsumerState<MemberHomeScreen> {
   }
 
   String _formatTimeAgo(String raw) {
-    final date = DateTime.tryParse(raw);
+    final parsed = DateTime.tryParse(raw);
+    final date = (parsed?.isUtc == true ? parsed : DateTime.tryParse('${raw}Z'))
+        ?.toLocal();
     if (date == null) {
       return '';
     }
@@ -161,6 +181,22 @@ class _MemberHomeScreenState extends ConsumerState<MemberHomeScreen> {
       backgroundColor: _MemberHomeColors.background,
       body: _loading
           ? const Center(child: CircularProgressIndicator())
+          : _loadFailed
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('暂时无法加载成员主页'),
+                  TextButton(
+                    onPressed: () {
+                      setState(() => _loading = true);
+                      _loadData();
+                    },
+                    child: const Text('重试'),
+                  ),
+                ],
+              ),
+            )
           : RefreshIndicator(
               onRefresh: _loadData,
               child: Center(
@@ -283,6 +319,7 @@ class _MemberHomeScreenState extends ConsumerState<MemberHomeScreen> {
                                           points:
                                               activity['task_points'] as int? ??
                                               0,
+                                          status: activity['status'] as String?,
                                           timeLabel: _formatTimeAgo(
                                             (activity['created_at'] ?? '')
                                                 .toString(),
@@ -492,7 +529,10 @@ class _TaskCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final title = (task['title'] ?? '未命名任务').toString();
     final points = task['points'] as int? ?? 0;
-    final completed = task['is_completed'] == true;
+    final completed =
+        task['completed_today'] == true ||
+        task['status'] == 'completed' ||
+        task['is_completed'] == true;
     final type = (task['task_type'] ?? 'daily').toString();
     final badgeColor = switch (type) {
       'limited' => _MemberHomeColors.gold,
@@ -651,16 +691,32 @@ class _ActivityTile extends StatelessWidget {
   const _ActivityTile({
     required this.title,
     required this.points,
+    required this.status,
     required this.timeLabel,
   });
 
   final String title;
   final int points;
+  final String? status;
   final String timeLabel;
 
   @override
   Widget build(BuildContext context) {
-    final positive = points >= 0;
+    final (label, icon) = switch (status) {
+      'approved' when points < 0 => ('$points', Icons.remove_rounded),
+      'approved' => ('+$points', Icons.add_rounded),
+      'pending' => ('待确认', Icons.schedule_rounded),
+      'rejected' => ('未通过', Icons.close_rounded),
+      _ => ('已记录', Icons.history_rounded),
+    };
+    final (foreground, background) = switch (status) {
+      'approved' when points < 0 => (
+        _MemberHomeColors.pinkText,
+        _MemberHomeColors.pink,
+      ),
+      'approved' => (_MemberHomeColors.greenDark, const Color(0xFFD7ECCB)),
+      _ => (_MemberHomeColors.muted, _MemberHomeColors.card),
+    };
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -674,18 +730,11 @@ class _ActivityTile extends StatelessWidget {
             width: 40,
             height: 40,
             decoration: BoxDecoration(
-              color: positive
-                  ? const Color(0xFFD7ECCB)
-                  : _MemberHomeColors.pink,
+              color: background,
               borderRadius: BorderRadius.circular(999),
             ),
             alignment: Alignment.center,
-            child: Icon(
-              positive ? Icons.add_rounded : Icons.remove_rounded,
-              color: positive
-                  ? _MemberHomeColors.greenDark
-                  : _MemberHomeColors.pinkText,
-            ),
+            child: Icon(icon, color: foreground),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -712,13 +761,11 @@ class _ActivityTile extends StatelessWidget {
             ),
           ),
           Text(
-            '${positive ? '+' : ''}$points',
+            label,
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w900,
-              color: positive
-                  ? _MemberHomeColors.greenDark
-                  : _MemberHomeColors.pinkText,
+              color: foreground,
             ),
           ),
         ],

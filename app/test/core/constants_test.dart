@@ -13,6 +13,43 @@ void main() {
       );
     });
 
+    test('release accepts a usable HTTPS service base URL', () {
+      for (final value in [
+        'http://example.test',
+        'https:/missing-host',
+        'local',
+        'https://stage.example.test:65536',
+        'https://stage.example.test:0',
+        'https://stage.example.test:bad',
+        'https://user:password@stage.example.test',
+        'https://stage.example.test/api?debug=true',
+        'https://stage.example.test/api#base',
+        'https://stage example.test',
+      ]) {
+        expect(
+          () => ApiConstants.resolveBaseUrl(
+            isProductionBuild: true,
+            configuredBaseUrl: value,
+          ),
+          throwsStateError,
+        );
+      }
+      expect(
+        ApiConstants.resolveBaseUrl(
+          isProductionBuild: true,
+          configuredBaseUrl: 'https://stage.example.test:8443/api',
+        ),
+        'https://stage.example.test:8443/api',
+      );
+      expect(
+        ApiConstants.resolveBaseUrl(
+          isProductionBuild: false,
+          configuredBaseUrl: 'http://localhost:8000',
+        ),
+        'http://localhost:8000',
+      );
+    });
+
     test('uses production backend for production builds without override', () {
       expect(
         ApiConstants.resolveBaseUrl(

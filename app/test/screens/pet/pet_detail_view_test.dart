@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
@@ -12,6 +13,65 @@ import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/screens/pet/widgets/pet_detail_view.dart';
 
 void main() {
+  testWidgets('更换宠物后只显示新伙伴的记录，加载失败可重试', (tester) async {
+    final client = _TestApiClient();
+    final old = Completer<void>();
+    var fail = true;
+    client.dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (request, handler) async {
+          final isOld = request.path.contains('/10/');
+          if (isOld) await old.future;
+          if (!isOld && fail) {
+            handler.reject(
+              DioException(
+                requestOptions: request,
+                type: DioExceptionType.connectionError,
+              ),
+            );
+            return;
+          }
+          handler.resolve(
+            Response(
+              requestOptions: request,
+              data: [
+                {'title': isOld ? '旧记录' : '新记录', 'event_type': 'task'},
+              ],
+            ),
+          );
+        },
+      ),
+    );
+    final selected = ValueNotifier(10);
+    addTearDown(selected.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [apiClientProvider.overrideWithValue(client)],
+        child: MaterialApp(
+          home: ValueListenableBuilder<int>(
+            valueListenable: selected,
+            builder: (_, id, _) => Scaffold(
+              body: PetDetailView(pet: _testPet(id: id), embedded: true),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    selected.value = 11;
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.text('加载失败，点击重试'), findsOneWidget);
+    fail = false;
+    await tester.tap(find.text('加载失败，点击重试'));
+    await tester.pumpAndSettle();
+    expect(find.text('新记录'), findsOneWidget);
+    old.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('新记录'), findsOneWidget);
+    expect(find.text('旧记录'), findsNothing);
+  });
+
   testWidgets('shows pet owner name instead of feed count', (tester) async {
     final pet = _testPet(ownerNickname: 'OwnerNameUnique');
 
@@ -128,13 +188,14 @@ Matcher _closeToRect(Rect expected) {
 }
 
 Pet _testPet({
+  int id = 10,
   int level = 1,
   int experience = 0,
   int? levelThreshold = 100,
   String ownerNickname = 'Child',
 }) {
   return Pet(
-    id: 10,
+    id: id,
     name: 'Rabbit',
     petType: 'rabbit',
     petForm: 'pet',

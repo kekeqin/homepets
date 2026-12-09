@@ -59,6 +59,7 @@ void main() {
   testWidgets('collects pet type and pet name for an existing member', (
     tester,
   ) async {
+    _setSurface(tester, const Size(320, 568));
     SelectPetFlowResult? result;
 
     await tester.pumpWidget(
@@ -84,13 +85,26 @@ void main() {
     await tester.tap(find.text('open-select'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byKey(const Key('family_add_member_pet_type_cat')));
+    final dog = find.byKey(const Key('family_add_member_pet_type_dog'));
+    expect(dog.hitTestable(), findsOneWidget);
+    await tester.tap(dog);
     await tester.pumpAndSettle();
 
     final petNameField = tester.widget<TextField>(
       find.byKey(const Key('family_select_pet_name_field')),
     );
-    expect(petNameField.controller?.text, '小猫');
+    expect(petNameField.controller?.text, '小狗');
+    final selected = find.byWidgetPredicate(
+      (widget) => widget is Semantics && widget.properties.selected == true,
+    );
+    expect(find.descendant(of: selected, matching: dog), findsOneWidget);
+    expect(
+      find.descendant(
+        of: selected,
+        matching: find.byKey(const Key('family_add_member_pet_type_cat')),
+      ),
+      findsNothing,
+    );
 
     await tester.enterText(
       find.byKey(const Key('family_select_pet_name_field')),
@@ -101,8 +115,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(result, isNotNull);
-    expect(result?.petType, 'cat');
+    expect(result?.petType, 'dog');
     expect(result?.petName, '米米');
+    expect(tester.takeException(), isNull);
   });
   testWidgets('lays existing member pet choices in two compact rows on phone', (
     tester,

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flame_riverpod/flame_riverpod.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,9 +12,12 @@ import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/providers/subscription_provider.dart';
 import 'package:pickstarpet/screens/auth/login_screen.dart';
+import 'package:pickstarpet/screens/home/game/home_scene_game.dart';
 import 'package:pickstarpet/services/apple_sign_in_service.dart';
 import 'package:pickstarpet/services/auth_service.dart';
 import 'package:pickstarpet/services/subscription_service.dart';
+import 'package:pickstarpet/widgets/pickstarpet_button.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('resolveAppRedirect', () {
@@ -80,7 +84,7 @@ void main() {
           location: appBootstrapPath,
           uri: Uri.parse(appBootstrapPath),
         ),
-        '/subscription/loading?return=${Uri.encodeComponent('/home')}',
+        '/start',
       );
       expect(
         resolveAppRedirect(
@@ -89,7 +93,7 @@ void main() {
           location: appBootstrapPath,
           uri: Uri.parse(appBootstrapPath),
         ),
-        '/home',
+        '/start',
       );
       expect(
         resolveAppRedirect(
@@ -101,9 +105,51 @@ void main() {
           location: appLoginPath,
           uri: Uri.parse(appLoginPath),
         ),
-        '/paywall?mode=blocking&reason=trial_expired&return=${Uri.encodeComponent('/home')}',
+        '/start',
       );
     });
+  });
+
+  testWidgets('窄屏从商店链接或家庭首页打开星愿屋，确认后回到家庭', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    addTearDown(tester.view.reset);
+    final auth = _HarnessAuthService()..tokenCompleter.complete('token');
+    final container = _routerContainer(authService: auth);
+    addTearDown(container.dispose);
+    await tester.pumpWidget(_routerApp(container));
+    final router = container.read(routerProvider);
+    await _pumpUntil(
+      tester,
+      () => container.read(authProvider).isAuthenticated,
+    );
+    router.go('/shop');
+    final action = find.widgetWithText(PickStarPetButton, '知道了');
+    Future<void> closeNotice() async {
+      await _pumpUntil(tester, () => find.text('星愿屋完善中').evaluate().isNotEmpty);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(action.hitTestable(), findsOneWidget);
+      await tester.tap(action);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+      expect(action, findsNothing);
+      expect(
+        router.routerDelegate.currentConfiguration.uri.toString(),
+        '/home',
+      );
+    }
+
+    await closeNotice();
+    final scene = tester.widget<RiverpodAwareGameWidget<HomeSceneGame>>(
+      find.byType(RiverpodAwareGameWidget<HomeSceneGame>),
+    );
+    scene.game!.onOpenShop!();
+    await closeNotice();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
   });
 
   group('cold start router', () {
@@ -135,12 +181,10 @@ void main() {
       );
 
       expect(container.read(authProvider).isAuthenticated, isTrue);
-      expect(
-        router.routerDelegate.currentConfiguration.uri.path,
-        '/subscription/loading',
-      );
+      expect(router.routerDelegate.currentConfiguration.uri.path, '/start');
       expect(find.byType(LoginScreen), findsNothing);
-      expect(find.text('正在确认会员状态...'), findsOneWidget);
+      expect(find.text('正在获取账号信息'), findsOneWidget);
+      expect(find.text('重新获取账号'), findsOneWidget);
     });
 
     testWidgets('shows login only after confirming there is no session', (

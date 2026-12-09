@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-const String membershipRequiredMessage = '试用期已结束，请开通会员后继续操作';
+const String membershipRequiredMessage = '当前家庭处于只读状态';
 
 class MembershipTopNotice {
   MembershipTopNotice._();

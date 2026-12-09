@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -12,6 +11,7 @@ import '../core/token_refresh_policy.dart';
 import '../models/user.dart';
 import '../services/apple_sign_in_service.dart';
 import '../services/auth_service.dart';
+import '../services/companion_reminders.dart';
 
 final authSessionBusProvider = Provider<AuthSessionBus>((ref) {
   final bus = AuthSessionBus();
@@ -130,7 +130,8 @@ class AuthNotifier extends StateNotifier<AuthState> {
       return;
     }
 
-    // Local credential is still valid — enter the app before network restore.
+    // The entry screen can retry the profile while this request is in flight.
+    final refresh = ++_profileVersion;
     state = state.copyWith(
       isAuthenticated: true,
       isLoading: false,
@@ -146,7 +147,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       }
 
       final user = await _authService.getMe();
-      if (!_isAuthRequestActive(requestVersion)) {
+      if (!_isAuthRequestActive(requestVersion) || refresh != _profileVersion) {
         return;
       }
 
@@ -167,7 +168,8 @@ class AuthNotifier extends StateNotifier<AuthState> {
       // Network jitter / timeouts / 5xx must not force re-login.
       if (shouldForceReLoginOnSessionError(error)) {
         await _forceUnauthenticated();
-        return;
+      } else if (refresh == _profileVersion && state.user == null) {
+        state = state.copyWith(error: '暂时无法读取账号，请检查网络后重试。');
       }
     }
   }
@@ -177,8 +179,9 @@ class AuthNotifier extends StateNotifier<AuthState> {
   }
 
   Future<void> _forceUnauthenticated() async {
+    final version = ++_authRequestVersion;
     await _authService.logout();
-    if (!mounted) {
+    if (!_isAuthRequestActive(version)) {
       return;
     }
     state = state.copyWith(
@@ -196,20 +199,13 @@ class AuthNotifier extends StateNotifier<AuthState> {
     try {
       return await _authService.sendSmsCode(phone: phone);
     } catch (error) {
-      if (kDebugMode &&
-          error is DioException &&
-          error.response?.statusCode == 429) {
-        return const SmsCodeSendResult(cooldownSeconds: 0);
-      }
-
       state = state.copyWith(
         isInitialized: true,
         error: friendlyApiErrorMessage(
           error,
           fallbackMessage:
               '\u9a8c\u8bc1\u7801\u53d1\u9001\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
-          networkMessage:
-              '\u65e0\u6cd5\u8fde\u63a5\u670d\u52a1\u5668\uff0c\u8bf7\u5148\u542f\u52a8\u540e\u7aef',
+          networkMessage: '暂时连不上服务，请检查网络后重试',
           statusMessages: const {
             429:
                 '\u83b7\u53d6\u592a\u9891\u7e41\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5',
@@ -222,33 +218,38 @@ class AuthNotifier extends StateNotifier<AuthState> {
     }
   }
 
+  Future<bool> _loadSignedInUser(int version) async {
+    if (!_isAuthRequestActive(version)) return false;
+    final refresh = ++_profileVersion;
+    state = const AuthState(isAuthenticated: true, isInitialized: true);
+    try {
+      final user = await _authService.getMe();
+      if (_isAuthRequestActive(version) && refresh == _profileVersion) {
+        state = state.copyWith(user: user);
+      }
+    } catch (error) {
+      if (shouldForceReLoginOnSessionError(error)) rethrow;
+      if (_isAuthRequestActive(version) && refresh == _profileVersion) {
+        state = state.copyWith(error: '暂时无法读取账号，请检查网络后重试。');
+      }
+    }
+    return _isAuthRequestActive(version);
+  }
+
   Future<bool> login(String phone, String code) async {
     final requestVersion = ++_authRequestVersion;
     state = state.copyWith(isLoading: true, isInitialized: true, error: null);
 
     try {
       await _authService.login(phone: phone, code: code);
-      final user = await _authService.getMe();
-
-      if (requestVersion != _authRequestVersion) {
-        return false;
-      }
-
-      state = state.copyWith(
-        isAuthenticated: true,
-        isLoading: false,
-        isInitialized: true,
-        user: user,
-        error: null,
-        viewOnly: false,
-      );
-      return true;
+      return await _loadSignedInUser(requestVersion);
     } catch (error) {
       if (requestVersion != _authRequestVersion) {
         return false;
       }
 
       await _authService.logout();
+      if (!_isAuthRequestActive(requestVersion)) return false;
       state = state.copyWith(
         isAuthenticated: false,
         isLoading: false,
@@ -260,8 +261,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
               '\u767b\u5f55\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
           unauthorizedMessage:
               '\u9a8c\u8bc1\u7801\u9519\u8bef\u6216\u5df2\u8fc7\u671f',
-          networkMessage:
-              '\u65e0\u6cd5\u8fde\u63a5\u670d\u52a1\u5668\uff0c\u8bf7\u5148\u542f\u52a8\u540e\u7aef',
+          networkMessage: '暂时连不上服务，请检查网络后重试',
           statusMessages: const {
             429:
                 '\u5c1d\u8bd5\u6b21\u6570\u8fc7\u591a\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5',
@@ -280,27 +280,14 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
     try {
       final credential = await _appleSignInService.signIn();
+      if (!_isAuthRequestActive(requestVersion)) return false;
       await _authService.loginWithApple(
         identityToken: credential.identityToken,
         authorizationCode: credential.authorizationCode,
         nonce: credential.nonce,
         fullName: credential.fullName,
       );
-      final user = await _authService.getMe();
-
-      if (requestVersion != _authRequestVersion) {
-        return false;
-      }
-
-      state = state.copyWith(
-        isAuthenticated: true,
-        isLoading: false,
-        isInitialized: true,
-        user: user,
-        error: null,
-        viewOnly: false,
-      );
-      return true;
+      return await _loadSignedInUser(requestVersion);
     } on AppleSignInCanceledException {
       if (requestVersion != _authRequestVersion) {
         return false;
@@ -329,6 +316,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       }
 
       await _authService.logout();
+      if (!_isAuthRequestActive(requestVersion)) return false;
       state = state.copyWith(
         isAuthenticated: false,
         isLoading: false,
@@ -340,8 +328,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
               '\u82f9\u679c\u767b\u5f55\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
           unauthorizedMessage:
               '\u82f9\u679c\u767b\u5f55\u51ed\u8bc1\u65e0\u6548\uff0c\u8bf7\u91cd\u65b0\u6388\u6743',
-          networkMessage:
-              '\u65e0\u6cd5\u8fde\u63a5\u670d\u52a1\u5668\uff0c\u8bf7\u5148\u542f\u52a8\u540e\u7aef',
+          networkMessage: '暂时连不上服务，请检查网络后重试',
           statusMessages: const {
             422:
                 '\u82f9\u679c\u767b\u5f55\u8fd4\u56de\u7684\u4fe1\u606f\u4e0d\u5b8c\u6574',
@@ -371,10 +358,34 @@ class AuthNotifier extends StateNotifier<AuthState> {
     return '\u82f9\u679c\u767b\u5f55\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5';
   }
 
-  Future<void> logout() async {
-    _authRequestVersion++;
-    await _authService.logout();
-    state = const AuthState(isInitialized: true);
+  Future<bool> deleteAccount(int uid, Map<String, dynamic> confirmation) async {
+    if (state.user?.id != uid) throw StateError('账号已切换，请重新操作');
+    final requestVersion = _authRequestVersion;
+    final manual = await _authService.deleteAccount(uid, confirmation);
+    if (_isAuthRequestActive(requestVersion) && state.user?.id == uid) {
+      await _endSession(accountErased: true);
+    }
+    try {
+      await CompanionReminders.forget(uid, account: true);
+    } on Exception catch (error) {
+      debugPrint('账号已注销，本机偏好清理失败：${error.runtimeType}');
+    }
+    return manual;
+  }
+
+  Future<void> logout() => _endSession();
+
+  Future<void> _endSession({bool accountErased = false}) async {
+    final version = ++_authRequestVersion;
+    try {
+      await _authService.logout();
+    } on Exception catch (error) {
+      if (!accountErased) rethrow;
+      debugPrint('账号已注销，本机登录凭据清理失败：${error.runtimeType}');
+    }
+    if (_isAuthRequestActive(version)) {
+      state = const AuthState(isInitialized: true);
+    }
   }
 
   Future<void> handleUnauthorized() async {
@@ -384,23 +395,31 @@ class AuthNotifier extends StateNotifier<AuthState> {
 
     _handlingUnauthorized = true;
     try {
-      _authRequestVersion++;
-      await _authService.logout();
-      state = const AuthState(isInitialized: true);
+      await logout();
     } finally {
       _handlingUnauthorized = false;
     }
   }
+
+  int _profileVersion = 0;
 
   Future<void> refreshUser() async {
     if (!state.isAuthenticated) {
       return;
     }
 
+    final version = _authRequestVersion;
+    final refresh = ++_profileVersion;
     try {
       final user = await _authService.getMe();
-      state = state.copyWith(user: user);
-    } catch (_) {}
+      if (_isAuthRequestActive(version) &&
+          refresh == _profileVersion &&
+          state.isAuthenticated) {
+        state = state.copyWith(user: user, error: null);
+      }
+    } catch (error) {
+      debugPrint('Account refresh failed: ${error.runtimeType}');
+    }
   }
 
   void toggleViewOnly() {

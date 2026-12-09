@@ -1,0 +1,152 @@
+import 'dart:math';
+
+import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../providers/auth_provider.dart';
+
+typedef Json = Map<String, dynamic>;
+
+String newPersonalSubmissionId() {
+  final random = Random.secure();
+  return List.generate(
+    16,
+    (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+}
+
+typedef JournalSnapshot = ({List<Json> entries, String? key});
+final personalServiceProvider = Provider(
+  (ref) => PersonalService(
+    ref.watch(apiClientProvider).dio,
+    owner: () => ref.read(authProvider).user?.id,
+  ),
+);
+final personalHomeProvider = FutureProvider.autoDispose.family<Json, int?>((
+  ref,
+  account,
+) {
+  return ref.watch(personalServiceProvider).home();
+});
+
+class PersonalService {
+  PersonalService(this.dio, {this.owner});
+  final int? Function()? owner;
+  final Dio dio;
+  Options options([
+    String? proof,
+    String? day,
+    String? journalKey,
+    String? companionId,
+  ]) => Options(
+    extra: {'expectedUserId': ?owner?.call()},
+    headers: {
+      'X-Utc-Offset': DateTime.now().timeZoneOffset.inMinutes,
+      'X-Journal-Proof': ?proof,
+      'X-Journal-Space': ?journalKey,
+      'X-Personal-Day': ?day,
+      'X-Companion-Id': ?companionId,
+    },
+  );
+  Future<Json> home() async => (await dio.get<Json>(
+    '/api/personal',
+    queryParameters: {'journey_limit': 12},
+    options: options(),
+  )).data!;
+  Future<Json> archive(int before) async => (await dio.get<Json>(
+    '/api/personal/journeys',
+    queryParameters: {'before': before},
+    options: options(),
+  )).data!;
+  Future<Json> postForDay(String path, String day, [Json? data]) =>
+      _post(path, data, options(null, day));
+  Future<Json> postInSpace(
+    String companionId,
+    String path, {
+    Json? data,
+    String? day,
+  }) => _post(path, data, options(null, day, null, companionId));
+  Future<void> renameCompanion(
+    String companionId,
+    String previous,
+    String name,
+  ) async {
+    await dio.put(
+      '/api/personal/companion/name',
+      options: options(),
+      data: {
+        'companion_id': companionId,
+        'previous_name': previous,
+        'name': name,
+      },
+    );
+  }
+
+  Future<void> eraseCompanion(String companionId, String proof) async {
+    await dio.delete(
+      '/api/personal',
+      options: options(proof, null, null, companionId),
+    );
+  }
+
+  Future<Json> post(String path, [Json? data, String? proof]) =>
+      _post(path, data, options(proof));
+  Future<Json> _post(String path, Json? data, Options requestOptions) async =>
+      (await dio.post<Json>(
+        '/api/personal$path',
+        data: data,
+        options: requestOptions,
+      )).data!;
+  Future<void> editGoal(int id, Json data) async {
+    await dio.put('/api/personal/goals/$id', data: data, options: options());
+  }
+
+  Future<JournalSnapshot> moods(String proof, {String? journalKey}) async {
+    final response = await dio.get<List>(
+      '/api/personal/moods',
+      options: options(proof, null, journalKey),
+    );
+    return (
+      entries: response.data!.cast<Json>(),
+      key: response.headers.value('X-Journal-Space'),
+    );
+  }
+
+  Future<void> erase(String path, String proof, {String? journalKey}) async {
+    await dio.delete(
+      '/api/personal$path',
+      options: options(proof, null, journalKey),
+    );
+  }
+
+  Future<String> verify(String method, Json data) async =>
+      (await dio.post<Json>(
+            '/api/auth/$method?personal=true&journal=true',
+            data: data,
+            options: options(),
+          )).data!['access_token']
+          as String;
+}
+
+bool isPersonalConflict(Object error) =>
+    error is DioException && error.response?.statusCode == 409;
+
+bool isPersonalConnectionFailure(Object? error) =>
+    error is DioException &&
+    switch (error.type) {
+      DioExceptionType.connectionError ||
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.receiveTimeout => true,
+      _ => false,
+    };
+
+String personalError(Object error) {
+  if (error is DioException) {
+    final data = error.response?.data;
+    if (data is Map && data['detail'] is String) {
+      return data['detail'] as String;
+    }
+    return '连接未成功，请检查网络后重试。';
+  }
+  return '操作未完成，请再试一次。';
+}

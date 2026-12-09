@@ -17,16 +17,7 @@ final subscriptionProvider =
     });
 
 final coreMutationBlockedProvider = Provider<bool>((ref) {
-  final authState = ref.watch(authProvider);
-  if (authState.viewOnly) {
-    return true;
-  }
-  final subscriptionState = ref.watch(subscriptionProvider);
-  if (!subscriptionState.isInitialized) {
-    return true;
-  }
-  return !subscriptionState.accessAllowed ||
-      subscriptionState.shouldBlockCoreAccess;
+  return ref.watch(authProvider).viewOnly;
 });
 
 bool homeGuideBlockedByEntitlement(AuthState authState) {
@@ -86,11 +77,14 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
       }
       if (!next.isAuthenticated) {
         _requestVersion++;
+        _syncing = null;
         state = const SubscriptionState(isInitialized: true);
         return;
       }
       if (previous?.user?.id != next.user?.id ||
           previous?.isAuthenticated != next.isAuthenticated) {
+        _syncing = null;
+        state = const SubscriptionState();
         refresh();
       }
     });
@@ -115,6 +109,7 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
   late final ProviderSubscription<AuthState> _authSubscription;
   late final StreamSubscription<SubscriptionAccessEvent> _accessSubscription;
   int _requestVersion = 0;
+  Future<bool>? _syncing;
 
   Future<void> refresh({bool forceBlockingFallback = false}) async {
     if (!_ref.read(authProvider).isAuthenticated) {
@@ -122,6 +117,11 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
       return;
     }
 
+    final syncing = _syncing;
+    if (syncing != null) {
+      await syncing;
+      return;
+    }
     final requestVersion = ++_requestVersion;
     state = state.copyWith(isLoading: true, error: null);
 
@@ -152,16 +152,32 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
   }
 
   Future<bool> syncAfterStorePurchase({
-    String? revenueCatAppUserId,
-    ClientSubscriptionEntitlement? entitlement,
-  }) async {
+    required int accountId,
+    required String revenueCatAppUserId,
+  }) {
+    if (_ref.read(authProvider).user?.id != accountId) {
+      return Future.value(false);
+    }
+    final pending = _syncing;
+    if (pending != null) return pending;
+    final next = _verifyPurchase(accountId, revenueCatAppUserId);
+    _syncing = next;
+    return next.whenComplete(() {
+      if (identical(_syncing, next)) _syncing = null;
+    });
+  }
+
+  Future<bool> _verifyPurchase(
+    int accountId,
+    String revenueCatAppUserId,
+  ) async {
     final requestVersion = ++_requestVersion;
     state = state.copyWith(isLoading: true, error: null);
 
     try {
       final status = await _service.syncStatus(
         revenueCatAppUserId: revenueCatAppUserId,
-        entitlement: entitlement,
+        accountId: accountId,
       );
       if (!mounted || requestVersion != _requestVersion) {
         return false;
@@ -175,7 +191,7 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
       if (status.accessAllowed) {
         _ref.read(authProvider.notifier).setViewOnly(false);
       }
-      return status.accessAllowed;
+      return status.isPremiumActive;
     } catch (_) {
       if (!mounted || requestVersion != _requestVersion) {
         return false;

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/router.dart';
 import 'providers/revenue_cat_provider.dart';
+import 'providers/auth_provider.dart';
+import 'services/companion_reminders.dart';
 import 'providers/subscription_provider.dart';
 
 void main() {
@@ -13,12 +15,26 @@ class PickStarPetApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    ref.listen<AuthState>(authProvider, (previous, next) {
+      if (!next.isInitialized) return;
+      final uid = next.user?.id;
+      if (next.isAuthenticated && uid != null && uid != previous?.user?.id) {
+        CompanionReminders.restore(
+          uid,
+          () => context.mounted && ref.read(authProvider).user?.id == uid,
+        );
+      } else if (!next.isAuthenticated &&
+          (previous?.isAuthenticated == true ||
+              previous?.isInitialized != true)) {
+        CompanionReminders.suspend(previous?.user?.id);
+      }
+    });
     final router = ref.watch(routerProvider);
     ref.watch(revenueCatProvider.select((state) => state.isInitialized));
     ref.watch(subscriptionProvider.select((state) => state.isInitialized));
 
     return MaterialApp.router(
-      title: '家庭宠物',
+      title: '拾星小宠',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.orange),

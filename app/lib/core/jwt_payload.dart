@@ -16,6 +16,10 @@ DateTime? readJwtExpiry(String token) {
   return null;
 }
 
+/// Locally bind an outgoing request to the selected account. The API verifies the token.
+int? readJwtUserId(String token) =>
+    int.tryParse(_decodeJwtPayload(token)?['sub']?.toString() ?? '');
+
 Map<String, dynamic>? _decodeJwtPayload(String token) {
   final parts = token.split('.');
   if (parts.length < 2) {

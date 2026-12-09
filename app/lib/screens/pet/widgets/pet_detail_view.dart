@@ -56,6 +56,8 @@ class PetDetailView extends ConsumerStatefulWidget {
 class _PetDetailViewState extends ConsumerState<PetDetailView> {
   List<PetHistoryEntry> _history = const <PetHistoryEntry>[];
   bool _loading = false;
+  bool _historyFailed = false;
+  int _historyVersion = 0;
 
   PetDetailService get _service =>
       PetDetailService(ref.read(apiClientProvider));
@@ -75,15 +77,27 @@ class _PetDetailViewState extends ConsumerState<PetDetailView> {
   }
 
   Future<void> _loadHistory() async {
-    setState(() => _loading = true);
-    final history = await _service.loadHistory(widget.pet.id);
-    if (!mounted) {
-      return;
-    }
+    final version = ++_historyVersion;
     setState(() {
-      _history = history;
-      _loading = false;
+      _history = const [];
+      _loading = true;
+      _historyFailed = false;
     });
+    try {
+      final history = await _service.loadHistory(widget.pet.id);
+      if (!mounted || version != _historyVersion) return;
+      setState(() {
+        _history = history;
+        _loading = false;
+      });
+    } catch (error) {
+      debugPrint('宠物记录加载失败：${error.runtimeType}');
+      if (!mounted || version != _historyVersion) return;
+      setState(() {
+        _historyFailed = true;
+        _loading = false;
+      });
+    }
   }
 
   @override
@@ -122,6 +136,7 @@ class _PetDetailViewState extends ConsumerState<PetDetailView> {
                       recentTasks: _buildRecentTasks(),
                       statusLabel: _statusStampLabel(pet),
                       loading: _loading,
+                      retryHistory: _historyFailed ? _loadHistory : null,
                       onClose: widget.onClose,
                     ),
                   ),
@@ -538,6 +553,7 @@ class _ProfileCard extends StatelessWidget {
     required this.recentTasks,
     required this.statusLabel,
     required this.loading,
+    required this.retryHistory,
     required this.onClose,
   });
 
@@ -549,6 +565,7 @@ class _ProfileCard extends StatelessWidget {
   final List<_InteractionData> recentTasks;
   final String statusLabel;
   final bool loading;
+  final VoidCallback? retryHistory;
   final VoidCallback? onClose;
 
   @override
@@ -598,6 +615,7 @@ class _ProfileCard extends StatelessWidget {
               key: PetDetailView.recentTasksPanelKey,
               tasks: recentTasks,
               loading: loading,
+              onRetry: retryHistory,
             ),
           ),
           Positioned.fromRect(
@@ -944,10 +962,12 @@ class _RecentTasksPanel extends StatelessWidget {
     super.key,
     required this.tasks,
     required this.loading,
+    required this.onRetry,
   });
 
   final List<_InteractionData> tasks;
   final bool loading;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -988,6 +1008,16 @@ class _RecentTasksPanel extends StatelessWidget {
                 fontWeight: FontWeight.w900,
                 color: _PetDetailColors.softInk,
               ),
+            ),
+          )
+        else if (onRetry != null)
+          Positioned(
+            left: 24,
+            right: 24,
+            top: 78,
+            child: TextButton(
+              onPressed: onRetry,
+              child: const Text('加载失败，点击重试'),
             ),
           )
         else if (tasks.isEmpty)

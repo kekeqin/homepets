@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/core/api_client.dart';
 import 'package:pickstarpet/core/auth_session_bus.dart';
-import 'package:pickstarpet/core/ui/adaptive_design_layout.dart';
 import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/screens/auth/login_screen.dart';
@@ -115,115 +114,79 @@ void main() {
     expect(find.text('开发验证码：123456'), findsOneWidget);
   });
 
-  testWidgets('login panel follows adaptive design coordinates', (
-    tester,
-  ) async {
-    final authService = _FakeAuthService();
-
-    Future<Rect> pumpAt(Size viewportSize) async {
-      tester.view.physicalSize = viewportSize;
-      tester.view.devicePixelRatio = 1;
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [authServiceProvider.overrideWithValue(authService)],
-          child: const MaterialApp(home: LoginScreen()),
-        ),
-      );
-      await tester.pumpAndSettle();
-      return tester.getRect(find.byKey(LoginScreen.panelKey));
-    }
-
-    final compactRect = await pumpAt(const Size(390, 844));
-    expect(LoginScreen.loginPanelRect.top, 455);
-
-    final compactGeometry = AdaptiveDesignLayoutGeometry.resolve(
-      viewportSize: const Size(390, 844),
-      designSize: LoginScreen.designSize,
-      minimumInsets: LoginScreen.minimumInsets,
-    );
-    expect(
-      compactRect.left,
-      closeTo(
-        compactGeometry.toScreenRect(LoginScreen.loginPanelRect).left,
-        0.01,
-      ),
-    );
-    expect(
-      compactRect.top,
-      closeTo(compactGeometry.toScreenRect(LoginScreen.loginPanelRect).top, 1),
-    );
-    expect(
-      compactRect.width,
-      closeTo(
-        compactGeometry.toScreenRect(LoginScreen.loginPanelRect).width,
-        0.01,
-      ),
-    );
-
-    await tester.pumpWidget(const SizedBox.shrink());
-    final tallRect = await pumpAt(const Size(430, 932));
-    final tallGeometry = AdaptiveDesignLayoutGeometry.resolve(
-      viewportSize: const Size(430, 932),
-      designSize: LoginScreen.designSize,
-      minimumInsets: LoginScreen.minimumInsets,
-    );
-    expect(
-      tallRect.left,
-      closeTo(tallGeometry.toScreenRect(LoginScreen.loginPanelRect).left, 0.01),
-    );
-    expect(
-      tallRect.top,
-      closeTo(tallGeometry.toScreenRect(LoginScreen.loginPanelRect).top, 1),
-    );
-    expect(
-      tallRect.width,
-      closeTo(
-        tallGeometry.toScreenRect(LoginScreen.loginPanelRect).width,
-        0.01,
-      ),
-    );
-
+  testWidgets('小屏和大字号下可滚动到验证码、登录和协议', (tester) async {
+    final auth = _FakeAuthService();
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          authServiceProvider.overrideWithValue(auth),
+          appleSignInServiceProvider.overrideWithValue(
+            _FakeAppleSignInService(),
+          ),
+        ],
+        child: MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: const TextScaler.linear(2)),
+            child: child!,
+          ),
+          home: const LoginScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final send = find.byKey(LoginScreen.sendCodeButtonKey);
+    await tester.ensureVisible(send);
+    expect(tester.getSize(send).height, greaterThanOrEqualTo(48));
+    await tester.enterText(find.byType(TextFormField).first, '13800000001');
+    await tester.ensureVisible(send);
+    await tester.tap(send);
+    await tester.pump();
+    expect(auth.sendCodeCalls, 1);
+    expect(find.text('验证码已发送到尾号 0001 的手机'), findsOneWidget);
+    final apple = find.byKey(LoginScreen.appleButtonKey);
+    await tester.ensureVisible(apple);
+    await tester.pump();
+    expect(tester.getSize(apple).height, greaterThan(52));
+    await tester.ensureVisible(find.text('隐私政策'));
+    expect(find.text('隐私政策').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
-  testWidgets('keyboard lifts login panel without scaling it down', (
-    tester,
-  ) async {
-    final authService = _FakeAuthService();
-
-    tester.view.physicalSize = const Size(390, 844);
+  testWidgets('键盘打开后可以填写验证码并点到登录', (tester) async {
+    final auth = _FakeAuthService();
+    tester.view.physicalSize = const Size(320, 568);
     tester.view.devicePixelRatio = 1;
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [authServiceProvider.overrideWithValue(authService)],
-        child: const MaterialApp(home: LoginScreen()),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final restingRect = tester.getRect(find.byKey(LoginScreen.panelKey));
-
-    tester.view.viewInsets = const FakeViewPadding(bottom: 320);
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [authServiceProvider.overrideWithValue(authService)],
-        child: const MaterialApp(home: LoginScreen()),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    final keyboardRect = tester.getRect(find.byKey(LoginScreen.panelKey));
-    const keyboardTop = 844 - 320;
-
-    expect(keyboardRect.width, closeTo(restingRect.width, 0.01));
-    expect(keyboardRect.height, closeTo(restingRect.height, 0.01));
-    expect(keyboardRect.top, lessThan(restingRect.top));
-    expect(keyboardRect.bottom, lessThanOrEqualTo(keyboardTop - 16 + 0.01));
-
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetViewInsets);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [authServiceProvider.overrideWithValue(auth)],
+        child: const MaterialApp(home: LoginScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    for (final (index, value) in [(0, '13800000001'), (1, '123456')]) {
+      final field = find.byType(TextFormField).at(index);
+      await tester.ensureVisible(field);
+      await tester.enterText(field, value);
+    }
+    final submit = find.byKey(LoginScreen.submitButtonKey);
+    await tester.ensureVisible(submit);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(submit).bottom, lessThanOrEqualTo(268));
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(auth.loginCalls, 1);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('send code failure shows visible feedback', (tester) async {

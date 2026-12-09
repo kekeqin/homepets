@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'dart:ui' as ui;
 
+import 'package:dio/dio.dart' show Options;
 import 'package:flame_riverpod/flame_riverpod.dart';
 
 import 'package:flutter/material.dart';
@@ -17,22 +18,22 @@ import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/api_error_helper.dart';
-import '../../core/constants.dart';
 import '../../core/ui/sprite_atlas.dart';
 
 import '../../models/pet.dart';
 import '../../models/pet_artwork.dart';
-import '../../models/user.dart';
 
 import '../../providers/auth_provider.dart';
 import '../../providers/family_provider.dart';
 import '../../providers/subscription_provider.dart';
 import '../../widgets/app_modal_shell.dart';
+import '../../widgets/pickstarpet_button.dart';
 import '../../widgets/pickstarpet_dialog.dart';
 import '../../widgets/pickstarpet_select_field.dart';
 import '../../widgets/membership_top_notice.dart';
 import '../../widgets/source_scaled_rrect_border.dart';
 
+import '../personal/mode_entry.dart';
 import '../family/family_screen.dart';
 import '../family/models/family_member_view_data.dart';
 import '../family/models/family_screen_state.dart';
@@ -44,7 +45,6 @@ import 'guide/home_guide_controller.dart';
 import 'guide/home_guide_overlay.dart';
 import '../../core/support_links.dart';
 import 'about_dialog.dart';
-import 'delete_account_dialog.dart';
 import 'edit_profile_dialog.dart';
 import 'logout_confirm_dialog.dart';
 import 'settings_dialog.dart';
@@ -222,6 +222,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   bool _familyPanelVisible = false;
   bool _shopPanelVisible = false;
   bool _settingsPanelVisible = false;
+
   /// When true, the next settings dialog open will also show paywall on top so
   /// settings stays behind the membership sheet (e.g. save profile while blocked).
   bool _pendingPaywallOverSettings = false;
@@ -236,6 +237,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   bool _didPrecacheTaskPanelAssets = false;
   String? _taskPanelPressedInteractionKey;
   int? _taskPanelCompletingTaskId;
+  bool _choosingCompletion = false;
+  int _taskLoadVersion = 0, _petLoadVersion = 0;
   HomeGuideController? _homeGuideController;
   HomeGuideProgress? _homeGuideProgress;
   bool _homeGuideLoading = true;
@@ -678,11 +681,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         return;
       }
       _showTopSnackBar('引导已完成，开始体验吧');
-      await Future<void>.delayed(_topSnackBarDuration);
-      if (!mounted) {
-        return;
-      }
-      _openPaywall();
     });
   }
 
@@ -858,33 +856,15 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   /// Returns true when membership paywall should be shown after returning to
   /// settings (so paywall can stack on top of the reopened settings sheet).
   Future<bool> _showEditProfileDialog() async {
-    User? loadedUser = ref.read(authProvider).user;
-
-    if (loadedUser == null) {
-      _showTopSnackBar(
-        '\u8bf7\u5148\u767b\u5f55\u540e\u518d\u7f16\u8f91\u8d44\u6599',
-      );
+    final owner = ref.read(authProvider).user?.id;
+    if (owner == null) {
+      _showTopSnackBar('请先登录后再编辑资料');
       return false;
     }
-
-    // Refresh so public_id is available after backend upgrades.
-    try {
-      await ref.read(authProvider.notifier).refreshUser();
-      if (!mounted) {
-        return false;
-      }
-      loadedUser = ref.read(authProvider).user ?? loadedUser;
-    } catch (_) {
-      // Keep the existing in-memory user if refresh fails.
-    }
-
-    final user = loadedUser;
-    if (user == null) {
-      return false;
-    }
-
-    // Admins can still view family name after trial expiry; mutating it is gated
-    // at save time so public_id remains visible in read-only mode.
+    await ref.read(authProvider.notifier).refreshUser();
+    if (!mounted) return false;
+    final user = ref.read(authProvider).user;
+    if (user == null || user.id != owner) return false;
     final canManageFamilyName = user.isAdmin && user.familyId != null;
 
     if (canManageFamilyName) {
@@ -904,6 +884,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       }
     }
 
+    if (!mounted || ref.read(authProvider).user?.id != owner) return false;
     final familyState = ref.read(familyProvider);
     final canEditFamilyName = canManageFamilyName && familyState.hasFamily;
     final publicId = user.publicId;
@@ -957,11 +938,14 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         await dio.put(
           '/api/users/${user.id}',
           data: {'nickname': nextNickname},
+          options: Options(extra: {'expectedUserId': owner}),
         );
+        if (!mounted || ref.read(authProvider).user?.id != owner) return false;
         await ref.read(authProvider.notifier).refreshUser();
         shouldReloadFamilyAfterNicknameChange = user.familyId != null;
       }
 
+      if (!mounted || ref.read(authProvider).user?.id != owner) return false;
       if (familyNameChanged) {
         await ref
             .read(familyProvider.notifier)
@@ -994,8 +978,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   }
 
   Future<void> _showDeleteAccountDialog() async {
-    final publicId = ref.read(authProvider).user?.publicId ?? '';
-    await showDeleteAccountDialog(context, expectedPublicId: publicId);
+    await context.push('/account/delete');
   }
 
   /// About dialog loop: after privacy / terms / support (or delete dialog)
@@ -1058,32 +1041,54 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
 
     _shopPanelVisible = true;
-    await showPickStarPetDialog<void>(
+    await showAppModalDialog<void>(
       context: context,
       barrierLabel: 'shop_coming_soon',
-      minimumSafeArea: PickStarPetDialogGutter.smallInsets,
-      showInnerBorder: false,
-      title: '星愿屋完善中',
-      contentBuilder: (dialogContext) {
-        return const Text(
-          '星愿屋还在完善中，我们会尽快上线。',
-          style: TextStyle(
-            color: Color(0xFF6F563D),
-            fontSize: 16,
-            fontWeight: FontWeight.w700,
-            height: 1.4,
-            letterSpacing: 0,
+      blurSigma: 6,
+      barrierTint: PickStarPetDialogTheme.barrierTint,
+      beginScale: 0.95,
+      beginYOffset: 16,
+      pageBuilder: (dialogContext) => PickStarPetDialog(
+        minimumSafeArea: PickStarPetDialogGutter.mediumInsets,
+        title: '星愿屋完善中',
+        background: Image.asset(
+          FamilyPopupAssets.cardPanel,
+          fit: BoxFit.fill,
+          excludeFromSemantics: true,
+        ),
+        actions: [
+          Center(
+            child: PickStarPetButton(
+              width: 156,
+              label: '知道了',
+              onPressed: () => Navigator.of(dialogContext).pop(),
+            ),
           ),
-        );
-      },
-      actionsBuilder: (dialogContext) {
-        return <Widget>[
-          _ShopConfirmActionButton(
-            label: '知道了',
-            onPressed: () => Navigator.of(dialogContext).pop(),
-          ),
-        ];
-      },
+        ],
+        child: Row(
+          children: [
+            Image.asset(
+              'assets/images/ui/home/home_shop.webp',
+              width: 56,
+              height: 64,
+              fit: BoxFit.contain,
+              excludeFromSemantics: true,
+            ),
+            const SizedBox(width: 12),
+            const Expanded(
+              child: Text(
+                '星愿屋还在完善中，我们会尽快上线。',
+                style: TextStyle(
+                  color: Color(0xFF6F563D),
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  height: 1.4,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
     _shopPanelVisible = false;
 
@@ -1360,6 +1365,26 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
+    final title = taskLabel.trim();
+    List<Map<String, dynamic>> matches() => _homeTasks
+        .where((task) => task['title']?.toString().trim() == title)
+        .toList();
+    var tasks = matches();
+    if (tasks.isEmpty) {
+      await _loadHomeTasks();
+      if (!mounted) return;
+      tasks = matches();
+    }
+    if (tasks.isEmpty) {
+      _showTopSnackBar('任务已更新，请重新选择');
+      return;
+    }
+    if (tasks.length > 1) {
+      _showTopSnackBar('有同名任务，请在任务列表中选择对应的一行');
+      if (!_taskPanelVisible) _handleTaskStickerTap();
+      return;
+    }
+    final selected = tasks.single;
     final overlayBox =
         Overlay.of(context).context.findRenderObject() as RenderBox?;
     if (overlayBox == null) {
@@ -1375,13 +1400,13 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
     switch (action) {
       case _TaskPanelRowAction.edit:
-        await _editTaskByLabel(taskLabel);
+        await _editTask(selected);
         break;
       case _TaskPanelRowAction.delete:
-        await _deleteTaskByLabel(taskLabel);
+        await _deleteTask(selected);
         break;
       case _TaskPanelRowAction.complete:
-        await _completeTaskByLabel(taskLabel);
+        await _completeTask(selected);
         break;
       case null:
         break;
@@ -2025,9 +2050,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
                       checkboxPressKey,
                       delayed: true,
                     ),
-                    onTap: completing
-                        ? null
-                        : () => _completeTaskByLabel(taskTitle),
+                    onTap: completing ? null : () => _completeTask(task),
                     child: const SizedBox.expand(),
                   ),
                 ),
@@ -2046,9 +2069,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
                       bodyPressKey,
                       delayed: true,
                     ),
-                    onTap: completing
-                        ? null
-                        : () => _editTaskByLabel(taskTitle),
+                    onTap: completing ? null : () => _editTask(task),
                     child: const SizedBox.expand(),
                   ),
                 ),
@@ -2324,7 +2345,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     );
   }
 
-  Future<void> _editTaskByLabel(String taskLabel) async {
+  Future<void> _editTask(Map<String, dynamic> targetTask) async {
     if (_isReadOnlyAfterTrial) {
       _showReadOnlyPaywall();
       return;
@@ -2341,41 +2362,22 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    var targetTask = _findHomeTaskByLabel(taskLabel);
-
-    if (targetTask == null) {
-      await _loadHomeTasks();
-      if (!mounted) {
-        return;
-      }
-
-      targetTask = _findHomeTaskByLabel(taskLabel);
-    }
-
-    if (targetTask == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            '\u672a\u627e\u5230\u8be5\u4efb\u52a1\uff0c\u8bf7\u91cd\u8bd5',
-          ),
-        ),
-      );
-
-      return;
-    }
-
+    final owner = ref.read(authProvider).user?.id;
+    if (owner == null) return;
     final editedTask = await _showTaskEditorDialog(
-      initialTaskLabel: (targetTask['title'] ?? taskLabel).toString(),
+      initialTaskLabel: (targetTask['title'] ?? '').toString(),
       initialTaskPoints: _asInt(targetTask['points'], fallback: 10),
       isEditing: true,
     );
 
-    if (!mounted || editedTask == null) {
+    if (!mounted ||
+        editedTask == null ||
+        ref.read(authProvider).user?.id != owner) {
       return;
     }
 
     if (editedTask.deleteRequested) {
-      await _deleteTaskByLabel(taskLabel);
+      await _deleteTask(targetTask);
       return;
     }
 
@@ -2396,19 +2398,13 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     try {
       final dio = ref.read(apiClientProvider).dio;
 
-      final oldTaskLabel = (targetTask['title'] ?? taskLabel).toString().trim();
-
       await dio.put(
         '/api/tasks/$taskId',
         data: {'title': editedTask.taskLabel, 'points': editedTask.points},
+        options: Options(extra: {'expectedUserId': owner}),
       );
 
-      _game.updateTaskItem(
-        oldTaskLabel: oldTaskLabel,
-        newTaskLabel: editedTask.taskLabel,
-        points: editedTask.points,
-      );
-
+      if (!mounted) return;
       await _loadHomeTasks();
     } catch (error) {
       if (mounted) {
@@ -2422,7 +2418,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  Future<void> _deleteTaskByLabel(String taskLabel) async {
+  Future<void> _deleteTask(Map<String, dynamic> targetTask) async {
     if (_isReadOnlyAfterTrial) {
       _showReadOnlyPaywall();
       return;
@@ -2439,32 +2435,13 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    final shouldDelete = await _confirmDeleteTask(taskLabel);
+    final owner = ref.read(authProvider).user?.id;
+    if (owner == null) return;
+    final shouldDelete = await _confirmDeleteTask(
+      (targetTask['title'] ?? '').toString(),
+    );
 
     if (!mounted || !shouldDelete) {
-      return;
-    }
-
-    var targetTask = _findHomeTaskByLabel(taskLabel);
-
-    if (targetTask == null) {
-      await _loadHomeTasks();
-      if (!mounted) {
-        return;
-      }
-
-      targetTask = _findHomeTaskByLabel(taskLabel);
-    }
-
-    if (targetTask == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            '\u672a\u627e\u5230\u8be5\u4efb\u52a1\uff0c\u8bf7\u91cd\u8bd5',
-          ),
-        ),
-      );
-
       return;
     }
 
@@ -2485,9 +2462,12 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     try {
       final dio = ref.read(apiClientProvider).dio;
 
-      await dio.delete('/api/tasks/$taskId');
+      await dio.delete(
+        '/api/tasks/$taskId',
+        options: Options(extra: {'expectedUserId': owner}),
+      );
 
-      _game.removeTaskItem((targetTask['title'] ?? taskLabel).toString());
+      if (!mounted) return;
 
       await _loadHomeTasks();
     } catch (error) {
@@ -2502,32 +2482,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  Future<void> _completeTaskByLabel(String taskLabel) async {
+  Future<void> _completeTask(Map<String, dynamic> targetTask) async {
     if (!_canCompleteTasks) {
       _showReadOnlyPaywall();
-      return;
-    }
-
-    var targetTask = _findHomeTaskByLabel(taskLabel);
-
-    if (targetTask == null) {
-      await _loadHomeTasks();
-      if (!mounted) {
-        return;
-      }
-
-      targetTask = _findHomeTaskByLabel(taskLabel);
-    }
-
-    if (targetTask == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            '\u672a\u627e\u5230\u8be5\u4efb\u52a1\uff0c\u8bf7\u91cd\u8bd5',
-          ),
-        ),
-      );
-
       return;
     }
 
@@ -2546,9 +2503,21 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    final memberId = await _pickCompletionMemberId();
-
-    if (!mounted || memberId == null) {
+    if (_choosingCompletion || _taskPanelCompletingTaskId != null) return;
+    final user = ref.read(authProvider).user;
+    final familyId = user?.familyId;
+    if (user == null || familyId == null) return;
+    _choosingCompletion = true;
+    final int? memberId;
+    try {
+      memberId = await _pickCompletionMemberId();
+    } finally {
+      _choosingCompletion = false;
+    }
+    if (!mounted ||
+        memberId == null ||
+        ref.read(authProvider).user?.id != user.id ||
+        ref.read(authProvider).user?.familyId != familyId) {
       return;
     }
 
@@ -2556,15 +2525,18 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     final reactionPetBefore = _petForOwner(previousPets, memberId);
 
     try {
-      final dio = ref.read(apiClientProvider).dio;
-
-      await dio.post(
-        '/api/tasks/$taskId/completions',
-        data: {'member_id': memberId},
-      );
-
-      if (mounted) {
-        setState(() => _taskPanelCompletingTaskId = taskId);
+      setState(() => _taskPanelCompletingTaskId = taskId);
+      final awardedPoints = await ref
+          .read(familyServiceProvider)
+          .submitCompletion(
+            accountId: user.id,
+            familyId: familyId,
+            memberId: memberId,
+            taskId: taskId,
+          );
+      if (!mounted) return;
+      if (memberId == user.id && ref.read(authProvider).user?.id == user.id) {
+        unawaited(ref.read(authProvider.notifier).refreshUser());
       }
 
       await Future<void>.delayed(_taskCompletionFeedbackDuration);
@@ -2580,9 +2552,10 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
           reactionPetAfter != null &&
           reactionPetAfter.level > reactionPetBefore.level;
       final fallbackPetId = reactionPetBefore?.id ?? reactionPetAfter?.id;
+      final points = awardedPoints ?? taskPoints;
       final reactionMessage = leveledUp
           ? '升级啦！Lv.${reactionPetAfter.level}'
-          : _taskCompletionMessageFor(taskPoints);
+          : _taskCompletionMessageFor(points);
 
       await _loadHomeTasks();
 
@@ -2601,7 +2574,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       _game.playPetCompletionReaction(
         petId: fallbackPetId,
         message: reactionMessage,
-        points: taskPoints,
+        points: points,
         leveledUp: leveledUp,
         level: reactionPetAfter?.level,
       );
@@ -2777,7 +2750,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    if (user?.familyId == null) {
+    final familyId = user?.familyId;
+    if (user == null || familyId == null) {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('请先创建家庭后再添加任务')));
@@ -2803,7 +2777,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
 
     try {
-      await _createTask(newTask);
+      await _createTask(newTask, user.id, familyId);
     } catch (error) {
       if (mounted) {
         showFriendlyApiErrorSnackBar(
@@ -2818,6 +2792,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
+    if (!mounted) return;
     _game.addTaskItem(newTask.taskLabel, points: newTask.points);
 
     try {
@@ -2834,21 +2809,20 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  Future<void> _createTask(_TaskEditorResult task) async {
+  Future<void> _createTask(
+    _TaskEditorResult task,
+    int accountId,
+    int familyId,
+  ) async {
     if (_isReadOnlyAfterTrial) {
       throw StateError(_membershipRequiredMessage);
     }
 
     final dio = ref.read(apiClientProvider).dio;
-    final familyId = ref.read(authProvider).user?.familyId;
-
-    if (familyId == null) {
-      throw StateError('请先创建家庭后再添加任务');
-    }
-
     await dio.post(
       '/api/families/$familyId/tasks',
       data: _taskMutationPayload(task),
+      options: Options(extra: {'expectedUserId': accountId}),
     );
   }
 
@@ -2913,17 +2887,15 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   }
 
   Future<void> _loadHomeTasks() async {
+    if (!mounted) return;
+    final load = ++_taskLoadVersion;
     final familyId = ref.read(authProvider).user?.familyId;
 
     if (familyId == null) {
-      if (mounted) {
-        setState(() {
-          _homeTasks = const <Map<String, dynamic>>[];
-          _taskPanelPageIndex = 0;
-        });
-      } else {
+      setState(() {
         _homeTasks = const <Map<String, dynamic>>[];
-      }
+        _taskPanelPageIndex = 0;
+      });
 
       _syncGameTasksFromServer();
       return;
@@ -2932,6 +2904,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     try {
       final dio = ref.read(apiClientProvider).dio;
       final response = await dio.get('/api/families/$familyId/tasks');
+      if (!mounted ||
+          load != _taskLoadVersion ||
+          ref.read(authProvider).user?.familyId != familyId) {
+        return;
+      }
       final payload = response.data;
 
       if (payload is! List) {
@@ -2941,12 +2918,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       final tasks = payload
           .map((item) => Map<String, dynamic>.from(item as Map))
           .toList();
-
-      if (!mounted) {
-        _homeTasks = tasks;
-        _syncGameTasksFromServer();
-        return;
-      }
 
       final nextPageCount = math.max(
         1,
@@ -2963,7 +2934,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
       _syncGameTasksFromServer();
     } catch (error) {
-      if (mounted) {
+      if (mounted &&
+          load == _taskLoadVersion &&
+          ref.read(authProvider).user?.familyId == familyId) {
         showFriendlyApiErrorSnackBar(
           context,
           error,
@@ -3046,22 +3019,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     };
   }
 
-  Map<String, dynamic>? _findHomeTaskByLabel(String taskLabel) {
-    final normalized = taskLabel.trim();
-
-    if (normalized.isEmpty) {
-      return null;
-    }
-
-    for (final task in _homeTasks) {
-      if ((task['title'] ?? '').toString().trim() == normalized) {
-        return task;
-      }
-    }
-
-    return null;
-  }
-
   int _asInt(dynamic value, {int fallback = 0}) {
     if (value is int) {
       return value;
@@ -3075,6 +3032,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   }
 
   Future<void> _loadFamilyPets({bool forceSync = false}) async {
+    if (!mounted) return;
+    final load = ++_petLoadVersion;
     final familyId = ref.read(authProvider).user?.familyId;
 
     if (familyId == null) {
@@ -3087,6 +3046,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       final dio = ref.read(apiClientProvider).dio;
 
       final response = await dio.get('/api/families/$familyId/pets');
+      if (!mounted ||
+          load != _petLoadVersion ||
+          ref.read(authProvider).user?.familyId != familyId) {
+        return;
+      }
 
       final payload = response.data;
 
@@ -3138,6 +3102,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
           leftPet.name != rightPet.name ||
           leftPet.petType != rightPet.petType ||
           leftPet.ownerId != rightPet.ownerId ||
+          leftPet.ownerNickname != rightPet.ownerNickname ||
           leftPet.level != rightPet.level ||
           leftPet.experience != rightPet.experience ||
           leftPet.levelThreshold != rightPet.levelThreshold) {
@@ -3335,7 +3300,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
                   );
                 },
               ),
-              const _TrialStatusBanner(),
+              if (!shouldShowGuideOverlay && !_taskPanelVisible)
+                const _FamilySpaceHeader(),
               if (_taskPanelVisible) _buildAnimatedTaskPanelOverlay(size),
               if (shouldShowGuideOverlay)
                 Builder(
@@ -3366,69 +3332,24 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   }
 }
 
-class _TrialStatusBanner extends ConsumerWidget {
-  const _TrialStatusBanner();
+class _FamilySpaceHeader extends ConsumerWidget {
+  const _FamilySpaceHeader();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final subscriptionState = ref.watch(subscriptionProvider);
-    final status = subscriptionState.status;
-    final showExpired = ref.watch(coreMutationBlockedProvider);
-    if (showExpired) {
-      return Positioned(
-        left: 16,
-        right: 16,
-        top: MediaQuery.paddingOf(context).top + 12,
-        child: MembershipStatusBanner(onTap: () => showPaywallDialog(context)),
-      );
-    }
-
-    // 推广阶段不展示「7 天免费体验」提示。
-    if (ApiConstants.hideHomeFreeTrialBanner ||
-        status == null ||
-        !status.isTrialActive) {
-      return const SizedBox.shrink();
-    }
-    final text = status.isTrialExpiring
-        ? '试用期即将结束。订阅后可继续管理家庭任务和宠物成长。'
-        : '7 天免费体验已开启，还剩 ${status.trialDaysRemaining} 天';
-
     return Positioned(
-      left: 16,
-      right: 16,
-      top: MediaQuery.paddingOf(context).top + 12,
-      child: IgnorePointer(
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: const Color(0xEEFFF7E7),
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: const Color(0xFFE5CFA3), width: 1.5),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x1F604429),
-                  blurRadius: 14,
-                  offset: Offset(0, 6),
-                ),
-              ],
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-              child: Text(
-                text,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Color(0xFF6B543B),
-                  fontSize: 15,
-                  fontWeight: FontWeight.w900,
-                  height: 1,
-                ),
-              ),
-            ),
-          ),
+      left: 12,
+      right: 12,
+      top: 4,
+      child: SafeArea(
+        bottom: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (ref.watch(coreMutationBlockedProvider))
+              const MembershipStatusBanner(),
+            const PersonalModeButton(),
+          ],
         ),
       ),
     );
@@ -5362,103 +5283,6 @@ class _TaskEditorCard extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _ShopConfirmActionButton extends StatefulWidget {
-  const _ShopConfirmActionButton({
-    required this.label,
-    required this.onPressed,
-  });
-
-  final String label;
-  final VoidCallback onPressed;
-
-  @override
-  State<_ShopConfirmActionButton> createState() =>
-      _ShopConfirmActionButtonState();
-}
-
-class _ShopConfirmActionButtonState extends State<_ShopConfirmActionButton> {
-  static const double _buttonHeight = 58;
-  static const double _buttonWidth = 196;
-
-  bool _pressed = false;
-
-  void _setPressed(bool pressed) {
-    if (_pressed == pressed) {
-      return;
-    }
-    setState(() => _pressed = pressed);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final availableWidth = constraints.hasBoundedWidth
-            ? constraints.maxWidth
-            : _buttonWidth;
-        final buttonWidth = math.min(_buttonWidth, availableWidth);
-
-        return SizedBox(
-          width: availableWidth,
-          child: Center(
-            child: SizedBox(
-              width: buttonWidth,
-              height: _buttonHeight,
-              child: Semantics(
-                button: true,
-                label: widget.label,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: widget.onPressed,
-                  onTapDown: (_) => _setPressed(true),
-                  onTapCancel: () => _setPressed(false),
-                  onTapUp: (_) => _setPressed(false),
-                  child: AnimatedScale(
-                    duration: const Duration(milliseconds: 90),
-                    curve: Curves.easeOutCubic,
-                    scale: _pressed ? 0.985 : 1,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFFFB65A),
-                        borderRadius: BorderRadius.circular(28),
-                        border: Border.all(
-                          color: const Color(0xFFA8642E),
-                          width: 2.2,
-                        ),
-                        boxShadow: const [
-                          BoxShadow(
-                            color: Color(0x33604429),
-                            blurRadius: 13,
-                            offset: Offset(0, 6),
-                          ),
-                        ],
-                      ),
-                      child: Center(
-                        child: Text(
-                          widget.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFF4D3623),
-                            fontSize: 23,
-                            fontWeight: FontWeight.w900,
-                            height: 1,
-                            letterSpacing: 0,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 }

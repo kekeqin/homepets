@@ -2,9 +2,11 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../../core/ui/sprite_atlas.dart';
 import '../../../models/pet_artwork.dart';
 import '../../../widgets/app_modal_shell.dart';
 import '../../../widgets/pickstarpet_button.dart';
+import '../../home/task_panel_sprite_catalog.dart';
 import '../widgets/family_sprite_slice.dart';
 
 class AddMemberFlowResult {
@@ -47,6 +49,8 @@ List<String> get _addMemberFlowAssetPaths {
     FamilyPopupAssets.mainPanel,
     FamilyPopupAssets.mainPanelOutline,
     FamilyPopupAssets.closeButton,
+    FamilyPopupAssets.cardPanel,
+    TaskListSheetSpriteCatalog.atlasAsset.imageAsset,
     'assets/images/ui/sprites/edit_task_sheet_clean_alpha.webp',
     for (final petType in selectablePetTypes)
       petAvatarAssetPath(
@@ -578,13 +582,10 @@ class _SelectPetFlowDialogState extends State<SelectPetFlowDialog> {
 class _AddMemberPalette {
   const _AddMemberPalette._();
 
-  static const card = Color(0xFFFFF8EC);
   static const ink = Color(0xFF5A3A21);
   static const line = Color(0xFF9B7A5C);
   static const mutedLine = Color(0xFFE3CBAE);
   static const labelPill = Color(0xFFFFEED8);
-  static const sage = Color(0xFFB7BE72);
-  static const sageDark = Color(0xFF767B33);
   static const error = Color(0xFFB0483D);
 }
 
@@ -895,15 +896,16 @@ class _PetOptionCard extends StatelessWidget {
                   dense ? 6 : 8,
                 ),
                 decoration: BoxDecoration(
-                  color: selected
-                      ? const Color(0xFFFFF8D8)
-                      : _AddMemberPalette.card.withValues(alpha: 0.78),
-                  borderRadius: BorderRadius.circular(dense ? 20 : 22),
-                  border: Border.all(
-                    color: selected
-                        ? _AddMemberPalette.sageDark
-                        : _AddMemberPalette.mutedLine,
-                    width: selected ? 2.2 : 1.5,
+                  image: DecorationImage(
+                    image: const AssetImage(FamilyPopupAssets.cardPanel),
+                    fit: BoxFit.fill,
+                    filterQuality: FilterQuality.medium,
+                    colorFilter: selected
+                        ? const ColorFilter.mode(
+                            Color(0xFFFFDE99),
+                            BlendMode.modulate,
+                          )
+                        : null,
                   ),
                 ),
                 child: Column(
@@ -954,24 +956,23 @@ class _PetOptionCard extends StatelessWidget {
               ),
               if (selected)
                 Positioned(
-                  top: dense ? -5 : -7,
-                  right: dense ? -4 : -6,
-                  child: Container(
-                    width: dense ? 20 : 24,
-                    height: dense ? 20 : 24,
-                    decoration: BoxDecoration(
-                      color: _AddMemberPalette.sage,
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: _AddMemberPalette.sageDark,
-                        width: 1.4,
-                      ),
-                    ),
-                    child: Icon(
-                      Icons.check_rounded,
-                      color: Colors.white,
-                      size: dense ? 14 : 17,
-                    ),
+                  top: 0,
+                  right: 0,
+                  width: dense ? 18 : 22,
+                  height: dense ? 18 : 22,
+                  child: FutureBuilder<SpriteAtlas>(
+                    future: TaskListSheetSpriteCatalog.atlasAsset.load(),
+                    builder: (context, snapshot) {
+                      if (!snapshot.hasData) return const SizedBox.shrink();
+                      final sheet = TaskListSheetSpriteCatalog(
+                        snapshot.requireData,
+                      );
+                      return SpriteFrameImage(
+                        imageAsset: sheet.imageAsset,
+                        sheetSize: sheet.sheetSize,
+                        frame: sheet.checkboxChecked,
+                      );
+                    },
                   ),
                 ),
             ],

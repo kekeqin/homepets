@@ -1,3 +1,5 @@
+import 'package:dio/dio.dart';
+
 import '../core/api_client.dart';
 import '../core/token_refresh_policy.dart';
 import '../models/user.dart';
@@ -34,11 +36,12 @@ class AuthService {
   }
 
   Future<String> login({required String phone, required String code}) async {
+    final version = _apiClient.beginSessionChange();
     final response = await _apiClient.dio.post(
-      '/api/auth/login',
+      '/api/auth/login?personal=true',
       data: {'phone': phone, 'code': code},
     );
-    return _persistTokenResponse(response.data);
+    return _persistTokenResponse(response.data, version);
   }
 
   Future<String> loginWithApple({
@@ -58,14 +61,25 @@ class AuthService {
       data['full_name'] = fullName;
     }
 
-    final response = await _apiClient.dio.post('/api/auth/apple', data: data);
-    return _persistTokenResponse(response.data);
+    final version = _apiClient.beginSessionChange();
+    final response = await _apiClient.dio.post(
+      '/api/auth/apple?personal=true',
+      data: data,
+    );
+    return _persistTokenResponse(response.data, version);
   }
 
   /// Refresh the access token using the currently stored bearer token.
   Future<String> refreshAccessToken() async {
+    final version = _apiClient.sessionVersion;
     final response = await _apiClient.dio.post('/api/auth/refresh');
-    return _persistTokenResponse(response.data);
+    final bearer = response.requestOptions.headers['Authorization'] as String?;
+    if (bearer == null) throw StateError('无法刷新已退出的会话');
+    return _persistTokenResponse(
+      response.data,
+      version,
+      replacingBearer: bearer,
+    );
   }
 
   /// Refresh when the token has reached the 15/25/29-day checkpoints.
@@ -111,11 +125,27 @@ class AuthService {
     return User.fromJson(response.data as Map<String, dynamic>);
   }
 
+  Future<bool> deleteAccount(
+    int accountId,
+    Map<String, dynamic> confirmation,
+  ) async {
+    final response = await _apiClient.dio.delete<Map<String, dynamic>>(
+      '/api/auth/me',
+      data: confirmation,
+      options: Options(extra: {'expectedUserId': accountId}),
+    );
+    return response.data?['apple_manual_revocation'] == true;
+  }
+
   Future<void> logout() async {
     await _apiClient.clearToken();
   }
 
-  Future<String> _persistTokenResponse(dynamic payload) async {
+  Future<String> _persistTokenResponse(
+    dynamic payload,
+    int version, {
+    String? replacingBearer,
+  }) async {
     if (payload is! Map) {
       throw const FormatException('Invalid token response');
     }
@@ -130,7 +160,12 @@ class AuthService {
       expiresIn = Duration(seconds: rawExpiresIn.toInt());
     }
 
-    await _apiClient.saveToken(token, expiresIn: expiresIn);
+    await _apiClient.saveToken(
+      token,
+      expiresIn: expiresIn,
+      forSession: version,
+      replacingBearer: replacingBearer,
+    );
     return token;
   }
 }

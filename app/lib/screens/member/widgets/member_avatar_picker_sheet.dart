@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../../widgets/pickstarpet_button.dart';
 import '../../../widgets/user_avatar.dart';
 
 const String _defaultAvatarValue = userDefaultAvatarAssetPath;
@@ -211,25 +212,12 @@ class _AvatarPickerPanel extends StatelessWidget {
               ),
               child: Row(
                 children: [
-                  SizedBox(
-                    width: 76,
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton(
-                        onPressed: onCancel,
-                        style: TextButton.styleFrom(
-                          foregroundColor: const Color(0xFF6A4A2A),
-                          padding: EdgeInsets.zero,
-                          minimumSize: const Size(0, 40),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          textStyle: TextStyle(
-                            fontSize: compact ? 18 : 20,
-                            fontWeight: FontWeight.w900,
-                          ),
-                        ),
-                        child: const Text(_cancelText),
-                      ),
-                    ),
+                  PickStarPetButton(
+                    width: 84,
+                    height: 44,
+                    label: _cancelText,
+                    variant: PickStarPetButtonVariant.secondary,
+                    onPressed: onCancel,
                   ),
                   Expanded(
                     child: Text(
@@ -242,25 +230,11 @@ class _AvatarPickerPanel extends StatelessWidget {
                       ),
                     ),
                   ),
-                  SizedBox(
-                    width: 76,
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: TextButton(
-                        onPressed: onSave,
-                        style: TextButton.styleFrom(
-                          foregroundColor: const Color(0xFFCB8D18),
-                          padding: EdgeInsets.zero,
-                          minimumSize: const Size(0, 40),
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          textStyle: TextStyle(
-                            fontSize: compact ? 18 : 20,
-                            fontWeight: FontWeight.w900,
-                          ),
-                        ),
-                        child: const Text(_saveText),
-                      ),
-                    ),
+                  PickStarPetButton(
+                    width: 84,
+                    height: 44,
+                    label: _saveText,
+                    onPressed: onSave,
                   ),
                 ],
               ),

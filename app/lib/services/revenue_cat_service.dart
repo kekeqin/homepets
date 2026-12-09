@@ -93,6 +93,12 @@ class RevenueCatService {
     return Purchases.logIn(appUserId);
   }
 
+  Future<void> logout() async {
+    if (await Purchases.isConfigured && !await Purchases.isAnonymous) {
+      await Purchases.logOut();
+    }
+  }
+
   bool hasActiveEntitlement(CustomerInfo? customerInfo) {
     return customerInfo?.entitlements.active.containsKey(entitlementId) ??
         false;

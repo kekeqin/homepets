@@ -75,7 +75,12 @@ DateTime? _dateTimeFromJson(dynamic value) {
   if (value == null) {
     return null;
   }
-  return DateTime.tryParse(value.toString());
+  final text = value.toString().trim();
+  final parsed = DateTime.tryParse(text);
+  if (parsed == null || parsed.isUtc) return parsed;
+  // Older servers serialized UTC database timestamps without the offset.
+  return DateTime.tryParse('${text}Z') ??
+      DateTime.utc(parsed.year, parsed.month, parsed.day);
 }
 
 String? _nullableString(dynamic value) {

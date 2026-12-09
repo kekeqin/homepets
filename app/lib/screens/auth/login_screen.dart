@@ -1,16 +1,14 @@
 import 'dart:async';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
-import '../../core/ui/adaptive_design_layout.dart';
+import '../../core/support_links.dart';
 import '../../providers/auth_provider.dart';
-import '../../widgets/app_modal_shell.dart';
-import '../../widgets/pickstarpet_primary_button.dart';
-import '../../widgets/pickstarpet_text_field.dart';
+import '../personal/companion_scene.dart';
+import '../personal/personal_theme.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -19,20 +17,13 @@ class LoginScreen extends ConsumerStatefulWidget {
   static const sendCodeButtonKey = Key('login_send_code_button');
   static const appleButtonKey = Key('login_apple_button');
   static const panelKey = Key('login_panel');
-  static const designSize = Size(430, 932);
-  static const minimumInsets = EdgeInsets.fromLTRB(16, 18, 16, 24);
-  static const loginPanelRect = Rect.fromLTWH(30, 455, 370, 382);
-  static const loginPanelWithAppleRect = Rect.fromLTWH(30, 405, 370, 444);
-
   @override
   ConsumerState<LoginScreen> createState() => _LoginScreenState();
 }
 
 class _LoginScreenState extends ConsumerState<LoginScreen> {
-  static const String _backgroundAsset = 'assets/images/ui/login/login-bg.webp';
   final _phoneController = TextEditingController();
   final _codeController = TextEditingController();
-  final _formKey = GlobalKey<FormState>();
   Timer? _resendTimer;
   String? _localError;
   String? _localNotice;
@@ -114,9 +105,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     });
     FocusScope.of(context).unfocus();
 
+    final sentTo = _phoneController.text.trim();
     final sendResult = await ref
         .read(authProvider.notifier)
-        .sendSmsCode(_phoneController.text.trim());
+        .sendSmsCode(sentTo);
     if (!mounted) {
       return;
     }
@@ -128,7 +120,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
     setState(() {
       _isSendingCode = false;
-      _localNotice = devCode == null ? null : '开发验证码：$devCode';
+      _localNotice = devCode != null
+          ? '开发验证码：$devCode'
+          : sendResult == null
+          ? null
+          : '验证码已发送到尾号 ${sentTo.substring(7)} 的手机';
       _hideAuthErrorAfterEdit = false;
     });
 
@@ -139,12 +135,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   Future<void> _login() async {
     final inputError = _inputErrorMessage();
-    final formIsValid = _formKey.currentState?.validate() ?? false;
-    if (inputError != null || !formIsValid) {
+    if (inputError != null) {
       setState(() {
-        _localError =
-            inputError ??
-            '\u8bf7\u68c0\u67e5\u624b\u673a\u53f7\u548c\u9a8c\u8bc1\u7801';
+        _localError = inputError;
         _localNotice = null;
         _hideAuthErrorAfterEdit = false;
       });
@@ -210,104 +203,249 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final authState = ref.watch(authProvider);
-    final visibleError =
-        _localError ?? (_hideAuthErrorAfterEdit ? null : authState.error);
-    final visibleNotice = visibleError == null ? _localNotice : null;
-
-    return Scaffold(
-      backgroundColor: const Color(0xFFF6E2BC),
-      resizeToAvoidBottomInset: false,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          AdaptiveDesignLayout(
-            designSize: LoginScreen.designSize,
-            fit: AdaptiveDesignFit.cover,
-            useViewPadding: false,
-            builder: (context, geometry) {
-              return Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Positioned.fromRect(
-                    rect: geometry.designRect,
-                    child: Image.asset(
-                      _backgroundAsset,
-                      fit: BoxFit.fill,
-                      filterQuality: FilterQuality.high,
+    final auth = ref.watch(authProvider);
+    final theme = Theme.of(context);
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final loginTheme = personalTheme(theme);
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: const BorderSide(color: PersonalPalette.line),
+    );
+    return Theme(
+      data: loginTheme.copyWith(
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: PersonalPalette.paper,
+          border: border,
+          enabledBorder: border,
+          focusedBorder: border.copyWith(
+            borderSide: const BorderSide(color: PersonalPalette.pine, width: 2),
+          ),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 14,
+            vertical: 16,
+          ),
+        ),
+      ),
+      child: Scaffold(
+        backgroundColor: PersonalPalette.paper,
+        body: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, viewport) {
+              final showRoom = !keyboardOpen && viewport.maxHeight > 440;
+              return SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: 432,
+                      minHeight: viewport.maxHeight,
                     ),
-                  ),
-                ],
-              );
-            },
-          ),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  Colors.transparent,
-                  Colors.black.withValues(alpha: 0.02),
-                  const Color(0x4DF4C77A),
-                ],
-                stops: const [0, 0.58, 1],
-              ),
-            ),
-          ),
-          AdaptiveDesignLayout(
-            designSize: LoginScreen.designSize,
-            minimumInsets: LoginScreen.minimumInsets,
-            builder: (context, geometry) {
-              final panelRect = _appleSignInAvailable
-                  ? LoginScreen.loginPanelWithAppleRect
-                  : LoginScreen.loginPanelRect;
-              final panelScreenRect = geometry.toScreenRect(panelRect);
-              final keyboardShift = _keyboardPanelShift(
-                context: context,
-                geometry: geometry,
-                panelScreenRect: panelScreenRect,
-              );
-              final shiftedPanelRect = panelScreenRect.shift(
-                Offset(0, keyboardShift),
-              );
-              return Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Positioned.fromRect(
-                    rect: shiftedPanelRect,
-                    child: FittedBox(
-                      fit: BoxFit.fill,
-                      child: SizedBox(
-                        width: panelRect.width,
-                        height: panelRect.height,
-                        child: _LoginPanel(
-                          key: LoginScreen.panelKey,
-                          panelWidth: panelRect.width,
-                          formKey: _formKey,
-                          phoneController: _phoneController,
-                          codeController: _codeController,
-                          authState: authState,
-                          visibleError: visibleError,
-                          visibleNotice: visibleNotice,
-                          onLogin: _login,
-                          onAppleLogin: _loginWithApple,
-                          onSendCode: _sendCode,
-                          sendCodeLabel: _sendCodeLabel,
-                          showAppleLogin: _appleSignInAvailable,
-                          canSendCode:
-                              !_isSendingCode &&
-                              _resendSeconds == 0 &&
-                              !authState.isLoading,
-                        ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (showRoom) ...[
+                            const ExcludeSemantics(
+                              child: TickerMode(
+                                enabled: false,
+                                child: CompanionScene(
+                                  name: '星芽',
+                                  interactive: false,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 18),
+                          ],
+                          _loginPanel(auth),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            children: [
+                              TextButton(
+                                onPressed: () =>
+                                    SupportLinks.openTerms(context),
+                                child: const Text('用户协议'),
+                              ),
+                              TextButton(
+                                onPressed: () =>
+                                    SupportLinks.openPrivacy(context),
+                                child: const Text('隐私政策'),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
                   ),
-                ],
+                ),
               );
             },
           ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _loginPanel(AuthState auth) {
+    final error = _localError ?? (_hideAuthErrorAfterEdit ? null : auth.error);
+    final notice = error ?? _localNotice;
+    final theme = Theme.of(context);
+    final codeField = TextFormField(
+      controller: _codeController,
+      enabled: !auth.isLoading,
+      keyboardType: TextInputType.number,
+      autofillHints: const [AutofillHints.oneTimeCode],
+      textInputAction: TextInputAction.done,
+      inputFormatters: [
+        FilteringTextInputFormatter.digitsOnly,
+        LengthLimitingTextInputFormatter(8),
+      ],
+      decoration: const InputDecoration(labelText: '短信验证码'),
+      onFieldSubmitted: (_) {
+        if (!auth.isLoading) _login();
+      },
+    );
+    final sendButton = OutlinedButton(
+      key: LoginScreen.sendCodeButtonKey,
+      style: OutlinedButton.styleFrom(
+        foregroundColor: PersonalPalette.pine,
+        minimumSize: const Size(48, 52),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        side: const BorderSide(color: PersonalPalette.line),
+      ),
+      onPressed: !_isSendingCode && _resendSeconds == 0 && !auth.isLoading
+          ? _sendCode
+          : null,
+      child: Text(_sendCodeLabel),
+    );
+    return DecoratedBox(
+      key: LoginScreen.panelKey,
+      decoration: BoxDecoration(
+        color: PersonalPalette.surface,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: PersonalPalette.line),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: AutofillGroup(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Semantics(
+                header: true,
+                child: Text(
+                  '登录拾星小宠',
+                  style: theme.textTheme.headlineSmall?.copyWith(
+                    color: PersonalPalette.ink,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '用已有账号继续，首次登录后可领养星芽。',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: PersonalPalette.muted,
+                ),
+              ),
+              const SizedBox(height: 20),
+              TextFormField(
+                controller: _phoneController,
+                enabled: !auth.isLoading,
+                keyboardType: TextInputType.phone,
+                textInputAction: TextInputAction.next,
+                autofillHints: const [AutofillHints.telephoneNumber],
+                inputFormatters: [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(11),
+                ],
+                decoration: const InputDecoration(labelText: '手机号'),
+              ),
+              const SizedBox(height: 12),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final stacked =
+                      constraints.maxWidth < 270 ||
+                      MediaQuery.textScalerOf(context).scale(16) > 21;
+                  if (stacked) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        codeField,
+                        const SizedBox(height: 8),
+                        sendButton,
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: codeField),
+                      const SizedBox(width: 8),
+                      sendButton,
+                    ],
+                  );
+                },
+              ),
+              if (notice != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      notice,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: error != null
+                            ? const Color(0xff99382e)
+                            : PersonalPalette.pine,
+                      ),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 16),
+              FilledButton(
+                key: LoginScreen.submitButtonKey,
+                style: FilledButton.styleFrom(
+                  backgroundColor: PersonalPalette.pine,
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(48, 52),
+                ),
+                onPressed: auth.isLoading ? null : _login,
+                child: Text(auth.isLoading ? '登录中' : '验证登录'),
+              ),
+              if (_appleSignInAvailable) ...[
+                const SizedBox(height: 10),
+                FilledButton.icon(
+                  key: LoginScreen.appleButtonKey,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.black,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(48, 52),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 10,
+                    ),
+                    textStyle: const TextStyle(
+                      fontFamily: '.SF Pro Text',
+                      fontFamilyFallback: ['PingFang SC', 'PickStarPetFont'],
+                      fontSize: 19,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  onPressed: auth.isLoading ? null : _loginWithApple,
+                  icon: CustomPaint(
+                    size: const Size(28, 28),
+                    painter: AppleLogoPainter(color: Colors.white),
+                  ),
+                  label: const Text('使用 Apple 登录', textAlign: TextAlign.center),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -322,326 +460,5 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     return _hasSentCode
         ? '\u91cd\u65b0\u53d1\u9001'
         : '\u83b7\u53d6\u9a8c\u8bc1\u7801';
-  }
-
-  double _keyboardPanelShift({
-    required BuildContext context,
-    required AdaptiveDesignLayoutGeometry geometry,
-    required Rect panelScreenRect,
-  }) {
-    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
-    if (keyboardInset <= 0) {
-      return 0;
-    }
-
-    final keyboardTop = MediaQuery.sizeOf(context).height - keyboardInset;
-    final desiredShift = keyboardTop - 16 - panelScreenRect.bottom;
-    if (desiredShift >= 0) {
-      return 0;
-    }
-
-    final topLimitShift = geometry.safeBounds.top + 12 - panelScreenRect.top;
-    return math.max(desiredShift, topLimitShift);
-  }
-}
-
-class _LoginPanel extends StatelessWidget {
-  const _LoginPanel({
-    super.key,
-    required this.panelWidth,
-    required this.formKey,
-    required this.phoneController,
-    required this.codeController,
-    required this.authState,
-    required this.visibleError,
-    required this.visibleNotice,
-    required this.onLogin,
-    required this.onAppleLogin,
-    required this.onSendCode,
-    required this.sendCodeLabel,
-    required this.showAppleLogin,
-    required this.canSendCode,
-  });
-
-  final double panelWidth;
-  final GlobalKey<FormState> formKey;
-  final TextEditingController phoneController;
-  final TextEditingController codeController;
-  final AuthState authState;
-  final String? visibleError;
-  final String? visibleNotice;
-  final Future<void> Function() onLogin;
-  final Future<void> Function() onAppleLogin;
-  final Future<void> Function() onSendCode;
-  final String sendCodeLabel;
-  final bool showAppleLogin;
-  final bool canSendCode;
-
-  @override
-  Widget build(BuildContext context) {
-    final visibleMessage = visibleError ?? visibleNotice;
-    final isErrorMessage = visibleError != null;
-
-    return SizedBox(
-      width: panelWidth,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: PickStarPetDialogTheme.shellGradient,
-          borderRadius: BorderRadius.circular(30),
-          border: Border.all(color: const Color(0xFF4A2C1B), width: 2.5),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x32604429),
-              blurRadius: 22,
-              offset: Offset(0, 12),
-            ),
-          ],
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(28, 24, 28, 18),
-          child: Form(
-            key: formKey,
-            child: AutofillGroup(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const _LoginPanelHeader(),
-                  const SizedBox(height: 20),
-                  PickStarPetTextField(
-                    controller: phoneController,
-                    hintText: '\u624b\u673a\u53f7',
-                    icon: Icons.phone_android_rounded,
-                    keyboardType: TextInputType.phone,
-                    textInputAction: TextInputAction.next,
-                    autofillHints: const [AutofillHints.telephoneNumber],
-                    inputFormatters: [
-                      FilteringTextInputFormatter.digitsOnly,
-                      LengthLimitingTextInputFormatter(11),
-                    ],
-                    validator: (value) {
-                      if (value == null || value.trim().length != 11) {
-                        return '\u8bf7\u8f93\u5165\u6709\u6548\u624b\u673a\u53f7';
-                      }
-                      return null;
-                    },
-                  ),
-                  const SizedBox(height: 14),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: PickStarPetTextField(
-                          controller: codeController,
-                          hintText: '\u9a8c\u8bc1\u7801',
-                          icon: Icons.sms_outlined,
-                          keyboardType: TextInputType.number,
-                          textInputAction: TextInputAction.done,
-                          autofillHints: const [AutofillHints.oneTimeCode],
-                          inputFormatters: [
-                            FilteringTextInputFormatter.digitsOnly,
-                            LengthLimitingTextInputFormatter(8),
-                          ],
-                          onFieldSubmitted: (_) {
-                            if (!authState.isLoading) {
-                              onLogin();
-                            }
-                          },
-                          validator: (value) {
-                            final code = value?.trim() ?? '';
-                            if (code.isEmpty) {
-                              return '\u8bf7\u8f93\u5165\u77ed\u4fe1\u9a8c\u8bc1\u7801';
-                            }
-                            if (code.length < 4) {
-                              return '\u9a8c\u8bc1\u7801\u81f3\u5c11 4 \u4f4d';
-                            }
-                            return null;
-                          },
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      _SendCodeButton(
-                        key: LoginScreen.sendCodeButtonKey,
-                        label: sendCodeLabel,
-                        onPressed: canSendCode ? onSendCode : null,
-                      ),
-                    ],
-                  ),
-                  AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 160),
-                    child: visibleMessage == null
-                        ? const SizedBox(height: 18)
-                        : Padding(
-                            key: ValueKey(visibleMessage),
-                            padding: const EdgeInsets.only(top: 6, bottom: 2),
-                            child: Text(
-                              visibleMessage,
-                              textAlign: TextAlign.center,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: isErrorMessage
-                                    ? const Color(0xFFB53A2D)
-                                    : const Color(0xFF6B8F3E),
-                                fontSize: 13,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: 0,
-                              ),
-                            ),
-                          ),
-                  ),
-                  PickStarPetPrimaryButton(
-                    key: LoginScreen.submitButtonKey,
-                    label: authState.isLoading
-                        ? '\u767b\u5f55\u4e2d'
-                        : '\u9a8c\u8bc1\u767b\u5f55',
-                    onPressed: authState.isLoading ? null : onLogin,
-                    height: 54,
-                  ),
-                  if (showAppleLogin) ...[
-                    const SizedBox(height: 12),
-                    SignInWithAppleButton(
-                      key: LoginScreen.appleButtonKey,
-                      text: '\u4f7f\u7528 Apple \u767b\u5f55',
-                      height: 50,
-                      borderRadius: BorderRadius.circular(16),
-                      onPressed: authState.isLoading ? null : onAppleLogin,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _LoginPanelHeader extends StatelessWidget {
-  const _LoginPanelHeader();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Column(
-      children: [
-        Text(
-          '\u624b\u673a\u767b\u5f55',
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            color: Color(0xFF3E2A1F),
-            fontSize: 34,
-            fontWeight: FontWeight.w900,
-            height: 1,
-            letterSpacing: 0,
-          ),
-        ),
-        SizedBox(height: 10),
-        Text(
-          '\u548c\u5bb6\u4eba\u4e00\u8d77\u7167\u987e\u5c0f\u5ba0\u7269',
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            color: Color(0xFF4D3623),
-            fontSize: 19,
-            fontWeight: FontWeight.w800,
-            height: 1.1,
-            letterSpacing: 0,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _SendCodeButton extends StatefulWidget {
-  const _SendCodeButton({
-    super.key,
-    required this.label,
-    required this.onPressed,
-  });
-
-  final String label;
-  final VoidCallback? onPressed;
-
-  @override
-  State<_SendCodeButton> createState() => _SendCodeButtonState();
-}
-
-class _SendCodeButtonState extends State<_SendCodeButton> {
-  bool _pressed = false;
-
-  bool get _enabled => widget.onPressed != null;
-
-  void _setPressed(bool pressed) {
-    if (!_enabled || _pressed == pressed) {
-      return;
-    }
-    setState(() => _pressed = pressed);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    Widget button = AnimatedOpacity(
-      duration: const Duration(milliseconds: 120),
-      opacity: _enabled ? 1 : 0.54,
-      child: AnimatedScale(
-        duration: const Duration(milliseconds: 90),
-        curve: Curves.easeOutCubic,
-        scale: _pressed ? 0.97 : 1,
-        child: SizedBox(
-          width: 116,
-          height: 64,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: const Color(0xFFFFF4DC),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: const Color(0xFF4A2C1B), width: 2.3),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x185E3A20),
-                  blurRadius: 7,
-                  offset: Offset(0, 3),
-                ),
-              ],
-            ),
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    widget.label,
-                    textAlign: TextAlign.center,
-                    maxLines: 1,
-                    style: const TextStyle(
-                      color: Color(0xFF4D3623),
-                      fontSize: 17,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 0,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-
-    button = GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: widget.onPressed,
-      onTapDown: (_) => _setPressed(true),
-      onTapCancel: () => _setPressed(false),
-      onTapUp: (_) => _setPressed(false),
-      child: button,
-    );
-
-    return Semantics(
-      button: true,
-      enabled: _enabled,
-      label: widget.label,
-      child: button,
-    );
   }
 }
