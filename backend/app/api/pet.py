@@ -6,28 +6,9 @@ from app.models.pet import Pet
 from app.models.task import Task, TaskCompletion
 from app.models.user import User
 from app.schemas.pet import PetHistoryEntryResponse, PetResponse
-from app.services.pet_service import get_emoji, get_image, get_next_level_threshold
+from app.services.pet_service import build_pet_response
 
 router = APIRouter(prefix="/api", tags=["pets"])
-
-
-def _build_pet_response(pet: Pet, nickname: str) -> PetResponse:
-    next_threshold = get_next_level_threshold(pet.level)
-    next_image = get_image(pet.pet_type, pet.level + 1) if next_threshold else None
-    return PetResponse(
-        id=pet.id,
-        name=pet.name,
-        pet_type=pet.pet_type,
-        level=pet.level,
-        experience=pet.experience,
-        owner_id=pet.owner_id,
-        owner_nickname=nickname,
-        family_id=pet.family_id,
-        created_at=pet.created_at,
-        level_threshold=next_threshold or 0,
-        next_level_image=next_image,
-        emoji=get_emoji(pet.pet_type),
-    )
 
 
 # 列出当前登录用户所在家庭的所有宠物。
@@ -44,7 +25,7 @@ def list_pets(
         .join(User, col(Pet.owner_id) == col(User.id))
         .where(Pet.family_id == family_id, User.family_id == family_id)
     ).all()
-    return [_build_pet_response(pet, name) for pet, name in pets]
+    return [build_pet_response(pet, name) for pet, name in pets]
 
 
 @router.get("/pets/{pet_id}/history", response_model=list[PetHistoryEntryResponse])

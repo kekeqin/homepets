@@ -1,5 +1,8 @@
 """Pet level configuration and growth helpers."""
 
+from app.models.pet import Pet
+from app.schemas.pet import PetResponse
+
 LEVEL_THRESHOLDS = {
     1: 0,
     2: 100,
@@ -74,3 +77,24 @@ def get_next_level_threshold(current_level: int) -> int | None:
     if current_level >= MAX_LEVEL:
         return None
     return LEVEL_THRESHOLDS.get(current_level + 1)
+
+
+def build_pet_response(pet: Pet, nickname: str) -> PetResponse:
+    """Share the same level and display fields across family and pet endpoints."""
+    if pet.id is None:
+        raise ValueError("Pet must be persisted before serialization")
+    next_threshold = get_next_level_threshold(pet.level)
+    return PetResponse(
+        id=pet.id,
+        name=pet.name,
+        pet_type=pet.pet_type,
+        level=pet.level,
+        experience=pet.experience,
+        owner_id=pet.owner_id,
+        owner_nickname=nickname,
+        family_id=pet.family_id,
+        created_at=pet.created_at,
+        level_threshold=next_threshold or 0,
+        next_level_image=get_image(pet.pet_type, pet.level + 1) if next_threshold else None,
+        emoji=get_emoji(pet.pet_type),
+    )

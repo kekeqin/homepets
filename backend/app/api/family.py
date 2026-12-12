@@ -1,5 +1,3 @@
-from collections.abc import Sequence
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import update
 from sqlmodel import Session, col, select
@@ -22,7 +20,11 @@ from app.schemas.family import (
 )
 from app.services.account_deletion import erase_pets
 from app.services.family_capacity import has_family_capacity
-from app.services.pet_service import VALID_SELECTABLE_PET_TYPES, create_member_pet
+from app.services.pet_service import (
+    VALID_SELECTABLE_PET_TYPES,
+    build_pet_response,
+    create_member_pet,
+)
 from app.services.user_public_id import allocate_public_id
 
 router = APIRouter(prefix="/api/families", tags=["families"])
@@ -47,25 +49,28 @@ def _get_member_pet(db: Session, member: User) -> Pet | None:
         select(Pet)
         .where(Pet.owner_id == member.id, Pet.family_id == member.family_id)
         .order_by(col(Pet.created_at).desc(), col(Pet.id).desc())
+        .limit(1)
     ).first()
 
 
-def _get_latest_member_pets(
-    db: Session, family_id: int | None, members: Sequence[User]
-) -> dict[int, Pet]:
-    member_ids = [member.id for member in members if member.id is not None]
-    if not member_ids:
-        return {}
-
-    pets = db.exec(
-        select(Pet)
-        .where(Pet.family_id == family_id, col(Pet.owner_id).in_(member_ids))
+def _members_with_pets(db: Session, family_id: int) -> list[tuple[User, Pet | None]]:
+    """Read each member with their latest pet in this family in one statement."""
+    latest_pet_id = (
+        select(Pet.id)
+        .where(Pet.family_id == family_id, col(Pet.owner_id) == col(User.id))
         .order_by(col(Pet.created_at).desc(), col(Pet.id).desc())
+        .limit(1)
+        .correlate(User)
+        .scalar_subquery()
+    )
+    rows = db.exec(
+        select(User, Pet)
+        .outerjoin(Pet, col(Pet.id) == latest_pet_id)
+        .where(User.family_id == family_id)
+        .order_by(col(User.id))
+        .execution_options(populate_existing=True)
     ).all()
-    latest_pets: dict[int, Pet] = {}
-    for pet in pets:
-        latest_pets.setdefault(pet.owner_id, pet)
-    return latest_pets
+    return [(member, pet) for member, pet in rows]
 
 
 def _build_member_response(member: User, pet: Pet | None) -> MemberResponse:
@@ -86,17 +91,17 @@ def _build_single_member_response(member: User, db: Session) -> MemberResponse:
 
 
 def _build_family_response(family: Family, db: Session) -> FamilyResponse:
-    members = db.exec(select(User).where(User.family_id == family.id)).all()
-    latest_pets = _get_latest_member_pets(db, family.id, members)
+    if family.id is None:
+        raise ValueError("Family must be persisted before serialization")
+    rows = _members_with_pets(db, family.id)
     return FamilyResponse(
         id=family.id,
         name=family.name,
         pet_title=family.pet_title,
         owner_id=family.owner_id,
         created_at=family.created_at,
-        members=[
-            _build_member_response(member, latest_pets.get(member.id or 0)) for member in members
-        ],
+        members=[_build_member_response(member, pet) for member, pet in rows],
+        pets=[build_pet_response(pet, member.nickname) for member, pet in rows if pet is not None],
     )
 
 
@@ -255,9 +260,9 @@ def list_members(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
     if current_user.family_id != family_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看此家庭")
-    members = db.exec(select(User).where(User.family_id == family_id)).all()
-    latest_pets = _get_latest_member_pets(db, family_id, members)
-    return [_build_member_response(member, latest_pets.get(member.id or 0)) for member in members]
+    return [
+        _build_member_response(member, pet) for member, pet in _members_with_pets(db, family_id)
+    ]
 
 
 # 管理员删除家庭成员，同时删除该成员名下宠物。

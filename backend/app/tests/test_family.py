@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from app.models.family import Family
@@ -62,6 +62,47 @@ def test_get_family_success(client: TestClient, db: Session) -> None:
     response = client.get(f"/api/families/{family_id}", headers=_auth_header(token))
     assert response.status_code == 200
     assert "Admin" in [member["nickname"] for member in response.json()["members"]]
+
+
+def test_family_includes_only_current_pets_in_one_member_query(
+    client: TestClient, db: Session
+) -> None:
+    _create_admin(db)
+    token = _login(client)
+    family_id = _get_me(client, token)["family_id"]
+    member = User(nickname="小宝", family_id=family_id)
+    db.add(member)
+    db.flush()
+    first = Pet(owner_id=member.account_id, family_id=family_id, name="之前")
+    latest = Pet(
+        owner_id=member.account_id, family_id=family_id, name="现在", created_at=first.created_at
+    )
+    db.add_all([first, latest])
+    db.commit()
+    url = f"/api/families/{family_id}"
+    headers = _auth_header(token)
+    statements: list[str] = []
+
+    def record_sql(conn: Any, cursor: Any, sql: str, params: Any, context: Any, many: bool) -> None:
+        if sql.lstrip().upper().startswith("SELECT"):
+            statements.append(sql)
+
+    event.listen(conftest.test_engine, "before_cursor_execute", record_sql)
+    try:
+        response = client.get(url, headers=headers)
+    finally:
+        event.remove(conftest.test_engine, "before_cursor_execute", record_sql)
+
+    assert response.status_code == 200
+    # Authentication, family, then members with their current pets.
+    assert len(statements) == 3
+    body = response.json()
+    assert body["members"] == client.get(f"{url}/members", headers=headers).json()
+    assert [m["pet_id"] for m in body["members"]] == [None, latest.id]
+    pets = _list_pets(client, token, family_id)
+    assert len(pets) == 2
+    assert body["pets"] == [p for p in pets if p["id"] == latest.id]
+    assert body["pets"][0]["owner_nickname"] == "小宝"
 
 
 def test_get_family_normalizes_legacy_default_family_name(client: TestClient, db: Session) -> None:

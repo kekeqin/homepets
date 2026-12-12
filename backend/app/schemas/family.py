@@ -2,6 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from app.schemas.pet import PetResponse
+
 
 class MemberCreate(BaseModel):
     nickname: str = Field(min_length=1, max_length=50)
@@ -32,7 +34,8 @@ class FamilyResponse(BaseModel):
     pet_title: str
     owner_id: int
     created_at: datetime
-    members: list[MemberResponse] = []
+    members: list[MemberResponse] = Field(default_factory=list)
+    pets: list[PetResponse] = Field(default_factory=list)
 
 
 class FamilyUpdate(BaseModel):
