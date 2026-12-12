@@ -392,6 +392,100 @@ Future<void> nextFrame(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('下拉刷新、定时同步和切回前台共用进行中的首页请求', (tester) async {
+    final api = _PersonalApi()..adopted = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen()),
+      ),
+    );
+    await nextFrame(tester);
+    final next = await api.home();
+    final loads = api.homeLoads;
+    final pending = Completer<Json>();
+    api.pendingHome = pending.future;
+    final refresh = tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+        .onRefresh;
+    final first = refresh();
+    await tester.pump(const Duration(minutes: 1));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await nextFrame(tester);
+    final second = refresh();
+    await tester.pump();
+    pending.complete({...next, 'name': '团团'});
+    await Future.wait([first, second]);
+    await nextFrame(tester);
+    expect(api.homeLoads - loads, 1);
+    expect(find.text('团团的今天'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('打卡后强制读取写入结果，较早的首页请求不能覆盖新进度', (tester) async {
+    tester.view.physicalSize = const Size(414, 896);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final api = _PersonalApi()..adopted = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen()),
+      ),
+    );
+    await nextFrame(tester);
+    final outdated = await api.home();
+    final pending = Completer<Json>();
+    api.pendingHome = pending.future;
+    await tester.pump(const Duration(minutes: 1));
+    await nextFrame(tester);
+    final loads = api.homeLoads;
+    api.pendingHome = null;
+    final goal = find.text('喝几口水');
+    await tester.ensureVisible(goal);
+    await tester.tap(goal);
+    await nextFrame(tester);
+    expect(api.homeLoads - loads, 1);
+    expect(find.text('准备好了，出发'), findsOneWidget);
+    pending.complete(outdated);
+    await nextFrame(tester);
+    expect(find.text('准备好了，出发'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('试穿时首页同步失败，不可再用旧余额兑换', (tester) async {
+    final api = _ExpiringShop()..adopted = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen()),
+      ),
+    );
+    await nextFrame(tester);
+    for (final label in ['装扮', '主题商店', '水手帽']) {
+      final target = find.text(label).last;
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await nextFrame(tester);
+    }
+    expect(find.text('用 12 颗星星兑换'), findsOneWidget);
+    final pending = Completer<Json>();
+    api.pendingHome = pending.future;
+    await tester.pump(const Duration(minutes: 1));
+    await nextFrame(tester);
+    pending.completeError(
+      DioException(
+        requestOptions: RequestOptions(path: '/api/personal'),
+        type: DioExceptionType.connectionError,
+      ),
+    );
+    await nextFrame(tester);
+    expect(find.text('用 12 颗星星兑换'), findsNothing);
+    expect(find.text('返回衣橱'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('房间里的纪念品唤起领取时的那句话', (tester) async {
     final api = _PersonalApi()
       ..adopted = true
@@ -965,6 +1059,13 @@ void main() {
     await tester.tap(find.text('我的').last);
     await nextFrame(tester);
     expect(find.text('领养伙伴'), findsNothing);
+    final loads = api.homeLoads;
+    await tester.tap(find.text('家庭空间'));
+    await nextFrame(tester);
+    await tester.tap(find.text('取消'));
+    await nextFrame(tester);
+    expect(api.calls, isNot(contains('/family')));
+    expect(api.homeLoads, loads);
   });
 
   testWidgets('小屏大字可以读出能量并完成小事', (tester) async {

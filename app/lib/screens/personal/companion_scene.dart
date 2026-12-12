@@ -87,13 +87,12 @@ class _SceneState extends State<CompanionScene>
       growth: growthProgress(widget.experience),
       portrait: CustomPaint(
         size: const Size(170, 138),
-        painter: _Painter(
+        painter: const _ShadowPainter(),
+        foregroundPainter: _Painter(
           widget.experience,
           widget.head,
           widget.neck,
-          widget.away,
           false,
-          0,
         ),
       ),
       adoptedOn: widget.adoptedOn,
@@ -129,6 +128,7 @@ class _SceneState extends State<CompanionScene>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final happy = touched || widget.celebrating;
     final stage = widget.experience >= bloomExperience
         ? '星花期'
         : widget.experience >= sproutExperience
@@ -156,20 +156,20 @@ class _SceneState extends State<CompanionScene>
                   fit: StackFit.expand,
                   children: [
                     CompanionBackdrop(away: widget.away),
-                    RepaintBoundary(
-                      child: AnimatedBuilder(
-                        animation: motion,
-                        builder: (_, _) => CustomPaint(
+                    const CustomPaint(painter: _ShadowPainter()),
+                    Flow(
+                      clipBehavior: Clip.none,
+                      delegate: _CompanionMotion(motion, widget.away, happy),
+                      children: [
+                        CustomPaint(
                           painter: _Painter(
                             widget.experience,
                             widget.head,
                             widget.neck,
-                            widget.away,
-                            touched || widget.celebrating,
-                            motion.value,
+                            happy,
                           ),
                         ),
-                      ),
+                      ],
                     ),
                     if (!widget.away && widget.furniture.isNotEmpty)
                       FittedBox(
@@ -291,12 +291,59 @@ class _SceneState extends State<CompanionScene>
   }
 }
 
+// Only the position changes each frame. Flow retains the character's paint
+// layer, leaving its shadow fixed on the floor.
+class _CompanionMotion extends FlowDelegate {
+  _CompanionMotion(this.motion, this.away, this.happy) : super(repaint: motion);
+
+  final Animation<double> motion;
+  final bool away, happy;
+
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final time = motion.value;
+    context.paintChild(
+      0,
+      transform: Matrix4.translationValues(
+        away ? 8 * time : 0,
+        -(happy ? 7 : 2) * time,
+        0,
+      ),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_CompanionMotion old) =>
+      motion != old.motion || away != old.away || happy != old.happy;
+}
+
+double _sceneScale(Size size) => (size.height / 193).clamp(.78, 1.19);
+
+class _ShadowPainter extends CustomPainter {
+  const _ShadowPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scale = _sceneScale(size);
+    canvas.drawOval(
+      Rect.fromCenter(
+        center: Offset(size.width * .5, size.height * .87 + 1),
+        width: 112 * scale,
+        height: 12 * scale,
+      ),
+      Paint()..color = const Color(0x444d4834),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_ShadowPainter old) => false;
+}
+
 class _Painter extends CustomPainter {
-  _Painter(this.xp, this.head, this.neck, this.away, this.happy, this.time);
+  const _Painter(this.xp, this.head, this.neck, this.happy);
   final int xp;
   final String head, neck;
-  final bool away, happy;
-  final double time;
+  final bool happy;
   final ink = const Color(0xff52443e);
   void shape(Canvas c, Path path, Color fill) {
     c.drawPath(path, Paint()..color = fill);
@@ -325,27 +372,13 @@ class _Painter extends CustomPainter {
 
   @override
   void paint(Canvas c, Size size) {
-    final w = size.width, h = size.height;
-    final ground = h * .87;
-    final sceneScale = (h / 193).clamp(.78, 1.19);
-    c.drawOval(
-      Rect.fromCenter(
-        center: Offset(w * .5, ground + 1),
-        width: 112 * sceneScale,
-        height: 12 * sceneScale,
-      ),
-      Paint()..color = const Color(0x444d4834),
-    );
-    c.translate(
-      w * .5 + (away ? 8 * time : 0),
-      ground - (happy ? 7 : 2) * time,
-    );
+    c.translate(size.width * .5, size.height * .87);
     final scale = xp >= bloomExperience
         ? 1.12
         : xp >= sproutExperience
         ? 1.02
         : .93;
-    c.scale(scale * sceneScale);
+    c.scale(scale * _sceneScale(size));
     shape(
       c,
       Path()
@@ -463,10 +496,8 @@ class _Painter extends CustomPainter {
 
   @override
   bool shouldRepaint(_Painter old) =>
-      old.time != time ||
       old.xp != xp ||
       old.head != head ||
       old.neck != neck ||
-      old.away != away ||
       old.happy != happy;
 }

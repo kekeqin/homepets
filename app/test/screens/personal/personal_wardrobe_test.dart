@@ -249,7 +249,7 @@ void main() {
         find.descendant(
           of: find.descendant(
             of: find.byType(CompanionScene),
-            matching: find.byType(AnimatedBuilder),
+            matching: find.byType(Flow),
           ),
           matching: find.byType(CustomPaint),
         ),

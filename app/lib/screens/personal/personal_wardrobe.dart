@@ -98,7 +98,9 @@ class PersonalWardrobe extends ConsumerWidget {
       ),
       builder: (ctx) => Consumer(
         builder: (_, ref, _) {
-          final home = ref.watch(homeProvider).valueOrNull;
+          final state = ref.watch(homeProvider);
+          // A failed refresh may carry a previous balance and membership.
+          final home = state.hasError ? null : state.valueOrNull;
           final item = (home?['shop'] as List?)
               ?.cast<Json>()
               .where((item) => item['id'] == itemId)
@@ -112,6 +114,7 @@ class PersonalWardrobe extends ConsumerWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (state.hasError) const Text('未能同步衣橱，请重新加载后再试。'),
                   if (changed) const Text('伙伴已更换，请重新选择物品。'),
                   TextButton(
                     onPressed: () => Navigator.pop(ctx),
@@ -209,7 +212,7 @@ class PersonalWardrobe extends ConsumerWidget {
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Text(
-                '$apply后将${item.wearable ? "换下" : "收起"}「${replacement["title"]}」，它会留在收藏中。',
+                  '$apply后将${item.wearable ? "换下" : "收起"}「${replacement["title"]}」，它会留在收藏中。',
                 ),
               ),
             if (!owned) ...[
@@ -249,7 +252,8 @@ class PersonalWardrobe extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final home = ref.watch(homeProvider).valueOrNull;
+    final state = ref.watch(homeProvider);
+    final home = state.hasError ? null : state.valueOrNull;
     if (home?['shop'] == null) return const SizedBox.shrink();
     final owned = (home!['owned'] as List).cast<String>().toSet();
     final equipped = (home['equipped'] as List).cast<String>().toSet();

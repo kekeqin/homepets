@@ -118,8 +118,8 @@ class _PersonalState extends ConsumerState<_PersonalBody>
   void refreshVisible() {
     final wardrobeVisible =
         tab == 2 && foreground && widget.hostRoute?.isCurrent != false;
-    if (currentOwner && (visible || wardrobeVisible)) {
-      ref.invalidate(personalHomeProvider(widget.account));
+    if (!busy && currentOwner && (visible || wardrobeVisible)) {
+      unawaited(refreshHome());
     }
   }
 
@@ -145,10 +145,13 @@ class _PersonalState extends ConsumerState<_PersonalBody>
     }
   }
 
-  Future<void> refreshHome() async {
+  Future<void> refreshHome({bool afterAction = false}) async {
+    if (!currentOwner) return;
     try {
       final home = personalHomeProvider(widget.account);
-      ref.invalidate(home);
+      // Passive refreshes share the current read. A write must supersede any
+      // read that could have started before the server accepted the change.
+      if (afterAction || !ref.read(home).isLoading) ref.invalidate(home);
       await ref.read(home.future);
     } catch (error) {
       // The watched provider renders the offline or retry view.
@@ -158,11 +161,12 @@ class _PersonalState extends ConsumerState<_PersonalBody>
 
   Future<void> run(
     Future<void> Function() action, {
+    bool refreshOnSuccess = true,
     bool refreshOnError = false,
   }) async {
     if (!currentOwner || busy) return;
     setState(() => busy = true);
-    var refresh = true;
+    var refresh = refreshOnSuccess;
     try {
       await action();
     } catch (error) {
@@ -171,7 +175,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
       message(personalError(error));
     } finally {
       if (refresh && currentOwner) {
-        await refreshHome();
+        await refreshHome(afterAction: true);
       }
       if (mounted) setState(() => busy = false);
     }
@@ -746,7 +750,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
               if (mounted && currentOwner) {
                 await switchSpace(context, uid, '/home');
               }
-            }),
+            }, refreshOnSuccess: false),
           ),
           ListTile(
             leading: const Icon(Icons.stars_outlined),
