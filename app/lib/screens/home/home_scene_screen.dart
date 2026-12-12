@@ -1,12 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../providers/auth_provider.dart';
+import '../../providers/family_provider.dart';
 
 import 'game/home_scene_game.dart';
 import 'home_scene_flame_view.dart';
 
-class HomeSceneScreen extends ConsumerWidget {
+class HomeSceneScreen extends ConsumerStatefulWidget {
   const HomeSceneScreen({
     super.key,
     this.openTasksPanelOnStart = false,
@@ -19,7 +22,28 @@ class HomeSceneScreen extends ConsumerWidget {
   final bool openShopPanelOnStart;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<HomeSceneScreen> createState() => _HomeSceneScreenState();
+}
+
+class _HomeSceneScreenState extends ConsumerState<HomeSceneScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // One load per route entry. FamilyNotifier handles account switches even
+    // when a different key replaces the entire Flame view below.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(
+          ref
+              .read(familyProvider.notifier)
+              .refreshInBackground(reusePending: true),
+        );
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final household = ref.watch(
       authProvider.select((state) => (state.user?.id, state.user?.familyId)),
     );
@@ -31,9 +55,9 @@ class HomeSceneScreen extends ConsumerWidget {
     return HomeSceneFlameView(
       key: ValueKey(household),
       device: device,
-      openTasksPanelOnStart: openTasksPanelOnStart,
-      openFamilyPanelOnStart: openFamilyPanelOnStart,
-      openShopPanelOnStart: openShopPanelOnStart,
+      openTasksPanelOnStart: widget.openTasksPanelOnStart,
+      openFamilyPanelOnStart: widget.openFamilyPanelOnStart,
+      openShopPanelOnStart: widget.openShopPanelOnStart,
     );
   }
 }

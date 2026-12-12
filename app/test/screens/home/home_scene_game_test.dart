@@ -1,11 +1,18 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flame/cache.dart';
 import 'package:flame/components.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flame_riverpod/flame_riverpod.dart';
+import 'package:flutter/services.dart'
+    show ByteData, CachingAssetBundle, rootBundle;
+import 'package:flutter/widgets.dart' show GlobalKey, SizedBox;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/screens/home/game/home_scene_game.dart';
 import 'package:pickstarpet/screens/home/game/home_scene_layout.dart';
+import 'package:pickstarpet/screens/home/game/pet_image_cache.dart';
 
 const _staticHomePetAssetPaths = <String>[
   'images/pets/grow/cat/growing/lying.webp',
@@ -235,10 +242,179 @@ Future<void> _expectSingleVisibleImageComponent(String flameAssetPath) async {
   }
 }
 
+class _FlakyPetBundle extends CachingAssetBundle {
+  int reads = 0;
+  @override
+  Future<ByteData> load(String key) async {
+    if (++reads == 1) throw StateError('asset unavailable');
+    return rootBundle.load(key);
+  }
+}
+
+class _DelayedFrames extends Images implements PetImageCache {
+  final requests = <String>[];
+  final allowFrames = Completer<void>();
+  late final Image pixel;
+
+  _DelayedFrames() {
+    final recorder = PictureRecorder();
+    Canvas(recorder).drawColor(const Color(0xFFFFFFFF), BlendMode.src);
+    final picture = recorder.endRecording();
+    pixel = picture.toImageSync(1, 1);
+    picture.dispose();
+  }
+
+  @override
+  Future<Image> loadPetImage(String path, Size displayPixels) => load(path);
+
+  @override
+  void dispose() {}
+
+  @override
+  Future<Image> load(String fileName, {String? key, String? package}) async {
+    requests.add(fileName);
+    if (fileName.startsWith('images/pets/act/')) await allowFrames.future;
+    return pixel;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('HomeSceneGame', () {
+    test('按显示尺寸解码宠物并复用图片，小图不放大', () async {
+      final cache = PetImageCache();
+      addTearDown(cache.dispose);
+      const path = 'images/pets/grow/cat/baby/sitting.webp';
+      const display = Size(320, 250);
+      final first = (await cache.loadPetImage(path, display))!;
+      expect(first.width, inInclusiveRange(320, 512));
+      expect(first.height, greaterThanOrEqualTo(250));
+      expect(first.width / first.height, closeTo(1458 / 1079, .01));
+      expect(await cache.loadPetImage(path, display), same(first));
+      final larger = (await cache.loadPetImage(path, const Size(640, 480)))!;
+      expect(larger.width, greaterThanOrEqualTo(640));
+      expect(first.width, lessThan(larger.width));
+      expect(await cache.loadPetImage(path, display), same(larger));
+
+      final small = await cache.loadPetImage(
+        'images/pets/grow/rabbit/growing/sitting.webp',
+        const Size(500, 500),
+      );
+      expect((small!.width, small.height), (255, 429));
+    });
+
+    test('首次解码失败后同一张图片可以重试', () async {
+      final bundle = _FlakyPetBundle();
+      final cache = PetImageCache(bundle: bundle);
+      addTearDown(cache.dispose);
+      const path = 'images/pets/grow/cat/baby/sitting.webp';
+      const size = Size(120, 90);
+      await expectLater(cache.loadPetImage(path, size), throwsStateError);
+      final retried = await cache.loadPetImage(path, size);
+      expect(retried!.width, greaterThanOrEqualTo(120));
+      expect(bundle.reads, 2);
+    });
+
+    test('并行请求复用一次解码，退出场景后不会再持有图片', () async {
+      final cache = PetImageCache();
+      const path = 'images/pets/grow/cat/baby/sitting.webp';
+      const size = Size(160, 120);
+      final pending = cache.loadPetImage(path, size);
+      expect(cache.loadPetImage(path, size), same(pending));
+      cache.dispose();
+      expect(await pending, isNull);
+      expect(await cache.loadPetImage(path, size), isNull);
+    });
+
+    testWidgets('任务面板等场景就绪后停帧，收起时只在前台恢复', (tester) async {
+      await tester.runAsync(() async {
+        await HomeSceneLayout.load();
+        await HomePetPositions.load();
+      });
+      final images = _DelayedFrames();
+      addTearDown(images.pixel.dispose);
+      final game =
+          HomeSceneGame(device: HomeSceneDevice.mobile, petImages: images)
+            ..images = images
+            ..replacePetEntries(const [
+              HomeScenePetSeed(petId: 1, petType: 'cat', level: 5),
+            ])
+            ..setSceneCovered(true);
+      expect(game.paused, isFalse);
+      await tester.pumpWidget(
+        ProviderScope(
+          child: RiverpodAwareGameWidget<HomeSceneGame>(
+            key: GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>(),
+            game: game,
+          ),
+        ),
+      );
+      for (var i = 0; i < 24 && !game.paused; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(game.taskPanelOriginRect(), isNotNull);
+      expect(game.primaryPetRect(), isNotNull);
+      expect(game.paused, isTrue);
+      game.lifecycleStateChange(AppLifecycleState.paused);
+      game.lifecycleStateChange(AppLifecycleState.resumed);
+      expect(game.paused, isTrue);
+      game.setSceneCovered(false);
+      expect(game.paused, isFalse);
+      game.setSceneCovered(true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(game.paused, isTrue);
+      game.lifecycleStateChange(AppLifecycleState.paused);
+      game.setSceneCovered(false);
+      expect(game.paused, isTrue);
+      game.lifecycleStateChange(AppLifecycleState.resumed);
+      expect(game.paused, isFalse);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
+    testWidgets('先显示当前宠物，再加载这个姿势的动作帧', (tester) async {
+      await tester.runAsync(() async {
+        await HomeSceneLayout.load();
+        await HomePetPositions.load();
+      });
+      final images = _DelayedFrames();
+      addTearDown(images.pixel.dispose);
+      final game =
+          HomeSceneGame(device: HomeSceneDevice.mobile, petImages: images)
+            ..images = images
+            ..replacePetEntries(const [
+              HomeScenePetSeed(petId: 1, petType: 'cat', level: 1),
+            ]);
+      await tester.pumpWidget(
+        ProviderScope(
+          child: RiverpodAwareGameWidget<HomeSceneGame>(
+            key: GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>(),
+            game: game,
+          ),
+        ),
+      );
+      for (var i = 0; i < 12; i++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(images.requests, contains(startsWith('images/pets/act/')));
+      expect(game.primaryPetRect(), isNotNull);
+      final active = game.debugCurrentPetPoseAssetPaths()[1]!;
+      images.allowFrames.complete();
+      await tester.pump();
+      final poses = images.requests.where((name) => name.contains('/grow/'));
+      expect(poses, [active]);
+      expect(
+        images.requests.where((name) => name.contains('/act/')),
+        HomeSceneGame.debugAnimationFrameAssetPathsForAsset(active),
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+
     test('loads homepage sprite positions from JSON using center points', () {
       final layout = HomeSceneLayout.fromJson(const <String, dynamic>{
         'profiles': <String, dynamic>{

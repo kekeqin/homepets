@@ -123,7 +123,9 @@ void main() {
             widget is CenteredAvatarAsset &&
             widget.assetPath == userGirlBobAvatarAssetPath,
       );
-      await tester.tap(option);
+      final card = find.ancestor(of: option, matching: find.byType(InkWell));
+      expect(card.hitTestable(), findsOneWidget);
+      await tester.tap(card);
       await tester.pumpAndSettle();
       expect(
         tester.widget<UserAvatar>(find.byType(UserAvatar)).avatarValue,

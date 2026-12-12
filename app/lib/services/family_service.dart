@@ -71,17 +71,30 @@ class FamilyService {
     return null;
   }
 
-  Future<FamilyLoadResult> fetchFamily(int familyId) async {
-    final responses = await Future.wait<dynamic>([
-      _apiClient.dio.get('/api/families/$familyId'),
-      _apiClient.dio.get('/api/families/$familyId/members'),
-      _apiClient.dio.get('/api/families/$familyId/pets'),
-    ]);
+  Future<FamilyLoadResult> fetchFamily(
+    int familyId, {
+    required int accountId,
+  }) async {
+    final path = '/api/families/$familyId';
+    final options = Options(extra: {'expectedUserId': accountId});
+    final response = await _apiClient.dio.get(path, options: options);
+    final family = _extractMap(response.data, fallbackMessage: '家庭信息返回异常');
+
+    // Older servers only embed members. An empty list is already a complete result.
+    Future<List<Map<String, dynamic>>> readList(String key) async {
+      final payload =
+          family[key] ??
+          (await _apiClient.dio.get('$path/$key', options: options)).data;
+      if (payload is! List) throw StateError('家庭数据返回异常');
+      return payload.cast<Map<String, dynamic>>();
+    }
+
+    final lists = await Future.wait([readList('members'), readList('pets')]);
 
     return FamilyLoadResult(
-      familyName: _extractFamilyName(responses[0].data),
-      memberMaps: _extractMemberMaps(responses[1].data),
-      petMaps: _extractMemberMaps(responses[2].data),
+      familyName: _extractFamilyName(family),
+      memberMaps: lists[0],
+      petMaps: lists[1],
     );
   }
 
@@ -173,20 +186,6 @@ class FamilyService {
       }
     }
     return '家庭';
-  }
-
-  List<Map<String, dynamic>> _extractMemberMaps(dynamic payload) {
-    if (payload is! List) {
-      return const <Map<String, dynamic>>[];
-    }
-
-    final members = <Map<String, dynamic>>[];
-    for (final item in payload) {
-      if (item is Map) {
-        members.add(Map<String, dynamic>.from(item));
-      }
-    }
-    return members;
   }
 
   Map<String, dynamic> _extractMap(

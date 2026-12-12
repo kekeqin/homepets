@@ -52,16 +52,6 @@ import 'task_panel_sprite_catalog.dart';
 
 enum _TaskPanelRowAction { edit, delete, complete }
 
-String _homePetBindingSignature(FamilyScreenState state) {
-  final memberSignatures = List<String>.from(
-    state.members.map(
-      (member) =>
-          '${member.id}:${member.petId ?? ''}:${member.petType ?? ''}:${member.pet?.level ?? ''}:${member.needsPetSelection}',
-    ),
-  )..sort();
-  return '${state.hasFamily}|${memberSignatures.join('|')}';
-}
-
 String _homeGuideAuthScopeSignature(AuthState state) {
   final user = state.user;
   return '${user?.id ?? 'anonymous'}:${user?.familyId ?? 'no_family'}';
@@ -213,13 +203,18 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   late GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>> _gameKey;
   late final AnimationController _taskPanelController;
 
-  List<Pet> _pets = const <Pet>[];
+  Iterable<Pet> get _pets => ref
+      .read(familyProvider)
+      .members
+      .map((member) => member.pet)
+      .whereType<Pet>();
 
   List<Map<String, dynamic>> _homeTasks = const <Map<String, dynamic>>[];
   bool _didRequestInitialTaskPanel = false;
   bool _didRequestInitialFamilyPanel = false;
   bool _didRequestInitialShopPanel = false;
   bool _familyPanelVisible = false;
+  int _coveringDialogs = 0;
   bool _shopPanelVisible = false;
   bool _settingsPanelVisible = false;
 
@@ -234,11 +229,12 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   int _taskPanelPageIndex = 0;
   double _taskPanelHorizontalDragOffset = 0;
   Rect? _taskPanelOriginRect;
-  bool _didPrecacheTaskPanelAssets = false;
+  Future<bool>? _taskAssetsLoading;
   String? _taskPanelPressedInteractionKey;
   int? _taskPanelCompletingTaskId;
   bool _choosingCompletion = false;
-  int _taskLoadVersion = 0, _petLoadVersion = 0;
+  int _taskLoadVersion = 0;
+  int _accountVersion = 0;
   HomeGuideController? _homeGuideController;
   HomeGuideProgress? _homeGuideProgress;
   bool _homeGuideLoading = true;
@@ -290,63 +286,44 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       if (!mounted) {
         return;
       }
-      _loadFamilyForHomeGuide();
-      _loadFamilyPets();
+      _syncGamePetsFromServer();
+      unawaited(_ensureTaskPanelSpritesReady());
     });
     _maybeOpenInitialTaskPanel();
     _maybeOpenInitialFamilyPanel();
     _maybeOpenInitialShopPanel();
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _precacheTaskPanelAssets();
-  }
-
-  void _precacheTaskPanelAssets() {
-    if (_didPrecacheTaskPanelAssets) {
-      return;
-    }
-
-    _didPrecacheTaskPanelAssets = true;
-    for (final assetPath in <String>[
-      _taskPanelNoteAsset,
-      _taskDialogPanelBackgroundAsset,
-      _taskPanelCloseButtonAsset,
-      _sharedCloseButtonAsset,
-      ...TaskBoardReferenceAsset.runtimeAssets,
-    ]) {
-      _safePrecacheImage(assetPath);
-    }
-  }
-
-  void _safePrecacheImage(String assetPath) {
-    precacheImage(AssetImage(assetPath), context).catchError((
-      Object error,
-      StackTrace stackTrace,
-    ) {
-      debugPrint('Home scene image asset failed to precache: $assetPath');
-      debugPrint('$error');
+  Future<bool> _ensureTaskPanelSpritesReady() {
+    return _taskAssetsLoading ??= _loadTaskPanelAssets().whenComplete(() {
+      _taskAssetsLoading = null;
     });
   }
 
-  Future<bool> _ensureTaskPanelSpritesReady() async {
+  Future<bool> _loadTaskPanelAssets() async {
+    // Leave the editor and member dialog artwork out of the first screen.
+    final assets = <String>{
+      _taskPanelNoteAsset,
+      _taskPanelCloseButtonAsset,
+      ...TaskBoardReferenceAsset.runtimeAssets,
+    }..remove(_taskDialogPanelBackgroundAsset);
+    var loaded = true;
     try {
       await Future.wait(
-        <String>[
-          _taskPanelNoteAsset,
-          _taskDialogPanelBackgroundAsset,
-          _taskPanelCloseButtonAsset,
-          _sharedCloseButtonAsset,
-          ...TaskBoardReferenceAsset.runtimeAssets,
-        ].map((assetPath) => precacheImage(AssetImage(assetPath), context)),
+        assets.map(
+          (path) => precacheImage(
+            AssetImage(path),
+            context,
+            onError: (error, stack) {
+              loaded = false;
+              debugPrint('任务面板图片加载失败：$path ${error.runtimeType}');
+            },
+          ),
+        ),
       );
-      return mounted;
+      return mounted && loaded;
     } catch (error) {
-      debugPrint(
-        'Task panel reference sprite assets are not available: $error',
-      );
+      debugPrint('任务面板预加载失败：${error.runtimeType}');
       return false;
     }
   }
@@ -397,11 +374,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     _maybeOpenInitialTaskPanel();
     _maybeOpenInitialFamilyPanel();
     _maybeOpenInitialShopPanel();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _syncGamePetsFromServer();
-      }
-    });
   }
 
   HomeSceneGame _createGame() {
@@ -425,7 +397,21 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         _openPetDetail(petId, avatarAssetPath);
       },
       onGuideAnchorLayoutChanged: _handleGuideAnchorLayoutChanged,
-    );
+    )..setSceneCovered(_sceneCovered);
+  }
+
+  bool get _sceneCovered =>
+      _coveringDialogs > 0 || _taskPanelBackdropInteractive;
+
+  Future<void> _whileCovered(Future<void> dialog) async {
+    _coveringDialogs++;
+    _game.setSceneCovered(true);
+    try {
+      await dialog;
+    } finally {
+      _coveringDialogs--;
+      if (mounted) _game.setSceneCovered(_sceneCovered);
+    }
   }
 
   void _handleGuideAnchorLayoutChanged() {
@@ -479,9 +465,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
 
     _familyPanelVisible = true;
-    await showFamilyDialog(
-      context,
-      petAvatarAssetPathsById: _game.debugPetDetailAvatarAssetPaths(),
+    await _whileCovered(
+      showFamilyDialog(
+        context,
+        petAvatarAssetPathsById: _game.debugPetDetailAvatarAssetPaths(),
+      ),
     );
     _familyPanelVisible = false;
 
@@ -489,11 +477,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    await _loadFamilyPets();
-
-    if (mounted) {
-      _game.shufflePetLayout();
-    }
+    _game.shufflePetLayout();
 
     if (!mounted || !clearRouteAfterClose) {
       return;
@@ -511,7 +495,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     final authState = ref.read(authProvider);
     return HomeGuideSnapshot(
       hasFamilyMembers: familyState.members.isNotEmpty,
-      hasActiveTasks: _activeHomeTasks.isNotEmpty,
+      hasActiveTasks: _homeTasks.isNotEmpty,
       hasCurrentUserPet: _currentUserHasPet(authState, familyState),
       hasMembersMissingPets: familyState.members.any(_memberNeedsPet),
     );
@@ -566,13 +550,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     _maybeShowHomeGuideCompletionPaywall();
   }
 
-  Future<void> _loadFamilyForHomeGuide() async {
-    try {
-      await ref.read(familyProvider.notifier).loadFamily();
-      _refreshHomeGuideProgress();
-    } catch (error) {
-      debugPrint('Home guide failed to load family state: $error');
-    }
+  Future<void> _refreshFamily({bool reusePending = false}) async {
+    if (!mounted) return;
+    await ref
+        .read(familyProvider.notifier)
+        .refreshInBackground(reusePending: reusePending);
   }
 
   void _refreshHomeGuideProgress() {
@@ -729,31 +711,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   Future<void> _openPaywallDialog() async {
     _paywallDialogVisible = true;
     try {
-      await showPaywallDialog(context);
+      await _whileCovered(showPaywallDialog(context));
     } finally {
       _paywallDialogVisible = false;
     }
-    await _refreshHomeAfterPaywallDismiss();
-  }
-
-  Future<void> _refreshHomeAfterPaywallDismiss() async {
-    if (!mounted) {
-      return;
-    }
-
-    try {
-      await ref.read(familyProvider.notifier).loadFamily();
-    } catch (error, stackTrace) {
-      debugPrint('Failed to refresh family after paywall dismissed: $error');
-      debugPrint('$stackTrace');
-    }
-
-    if (!mounted) {
-      return;
-    }
-
-    await _loadFamilyPets(forceSync: true);
-    _refreshHomeGuideProgress();
+    await _refreshFamily();
   }
 
   Future<void> _openSettings() async {
@@ -761,7 +723,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    await _showSettingsPanel();
+    await _whileCovered(_showSettingsPanel());
     if (mounted) {
       _game.shufflePetLayout();
     }
@@ -950,7 +912,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         await ref
             .read(familyProvider.notifier)
             .updateFamilyName(nextFamilyName);
-        shouldReloadFamilyAfterNicknameChange = false;
       }
 
       if (shouldReloadFamilyAfterNicknameChange) {
@@ -1041,52 +1002,54 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
 
     _shopPanelVisible = true;
-    await showAppModalDialog<void>(
-      context: context,
-      barrierLabel: 'shop_coming_soon',
-      blurSigma: 6,
-      barrierTint: PickStarPetDialogTheme.barrierTint,
-      beginScale: 0.95,
-      beginYOffset: 16,
-      pageBuilder: (dialogContext) => PickStarPetDialog(
-        minimumSafeArea: PickStarPetDialogGutter.mediumInsets,
-        title: '星愿屋完善中',
-        background: Image.asset(
-          FamilyPopupAssets.cardPanel,
-          fit: BoxFit.fill,
-          excludeFromSemantics: true,
-        ),
-        actions: [
-          Center(
-            child: PickStarPetButton(
-              width: 156,
-              label: '知道了',
-              onPressed: () => Navigator.of(dialogContext).pop(),
-            ),
+    await _whileCovered(
+      showAppModalDialog<void>(
+        context: context,
+        barrierLabel: 'shop_coming_soon',
+        blurSigma: 6,
+        barrierTint: PickStarPetDialogTheme.barrierTint,
+        beginScale: 0.95,
+        beginYOffset: 16,
+        pageBuilder: (dialogContext) => PickStarPetDialog(
+          minimumSafeArea: PickStarPetDialogGutter.mediumInsets,
+          title: '星愿屋完善中',
+          background: Image.asset(
+            FamilyPopupAssets.cardPanel,
+            fit: BoxFit.fill,
+            excludeFromSemantics: true,
           ),
-        ],
-        child: Row(
-          children: [
-            Image.asset(
-              'assets/images/ui/home/home_shop.webp',
-              width: 56,
-              height: 64,
-              fit: BoxFit.contain,
-              excludeFromSemantics: true,
-            ),
-            const SizedBox(width: 12),
-            const Expanded(
-              child: Text(
-                '星愿屋还在完善中，我们会尽快上线。',
-                style: TextStyle(
-                  color: Color(0xFF6F563D),
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                  height: 1.4,
-                ),
+          actions: [
+            Center(
+              child: PickStarPetButton(
+                width: 156,
+                label: '知道了',
+                onPressed: () => Navigator.of(dialogContext).pop(),
               ),
             ),
           ],
+          child: Row(
+            children: [
+              Image.asset(
+                'assets/images/ui/home/home_shop.webp',
+                width: 56,
+                height: 64,
+                fit: BoxFit.contain,
+                excludeFromSemantics: true,
+              ),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Text(
+                  '星愿屋还在完善中，我们会尽快上线。',
+                  style: TextStyle(
+                    color: Color(0xFF6F563D),
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1107,12 +1070,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  List<Map<String, dynamic>> get _activeHomeTasks =>
-      _homeTasks.where((item) => item['is_active'] != false).toList();
-
   int get _taskPanelPageCount => math.max(
     1,
-    (_activeHomeTasks.length + _taskPanelPageSize - 1) ~/ _taskPanelPageSize,
+    (_homeTasks.length + _taskPanelPageSize - 1) ~/ _taskPanelPageSize,
   );
 
   int get _taskPanelCurrentPageIndex => _taskPanelPageIndex
@@ -1222,6 +1182,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
+    _game.setSceneCovered(true);
     setState(() => _taskPanelBackdropInteractive = true);
   }
 
@@ -1237,6 +1198,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       _taskPanelExpanded = false;
       _taskPanelBackdropInteractive = false;
     });
+    _game.setSceneCovered(_sceneCovered);
 
     await _taskPanelController.reverse(
       from: _taskPanelController.value == 0 ? 1 : _taskPanelController.value,
@@ -1619,7 +1581,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         final addButtonHeight =
             addButtonWidth / TaskBoardReferenceAsset.addTaskButtonAspectRatio;
         final addButtonBottom = panelSize.height * 0.060;
-        final activeTasks = _activeHomeTasks;
+        final activeTasks = _homeTasks;
         final pageCount = math.max(
           1,
           (activeTasks.length + _taskPanelPageSize - 1) ~/ _taskPanelPageSize,
@@ -2507,6 +2469,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     final user = ref.read(authProvider).user;
     final familyId = user?.familyId;
     if (user == null || familyId == null) return;
+    final version = _accountVersion;
+    bool current() => mounted && version == _accountVersion;
     _choosingCompletion = true;
     final int? memberId;
     try {
@@ -2514,15 +2478,14 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     } finally {
       _choosingCompletion = false;
     }
-    if (!mounted ||
+    if (!current() ||
         memberId == null ||
         ref.read(authProvider).user?.id != user.id ||
         ref.read(authProvider).user?.familyId != familyId) {
       return;
     }
 
-    final previousPets = List<Pet>.from(_pets);
-    final reactionPetBefore = _petForOwner(previousPets, memberId);
+    final reactionPetBefore = _petForOwner(_pets, memberId);
 
     try {
       setState(() => _taskPanelCompletingTaskId = taskId);
@@ -2534,17 +2497,17 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
             memberId: memberId,
             taskId: taskId,
           );
-      if (!mounted) return;
+      if (!current()) return;
       if (memberId == user.id && ref.read(authProvider).user?.id == user.id) {
         unawaited(ref.read(authProvider.notifier).refreshUser());
       }
 
-      await Future<void>.delayed(_taskCompletionFeedbackDuration);
-      await _loadFamilyPets();
-
-      if (!mounted) {
-        return;
-      }
+      await Future.wait([
+        Future<void>.delayed(_taskCompletionFeedbackDuration),
+        _refreshFamily(),
+        _loadHomeTasks(),
+      ]);
+      if (!current()) return;
 
       final reactionPetAfter = _petForOwner(_pets, memberId);
       final leveledUp =
@@ -2557,18 +2520,10 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
           ? '升级啦！Lv.${reactionPetAfter.level}'
           : _taskCompletionMessageFor(points);
 
-      await _loadHomeTasks();
-
-      if (!mounted) {
-        return;
-      }
-
       setState(() => _taskPanelCompletingTaskId = null);
       if (_taskPanelVisible) {
         await _hideTaskPanel();
-        if (!mounted) {
-          return;
-        }
+        if (!current()) return;
       }
 
       _game.playPetCompletionReaction(
@@ -2580,7 +2535,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       );
       _showTopSnackBar('任务完成成功');
     } catch (error) {
-      if (mounted && _taskPanelCompletingTaskId == taskId) {
+      if (!current()) return;
+      if (_taskPanelCompletingTaskId == taskId) {
         setState(() => _taskPanelCompletingTaskId = null);
       }
       if (mounted) {
@@ -2596,7 +2552,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  Pet? _petForOwner(List<Pet> pets, int ownerId) {
+  Pet? _petForOwner(Iterable<Pet> pets, int ownerId) {
     for (final pet in pets) {
       if (pet.ownerId == ownerId) {
         return pet;
@@ -2614,9 +2570,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   }
 
   Future<int?> _pickCompletionMemberId() async {
-    final familyId = ref.read(authProvider).user?.familyId;
+    final user = ref.read(authProvider).user;
+    final familyId = user?.familyId;
+    final version = _accountVersion;
 
-    if (familyId == null) {
+    if (user == null || familyId == null) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -2633,7 +2591,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     try {
       final dio = ref.read(apiClientProvider).dio;
 
-      final response = await dio.get('/api/families/$familyId/members');
+      final response = await dio.get(
+        '/api/families/$familyId/members',
+        options: Options(extra: {'expectedUserId': user.id}),
+      );
+      if (!mounted || version != _accountVersion) return null;
 
       final payload = response.data;
 
@@ -2889,9 +2851,10 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   Future<void> _loadHomeTasks() async {
     if (!mounted) return;
     final load = ++_taskLoadVersion;
-    final familyId = ref.read(authProvider).user?.familyId;
+    final user = ref.read(authProvider).user;
+    final familyId = user?.familyId;
 
-    if (familyId == null) {
+    if (user == null || familyId == null) {
       setState(() {
         _homeTasks = const <Map<String, dynamic>>[];
         _taskPanelPageIndex = 0;
@@ -2903,7 +2866,10 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
     try {
       final dio = ref.read(apiClientProvider).dio;
-      final response = await dio.get('/api/families/$familyId/tasks');
+      final response = await dio.get(
+        '/api/families/$familyId/tasks',
+        options: Options(extra: {'expectedUserId': user.id}),
+      );
       if (!mounted ||
           load != _taskLoadVersion ||
           ref.read(authProvider).user?.familyId != familyId) {
@@ -2917,7 +2883,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
       final tasks = payload
           .map((item) => Map<String, dynamic>.from(item as Map))
-          .toList();
+          .where((task) => task['is_active'] != false)
+          .toList(growable: false);
 
       final nextPageCount = math.max(
         1,
@@ -2949,7 +2916,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
   void _syncGameTasksFromServer() {
     final seeds = _homeTasks
-        .where((item) => item['is_active'] != false)
         .map(
           (item) => HomeSceneTaskSeed(
             title: (item['title'] ?? '').toString(),
@@ -2963,46 +2929,16 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     _refreshHomeGuideProgress();
   }
 
-  void _syncGamePetsFromServer({bool forceGameRebuild = false}) {
-    final sortedPets = List<Pet>.from(_pets)
-      ..sort((left, right) {
-        final ownerCompare = left.ownerId.compareTo(right.ownerId);
-        if (ownerCompare != 0) {
-          return ownerCompare;
-        }
-        final leftCreatedAt = left.createdAt;
-        final rightCreatedAt = right.createdAt;
-        if (leftCreatedAt != null && rightCreatedAt != null) {
-          final createdAtCompare = rightCreatedAt.compareTo(leftCreatedAt);
-          if (createdAtCompare != 0) {
-            return createdAtCompare;
-          }
-        } else if (leftCreatedAt != null) {
-          return -1;
-        } else if (rightCreatedAt != null) {
-          return 1;
-        }
-        return right.id.compareTo(left.id);
-      });
-
-    final renderedOwnerIds = <int>{};
-    final seeds = <HomeScenePetSeed>[];
-
-    for (var index = 0; index < sortedPets.length; index++) {
-      final pet = sortedPets[index];
-      if (!renderedOwnerIds.add(pet.ownerId)) {
-        continue;
-      }
-      seeds.add(
+  void _syncGamePetsFromServer() {
+    // FamilyNotifier keeps one current pet per member in owner order.
+    _game.replacePetEntries([
+      for (final pet in _pets)
         HomeScenePetSeed(
           petId: pet.id,
           petType: _homePetTypeFor(pet),
           level: pet.level,
         ),
-      );
-    }
-
-    _game.replacePetEntries(seeds, forceRebuild: forceGameRebuild);
+    ]);
     _refreshHomeGuideProgress();
   }
 
@@ -3031,88 +2967,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     return int.tryParse('$value') ?? fallback;
   }
 
-  Future<void> _loadFamilyPets({bool forceSync = false}) async {
-    if (!mounted) return;
-    final load = ++_petLoadVersion;
-    final familyId = ref.read(authProvider).user?.familyId;
-
-    if (familyId == null) {
-      _pets = const <Pet>[];
-      _syncGamePetsFromServer(forceGameRebuild: forceSync);
-      return;
-    }
-
-    try {
-      final dio = ref.read(apiClientProvider).dio;
-
-      final response = await dio.get('/api/families/$familyId/pets');
-      if (!mounted ||
-          load != _petLoadVersion ||
-          ref.read(authProvider).user?.familyId != familyId) {
-        return;
-      }
-
-      final payload = response.data;
-
-      if (payload is! List) {
-        return;
-      }
-
-      final pets = payload
-          .map(
-            (item) => Pet.fromJson(
-              Map<String, dynamic>.from(item as Map<dynamic, dynamic>),
-            ),
-          )
-          .toList();
-
-      if (!mounted) {
-        return;
-      }
-
-      final samePets = _samePickStarPet(_pets, pets);
-      if (samePets && !forceSync) {
-        return;
-      }
-
-      if (!samePets) {
-        setState(() => _pets = pets);
-      }
-      _syncGamePetsFromServer(forceGameRebuild: forceSync);
-    } catch (error, stackTrace) {
-      debugPrint('Failed to load home scene pets: $error');
-      debugPrint('$stackTrace');
-    }
-  }
-
-  bool _samePickStarPet(List<Pet> left, List<Pet> right) {
-    if (left.length != right.length) {
-      return false;
-    }
-
-    final leftSorted = List<Pet>.from(left)
-      ..sort((leftPet, rightPet) => leftPet.id.compareTo(rightPet.id));
-    final rightSorted = List<Pet>.from(right)
-      ..sort((leftPet, rightPet) => leftPet.id.compareTo(rightPet.id));
-
-    for (var index = 0; index < leftSorted.length; index++) {
-      final leftPet = leftSorted[index];
-      final rightPet = rightSorted[index];
-      if (leftPet.id != rightPet.id ||
-          leftPet.name != rightPet.name ||
-          leftPet.petType != rightPet.petType ||
-          leftPet.ownerId != rightPet.ownerId ||
-          leftPet.ownerNickname != rightPet.ownerNickname ||
-          leftPet.level != rightPet.level ||
-          leftPet.experience != rightPet.experience ||
-          leftPet.levelThreshold != rightPet.levelThreshold) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
   Pet? _findPetById(int petId) {
     for (final pet in _pets) {
       if (pet.id == petId) {
@@ -3131,7 +2985,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    await _loadFamilyPets();
+    await _refreshFamily(reusePending: true);
     if (!mounted) {
       return;
     }
@@ -3155,13 +3009,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    await showPetDetailDialog(
-      context,
-      pet: pet,
-      avatarAssetPath: avatarAssetPath,
+    await _whileCovered(
+      showPetDetailDialog(context, pet: pet, avatarAssetPath: avatarAssetPath),
     );
     if (mounted) {
-      await _loadFamilyPets();
+      await _refreshFamily();
     }
   }
 
@@ -3224,34 +3076,25 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         return;
       }
 
-      if (mounted) {
-        setState(() {
-          _homeGuideLoading = true;
-          _homeGuideProgress = null;
-          _homeGuideCompletionPaywallQueued = false;
-        });
-      } else {
+      if (!mounted) return;
+      _accountVersion++;
+      _taskLoadVersion++;
+      setState(() {
         _homeGuideLoading = true;
         _homeGuideProgress = null;
         _homeGuideCompletionPaywallQueued = false;
-      }
-      _initHomeGuide();
-      _loadFamilyForHomeGuide();
-      _loadFamilyPets();
-      _loadHomeTasks();
+        _homeTasks = const [];
+        _taskPanelPageIndex = 0;
+        _taskPanelCompletingTaskId = null;
+      });
+      _syncGameTasksFromServer();
+      // The new account gets its own keyed scene and requests in initState.
     });
 
-    ref.listen<String>(familyProvider.select(_homePetBindingSignature), (
-      previous,
-      next,
-    ) {
-      if (previous == next) {
-        return;
-      }
-
-      _loadFamilyForHomeGuide();
-      _loadFamilyPets(forceSync: true);
-      _refreshHomeGuideProgress();
+    // FamilyNotifier owns reloads on account changes and after mutations.
+    // Rendering a new snapshot must never trigger a new network request.
+    ref.listen(familyProvider.select((state) => state.members), (_, _) {
+      _syncGamePetsFromServer();
     });
 
     ref.listen<SubscriptionState>(subscriptionProvider, (previous, next) {

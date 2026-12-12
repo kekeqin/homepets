@@ -130,7 +130,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
           CurvedAnimation(parent: _entryController, curve: Curves.easeOutCubic),
         );
 
-    Future<void>.microtask(_loadFamily);
+    Future<void>.microtask(() => _loadFamily(reusePending: true));
   }
 
   @override
@@ -194,9 +194,12 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     });
   }
 
-  Future<void> _loadFamily() async {
+  Future<void> _loadFamily({bool reusePending = false}) async {
+    if (!mounted) return;
     try {
-      await ref.read(familyProvider.notifier).loadFamily();
+      await ref
+          .read(familyProvider.notifier)
+          .loadFamily(reusePending: reusePending);
       if (mounted) {
         _entryController.forward(from: 0);
         _maybePromptCurrentUserPetSelection();
@@ -407,7 +410,6 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
             petType: draft.petType,
             petName: draft.petName,
           );
-      await _loadFamily();
       if (!mounted) {
         return;
       }
@@ -467,14 +469,15 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       await ref
           .read(familyProvider.notifier)
           .updateMemberAvatar(memberId: member.id, avatarUrl: pickedAvatar);
-      await _loadFamily();
+      if (!mounted) return;
       if (authState.user?.id == member.id) {
         await ref.read(authProvider.notifier).refreshUser();
       }
       if (!mounted) {
         return;
       }
-      _showTopNotice('头像已更新');
+      final synced = ref.read(familyProvider).errorMessage == null;
+      _showTopNotice(synced ? '头像已更新' : '头像已保存，家庭资料暂未同步，请下拉刷新');
     } catch (error) {
       if (!mounted) {
         return;

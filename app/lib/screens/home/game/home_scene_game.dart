@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flame/cache.dart';
 import 'package:flame/components.dart';
 import 'package:flame/effects.dart';
 import 'package:flame/events.dart';
@@ -15,18 +16,19 @@ import '../../../models/pet_artwork.dart';
 import '../guide/home_guide_controller.dart';
 import '../task_panel_sprite_catalog.dart';
 import 'home_scene_layout.dart';
+import 'pet_image_cache.dart';
 
 enum HomeSceneDevice { mobile, tablet }
 
 const String _homeSceneBackgroundAsset = 'scenes/home.webp';
-const String _homeTaskStickerAsset = 'images/ui/home/home_task_sticker_add.webp';
+const String _homeTaskStickerAsset =
+    'images/ui/home/home_task_sticker_add.webp';
 const String _homeFamilyPhotoFrameAsset =
     'images/ui/home/home_family_photo_frame.webp';
 const String _homePaywallAsset = 'images/ui/home/home_paywall.webp';
 const String _homeShopAsset = 'images/ui/home/home_shop.webp';
 const String _homeSetupAsset = 'images/ui/19.webp';
 const Size _homeSceneBackgroundSize = Size(840, 1871);
-const Duration _homeGuideAnchorReadyDelay = Duration(milliseconds: 1250);
 const String _homeSceneMobileLayoutProfile = 'mobile';
 const String _homeSceneTabletLayoutProfile = 'tablet';
 const String _homeLayoutTaskSticker = 'taskSticker';
@@ -1294,8 +1296,10 @@ _PetFrameAnimationSpec? _homePetAnimationForAsset(String assetPath) {
       _rabbitBabySleepingActHomeAnimation,
     'images/pets/grow/rabbit/baby/stage.webp' =>
       _rabbitBabyStageActHomeAnimation,
-    'images/pets/grow/rabbit/growing/lying.webp' => _rabbitLyingActHomeAnimation,
-    'images/pets/grow/rabbit/growing/sitting.webp' => _rabbitSitActHomeAnimation,
+    'images/pets/grow/rabbit/growing/lying.webp' =>
+      _rabbitLyingActHomeAnimation,
+    'images/pets/grow/rabbit/growing/sitting.webp' =>
+      _rabbitSitActHomeAnimation,
     'images/pets/grow/rabbit/growing/sleeping.webp' =>
       _rabbitSleepActHomeAnimation,
     'images/pets/grow/turtle/baby/crawling.webp' =>
@@ -1306,7 +1310,8 @@ _PetFrameAnimationSpec? _homePetAnimationForAsset(String assetPath) {
       _turtleBabyStageActHomeAnimation,
     'images/pets/grow/turtle/growing/crawling.webp' =>
       _turtleLyingActHomeAnimation,
-    'images/pets/grow/turtle/growing/sitting.webp' => _turtleSitActHomeAnimation,
+    'images/pets/grow/turtle/growing/sitting.webp' =>
+      _turtleSitActHomeAnimation,
     _ => null,
   };
 }
@@ -1430,7 +1435,11 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     this.onTaskAddTap,
     this.onOpenPetDetail,
     this.onGuideAnchorLayoutChanged,
-  }) : super(world: World()) {
+    PetImageCache? petImages,
+  }) : _petImages = petImages ?? PetImageCache(),
+       super(world: World()) {
+    // Each scene owns its decoded images. Leaving a family releases its frames.
+    images = Images(prefix: 'assets/');
     _profile = _profileFor(
       device,
       onTaskTap: onTaskTap ?? _showTaskPanel,
@@ -1453,6 +1462,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   final Future<void> Function()? onTaskAddTap;
   final void Function(int petId, String avatarAssetPath)? onOpenPetDetail;
   final VoidCallback? onGuideAnchorLayoutChanged;
+  final PetImageCache _petImages;
   HomeSceneLayout? _layout;
   List<_PetCandidatePoint> _petCandidatePoints = _defaultHomePetCandidatePoints;
   List<int> _petCandidateAssignmentOrder =
@@ -1482,6 +1492,10 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
 
   bool _ready = false;
   bool _exitTriggered = false;
+  bool _sceneCovered = false;
+  bool _pausedForOverlay = false;
+  bool _backgrounded = false;
+  bool _awaitingGuideAnchors = false;
   bool _openTaskPanelWhenReady = false;
   static const int maxTaskCount = _TaskPanelOverlay._maxTaskCount;
 
@@ -3215,18 +3229,67 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   @override
   Color backgroundColor() => _profile.backgroundFillColor;
 
+  /// Keep Flutter overlays interactive while the background is still.
+  void setSceneCovered(bool covered) {
+    _sceneCovered = covered;
+    _resumeUncoveredScene();
+  }
+
+  void _resumeUncoveredScene() {
+    if (_pausedForOverlay &&
+        !_sceneCovered &&
+        !_backgrounded &&
+        !_exitTriggered) {
+      _pausedForOverlay = false;
+      resumeEngine();
+    }
+  }
+
+  @override
+  void lifecycleStateChange(AppLifecycleState state) {
+    _backgrounded =
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached;
+    super.lifecycleStateChange(state);
+    _resumeUncoveredScene();
+  }
+
+  @override
+  void update(double dt) {
+    super.update(dt);
+    if (dt <= 0 || paused || _exitTriggered) return;
+    // A deep link may open the sheet before the first scene frame. Let the
+    // components mount and finish the entry transition before stopping Flame.
+    if (_awaitingGuideAnchors) {
+      if (_taskNoteComponent?.isGuideAnchorReady != true ||
+          _animatedComponents.whereType<_PetSpriteComponent>().any(
+            (pet) => !pet.isGuideAnchorReady,
+          )) {
+        return;
+      }
+      _awaitingGuideAnchors = false;
+      onGuideAnchorLayoutChanged?.call();
+    }
+    if (_sceneCovered && _taskNoteComponent != null) {
+      _pausedForOverlay = true;
+      pauseEngine();
+    }
+  }
+
   @override
   Future<void> onLoad() async {
     await super.onLoad();
 
     _sceneSize = size.clone();
     camera.viewfinder.position = _sceneSize / 2;
-    images.prefix = 'assets/';
     await _loadHomeSceneLayout(bypassCache: false);
+    if (_exitTriggered) return;
 
     final backgroundSprite = Sprite(
       await _loadSceneImage(_profile.backgroundAsset),
     );
+    if (_exitTriggered) return;
     _background = _SceneBackgroundComponent(
       sprite: backgroundSprite,
       sceneSize: _sceneSize,
@@ -3262,12 +3325,11 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   }
 
   Future<void> _preloadSceneUiAssets() async {
-    for (final spec in _profile.specs) {
-      if (spec is! _SceneSpriteSpec) {
-        continue;
-      }
-      await _loadSceneImage(spec.assetPath);
-    }
+    final paths = _profile.specs
+        .whereType<_SceneSpriteSpec>()
+        .map((spec) => spec.assetPath)
+        .toSet();
+    await Future.wait(paths.map(_loadSceneImage));
   }
 
   Future<ui.Image> _loadSceneImage(String assetPath) async {
@@ -3309,11 +3371,18 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
         '${assetPath.substring(slashIndex + 1)}';
   }
 
-  void startExitAnimation() {
-    if (!_ready || _exitTriggered) {
-      return;
-    }
+  @override
+  void onDispose() {
     _exitTriggered = true;
+    _petImages.dispose();
+    images.clearCache();
+    super.onDispose();
+  }
+
+  void startExitAnimation() {
+    if (_exitTriggered) return;
+    _exitTriggered = true;
+    if (!_ready) return;
     _uiRebuildGeneration += 1;
 
     _background.startExit();
@@ -3405,13 +3474,8 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     _familyPhotoComponent = nextFamilyPhotoComponent;
     _lastUiLayoutSize = _sceneSize.clone();
     _syncHomeGuideSceneLayers();
+    _awaitingGuideAnchors = true;
     onGuideAnchorLayoutChanged?.call();
-    Future<void>.delayed(_homeGuideAnchorReadyDelay, () {
-      if (_exitTriggered || rebuildGeneration != _uiRebuildGeneration) {
-        return;
-      }
-      onGuideAnchorLayoutChanged?.call();
-    });
   }
 
   Rect? _resolveTaskPanelOriginRect() {
@@ -3445,6 +3509,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   }
 
   void setHomeGuideStep(HomeGuideStep? step) {
+    if (_homeGuideStep == step) return;
     _homeGuideStep = step;
     _syncHomeGuideSceneLayers();
   }
@@ -4882,20 +4947,6 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
   }
 }
 
-class _LoadedPetPoseVariant {
-  _LoadedPetPoseVariant({
-    required this.rect,
-    this.sprite,
-    this.animationFrames = const <Sprite>[],
-    this.animationFrameDurations = const <double>[],
-  });
-
-  final Rect rect;
-  final Sprite? sprite;
-  final List<Sprite> animationFrames;
-  final List<double> animationFrameDurations;
-}
-
 class _PetSpriteComponent extends _AnimatedSceneComponent
     with HasGameReference<HomeSceneGame> {
   _PetSpriteComponent({
@@ -4931,8 +4982,10 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   final _PetContactShadowSpec? contactShadow;
   final int renderPriority;
 
-  final List<_LoadedPetPoseVariant> _loadedPoseVariants =
-      <_LoadedPetPoseVariant>[];
+  late final _ResolvedPetPoseVariant _activePose =
+      poseVariants[_initialPoseIndex];
+  Sprite? _staticSprite;
+  List<Sprite> _animationFrames = const [];
   final Paint _spritePaint = Paint()..filterQuality = ui.FilterQuality.medium;
   final Paint _shadowPaint = Paint();
   late final math.Random _ambientRandom;
@@ -4953,7 +5006,6 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   double _guidePulseElapsed = 0;
   double? _pendingTapCallbackDelay;
   int _animationIndex = 0;
-  int _activePoseIndex = 0;
   _PetSpeechBubble? _speechBubble;
   _PetCompletionReward? _completionReward;
   bool _isFrameAnimationPlaying = false;
@@ -4967,25 +5019,46 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     _ambientFloatPhase = _ambientRandom.nextDouble() * math.pi * 2;
     _ambientActivationDelay =
         entryDelay + 0.55 + (_ambientRandom.nextDouble() * 0.60);
-    _motionSpec = _petMotionSpecForAssetPath(poseVariants.first.assetPath);
-
-    for (final poseVariant in poseVariants) {
-      _loadedPoseVariants.add(await _loadPoseVariant(poseVariant));
-    }
-
-    _applyPose(_initialPoseIndex);
-    _scheduleInitialFramePlayback();
+    // Changing the placement creates a new component. Only its selected pose
+    // will be shown, so there is no need to decode the alternative poses.
+    _motionSpec = _petMotionSpecForAssetPath(_activePose.assetPath);
+    _staticSprite = await _loadStaticPoseSprite(_activePose);
+    _refreshAmbientMotionProfile();
     _scheduleNextIdleAction();
+  }
+
+  @override
+  void onMount() {
+    super.onMount();
+    if (_activePose.animationFrameAssetPaths.isNotEmpty) {
+      unawaited(_loadAnimationFrames());
+    }
+  }
+
+  Future<void> _loadAnimationFrames() async {
+    final scene = game;
+    final frames = <Sprite>[];
+    final pixels = _poseDisplayPixels();
+    try {
+      for (final path in _activePose.animationFrameAssetPaths) {
+        if (scene._exitTriggered || isRemoving || isRemoved) return;
+        final image = await scene._petImages.loadPetImage(path, pixels);
+        if (image == null || scene._exitTriggered || !isMounted || isRemoving) {
+          return;
+        }
+        frames.add(Sprite(image));
+      }
+      // Publish only complete sequences. Until then the static sprite is usable.
+      _animationFrames = frames;
+      _scheduleInitialFramePlayback();
+    } catch (error) {
+      debugPrint('宠物动作加载失败，保留静态姿势：${error.runtimeType}');
+    }
   }
 
   @override
   void update(double dt) {
     super.update(dt);
-
-    final activePose = _activePose;
-    if (activePose == null) {
-      return;
-    }
 
     if (game.isHomeGuidePetFrozen(petId)) {
       _guidePulseElapsed += dt;
@@ -4994,7 +5067,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     }
     _guidePulseElapsed = 0;
 
-    _updateFramePlayback(activePose, dt);
+    _updateFramePlayback(dt);
 
     _ambientMotionElapsed += dt;
     final tapDelay = _pendingTapCallbackDelay;
@@ -5084,7 +5157,8 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
         actionTransform.scaleY *
         rewardTransform.scaleY;
 
-    if (floatOffset != 0 ||
+    final transformed =
+        floatOffset != 0 ||
         actionTransform.offsetX != 0 ||
         actionTransform.offsetY != 0 ||
         rewardTransform.offsetX != 0 ||
@@ -5092,7 +5166,8 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
         combinedScaleX != 1 ||
         combinedScaleY != 1 ||
         actionTransform.rotation != 0 ||
-        rewardTransform.rotation != 0) {
+        rewardTransform.rotation != 0;
+    if (transformed) {
       final centerX = size.x * 0.5;
       final centerY = size.y * 0.5;
       canvas.save();
@@ -5112,17 +5187,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     _spritePaint.colorFilter = null;
     sprite.render(canvas, size: size, overridePaint: _spritePaint);
 
-    if (floatOffset != 0 ||
-        actionTransform.offsetX != 0 ||
-        actionTransform.offsetY != 0 ||
-        rewardTransform.offsetX != 0 ||
-        rewardTransform.offsetY != 0 ||
-        combinedScaleX != 1 ||
-        combinedScaleY != 1 ||
-        actionTransform.rotation != 0 ||
-        rewardTransform.rotation != 0) {
-      canvas.restore();
-    }
+    if (transformed) canvas.restore();
 
     if (!guideFrozen) {
       _renderCompletionReward(canvas);
@@ -5130,59 +5195,37 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     }
   }
 
-  _LoadedPetPoseVariant? get _activePose {
-    if (_loadedPoseVariants.isEmpty) {
-      return null;
-    }
-    return _loadedPoseVariants[_activePoseIndex];
-  }
+  Sprite? get _activeSprite => _isFrameAnimationPlaying
+      ? _animationFrames[_animationIndex]
+      : _staticSprite;
 
-  Sprite? get _activeSprite {
-    final activePose = _activePose;
-    if (activePose == null) {
-      return null;
-    }
-    if (_isFrameAnimationPlaying && activePose.animationFrames.isNotEmpty) {
-      return activePose.animationFrames[_animationIndex];
-    }
-    return activePose.sprite;
-  }
-
-  String get activePoseAssetPath => poseVariants[_activePoseIndex].assetPath;
+  String get activePoseAssetPath => _activePose.assetPath;
 
   Rect? get activePoseCropRect {
-    final crop = poseVariants[_activePoseIndex].cropRect;
+    final crop = _activePose.cropRect;
     if (crop == null) {
       return null;
     }
     return Rect.fromLTWH(crop.left, crop.top, crop.width, crop.height);
   }
 
-  Future<_LoadedPetPoseVariant> _loadPoseVariant(
-    _ResolvedPetPoseVariant poseVariant,
-  ) async {
-    final staticSprite = await _loadStaticPoseSprite(poseVariant);
-    if (poseVariant.animationFrameAssetPaths.isNotEmpty) {
-      final animationFrames = <Sprite>[];
-      for (final frameAssetPath in poseVariant.animationFrameAssetPaths) {
-        animationFrames.add(Sprite(await game.images.load(frameAssetPath)));
-      }
-      return _LoadedPetPoseVariant(
-        rect: poseVariant.rect,
-        sprite: staticSprite,
-        animationFrames: animationFrames,
-        animationFrameDurations: poseVariant.animationFrameDurations,
-      );
-    }
-
-    return _LoadedPetPoseVariant(rect: poseVariant.rect, sprite: staticSprite);
+  Size _poseDisplayPixels({_RectFactor? crop}) {
+    final ratio = game.devicePixelRatio ?? _homeSceneCurrentDevicePixelRatio();
+    return Size(
+      _activePose.rect.width * ratio / (crop?.width ?? 1),
+      _activePose.rect.height * ratio / (crop?.height ?? 1),
+    );
   }
 
-  Future<Sprite> _loadStaticPoseSprite(
+  Future<Sprite?> _loadStaticPoseSprite(
     _ResolvedPetPoseVariant poseVariant,
   ) async {
-    final image = await game.images.load(poseVariant.assetPath);
     final clip = poseVariant.cropRect;
+    final image = await game._petImages.loadPetImage(
+      poseVariant.assetPath,
+      _poseDisplayPixels(crop: clip),
+    );
+    if (image == null) return null;
     if (clip == null) {
       return Sprite(image);
     }
@@ -5196,31 +5239,10 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     );
   }
 
-  void _applyPose(int poseIndex) {
-    _activePoseIndex = _normalizePoseIndexFor(
-      poseIndex,
-      _loadedPoseVariants.length,
-    );
-    final activePose = _activePose;
-    if (activePose == null) {
-      return;
-    }
-
-    position.setValues(activePose.rect.left, activePose.rect.top);
-    size.setValues(activePose.rect.width, activePose.rect.height);
-    _animationElapsed = 0;
-    _animationIndex = 0;
-    _framePlaybackCooldown = 0;
-    _isFrameAnimationPlaying = false;
-    _motionSpec = _petMotionSpecForAssetPath(
-      poseVariants[_activePoseIndex].assetPath,
-    );
-    _refreshAmbientMotionProfile();
-  }
-
-  double _frameDurationFor(_LoadedPetPoseVariant pose, int frameIndex) {
-    if (frameIndex >= 0 && frameIndex < pose.animationFrameDurations.length) {
-      return pose.animationFrameDurations[frameIndex];
+  double _frameDurationFor(int frameIndex) {
+    if (frameIndex >= 0 &&
+        frameIndex < _activePose.animationFrameDurations.length) {
+      return _activePose.animationFrameDurations[frameIndex];
     }
     return 0.18;
   }
@@ -5622,16 +5644,11 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   }
 
   void _scheduleInitialFramePlayback() {
-    final activePose = _activePose;
-    if (activePose == null || activePose.animationFrames.length < 2) {
-      _framePlaybackCooldown = 0;
-      _isFrameAnimationPlaying = false;
-      return;
-    }
+    if (_animationFrames.length < 2) return;
     _framePlaybackCooldown = debugInitialFramePlaybackDelay(
-      assetPath: poseVariants[_activePoseIndex].assetPath,
-      seedLeft: activePose.rect.left,
-      seedTop: activePose.rect.top,
+      assetPath: _activePose.assetPath,
+      seedLeft: _activePose.rect.left,
+      seedTop: _activePose.rect.top,
       poseVariantCount: poseVariants.length,
       renderPriority: renderPriority,
       entryDelay: entryDelay,
@@ -5639,15 +5656,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   }
 
   void _scheduleNextFramePlayback() {
-    final activePose = _activePose;
-    if (activePose == null || activePose.animationFrames.length < 2) {
-      _framePlaybackCooldown = 0;
-      return;
-    }
-
-    final timing = _petFramePlaybackTimingForAssetPath(
-      poseVariants[_activePoseIndex].assetPath,
-    );
+    final timing = _petFramePlaybackTimingForAssetPath(_activePose.assetPath);
     _framePlaybackCooldown = _randomBetweenFor(
       _ambientRandom,
       timing.pauseMin,
@@ -5669,15 +5678,8 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     _scheduleNextFramePlayback();
   }
 
-  void _updateFramePlayback(_LoadedPetPoseVariant activePose, double dt) {
-    final animationFrames = activePose.animationFrames;
-    if (animationFrames.length < 2) {
-      _framePlaybackCooldown = 0;
-      _isFrameAnimationPlaying = false;
-      _animationElapsed = 0;
-      _animationIndex = 0;
-      return;
-    }
+  void _updateFramePlayback(double dt) {
+    if (_animationFrames.length < 2) return;
 
     if (!_isFrameAnimationPlaying) {
       _animationIndex = 0;
@@ -5691,9 +5693,9 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
 
     _animationElapsed += dt;
     while (_isFrameAnimationPlaying &&
-        _animationElapsed >= _frameDurationFor(activePose, _animationIndex)) {
-      _animationElapsed -= _frameDurationFor(activePose, _animationIndex);
-      if (_animationIndex >= animationFrames.length - 1) {
+        _animationElapsed >= _frameDurationFor(_animationIndex)) {
+      _animationElapsed -= _frameDurationFor(_animationIndex);
+      if (_animationIndex >= _animationFrames.length - 1) {
         _finishFramePlayback();
       } else {
         _animationIndex += 1;
@@ -5702,9 +5704,6 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   }
 
   void _resetGuideFrozenMotion() {
-    if (_activePoseIndex != _initialPoseIndex) {
-      _applyPose(_initialPoseIndex);
-    }
     _isFrameAnimationPlaying = false;
     _animationElapsed = 0;
     _animationIndex = 0;
@@ -5743,8 +5742,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
       _ambientMotionElapsed,
     );
     _idleActionCooldown = math.max(_idleActionCooldown, leveledUp ? 4.7 : 4.1);
-    final activePose = _activePose;
-    if (activePose != null && activePose.animationFrames.length > 1) {
+    if (_animationFrames.length > 1) {
       _startFramePlayback();
     }
   }

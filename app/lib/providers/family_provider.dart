@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/pet.dart';
@@ -32,10 +33,11 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
       next,
     ) {
       _generation++;
+      _pendingLoad = null;
       _nameWrites = Future<void>.value();
       final reload = _hasLoaded && next.$2 != null;
       state = FamilyScreenState(loading: reload, hasFamily: next.$2 != null);
-      if (reload) unawaited(_loadFamily(propagateError: false));
+      if (reload) unawaited(refreshInBackground());
     });
   }
 
@@ -58,9 +60,31 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
 
   bool _isCurrent(_FamilyScope scope) => mounted && _scope == scope;
 
-  Future<void> loadFamily() => _loadFamily(propagateError: true);
+  Future<void>? _pendingLoad;
 
-  Future<void> _loadFamily({required bool propagateError}) async {
+  // Screens opening together can share a read. Explicit refreshes and writes
+  // always start a newer request so an older snapshot cannot undo a change.
+  Future<void> loadFamily({bool reusePending = false}) {
+    final pending = _pendingLoad;
+    if (reusePending && pending != null) return pending;
+    final next = _loadFamily();
+    _pendingLoad = next;
+    return next.whenComplete(() {
+      if (identical(_pendingLoad, next)) _pendingLoad = null;
+    });
+  }
+
+  Future<void> refreshInBackground({bool reusePending = false}) async {
+    try {
+      await loadFamily(reusePending: reusePending);
+    } catch (error) {
+      // The error is available in state. A read failure must not turn a
+      // completed write into a failed operation.
+      debugPrint('家庭资料刷新失败：${error.runtimeType}');
+    }
+  }
+
+  Future<void> _loadFamily() async {
     _hasLoaded = true;
     final load = ++_loadVersion;
     final versionOfName = _nameRevision;
@@ -79,7 +103,10 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
     state = state.copyWith(loading: true, hasFamily: true, errorMessage: null);
 
     try {
-      final result = await _familyService.fetchFamily(scope.family);
+      final result = await _familyService.fetchFamily(
+        scope.family,
+        accountId: scope.uid,
+      );
       if (!_isCurrent(scope) || load != _loadVersion) return;
       final pets = result.petMaps.map(Pet.fromJson).toList(growable: false);
       final members = FamilyMemberViewData.listFromDynamic(
@@ -99,7 +126,7 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
     } catch (error) {
       if (!_isCurrent(scope) || load != _loadVersion) return;
       state = state.copyWith(loading: false, errorMessage: error.toString());
-      if (propagateError) rethrow;
+      rethrow;
     }
   }
 
@@ -196,6 +223,8 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
       memberId: memberId,
       avatarUrl: avatarUrl,
     );
+    _ensureCurrent(scope);
+    await refreshInBackground();
     _ensureCurrent(scope);
   }
 

@@ -1,20 +1,150 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
-
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flame_riverpod/flame_riverpod.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/core/api_client.dart';
 import 'package:pickstarpet/core/auth_session_bus.dart';
 import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/providers/family_provider.dart' as family_provider;
 import 'package:pickstarpet/providers/subscription_provider.dart';
+import 'package:pickstarpet/screens/home/game/home_scene_game.dart';
+import 'package:pickstarpet/screens/home/home_scene_screen.dart';
 import 'package:pickstarpet/services/apple_sign_in_service.dart';
 import 'package:pickstarpet/services/auth_service.dart';
 import 'package:pickstarpet/services/family_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  const pet = {
+    'id': 24,
+    'owner_id': 1,
+    'family_id': 99,
+    'pet_type': 'cat',
+    'name': '团团',
+    'level': 2,
+    'experience': 101,
+  };
+  const members = [
+    {'id': 1, 'nickname': '家长', 'pet_id': 24},
+  ];
+
+  testWidgets('家庭首页首次打开只读一次家庭和一次任务，同步宠物不会重复请求', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _FakeApiClient();
+    final requests = <RequestOptions>[];
+    client.dio.interceptors
+      ..clear()
+      ..add(
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            requests.add(request);
+            handler.resolve(
+              Response(
+                requestOptions: request,
+                data: switch (request.path) {
+                  '/api/families/99' => {
+                    'name': '小家',
+                    'members': members,
+                    'pets': [pet],
+                  },
+                  '/api/families/99/members' => members,
+                  '/api/families/99/pets' => [pet],
+                  '/api/families/77' => {
+                    'name': '空房间',
+                    'members': [],
+                    'pets': [],
+                  },
+                  _ => [],
+                },
+              ),
+            );
+          },
+        ),
+      );
+    final container = _container(FamilyService(client), client: client);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(home: Scaffold(body: HomeSceneScreen())),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final view = tester.widget<RiverpodAwareGameWidget<HomeSceneGame>>(
+      find.byType(RiverpodAwareGameWidget<HomeSceneGame>),
+    );
+    expect(view.game!.debugPetDetailAvatarAssetPaths().keys, [24]);
+    final family = container.read(family_provider.familyProvider);
+    expect(family.members.single.pet?.experience, 101);
+    expect(
+      requests.map((r) => r.path).where((p) => p.startsWith('/api/families/')),
+      unorderedEquals(['/api/families/99', '/api/families/99/tasks']),
+    );
+    expect(
+      requests
+          .where((r) => r.path.startsWith('/api/families/'))
+          .map((r) => r.extra['expectedUserId']),
+      everyElement(1),
+    );
+    requests.clear();
+    (container.read(authProvider.notifier) as _FakeAuthNotifier).switchTo(
+      8,
+      77,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final switched = tester.widget<RiverpodAwareGameWidget<HomeSceneGame>>(
+      find.byType(RiverpodAwareGameWidget<HomeSceneGame>),
+    );
+    expect(switched.game!.debugPetDetailAvatarAssetPaths(), isEmpty);
+    expect(container.read(family_provider.familyProvider).familyName, '空房间');
+    expect(
+      requests.map((r) => r.path).where((p) => p.startsWith('/api/families/')),
+      unorderedEquals(['/api/families/77', '/api/families/77/tasks']),
+    );
+    expect(
+      requests
+          .where((r) => r.path.startsWith('/api/families/'))
+          .map((r) => r.extra['expectedUserId']),
+      everyElement(8),
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
+  test('旧版家庭接口只补查缺少的宠物数据', () async {
+    final client = _FakeApiClient();
+    final paths = <String>[];
+    client.dio.interceptors
+      ..clear()
+      ..add(
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            paths.add(request.path);
+            handler.resolve(
+              Response(
+                requestOptions: request,
+                data: request.path.endsWith('/pets')
+                    ? [pet]
+                    : {'name': '小家', 'members': members},
+              ),
+            );
+          },
+        ),
+      );
+    final container = _container(FamilyService(client));
+    await container.read(family_provider.familyProvider.notifier).loadFamily();
+    expect(paths, ['/api/families/99', '/api/families/99/pets']);
+    expect(
+      container.read(family_provider.familyProvider).members.single.pet?.name,
+      '团团',
+    );
+  });
+
   test('家庭成员及名称的每笔写入都绑定操作人账号', () async {
     final client = _FakeApiClient();
     final writes = <RequestOptions>[];
@@ -32,6 +162,8 @@ void main() {
                 'nickname': '小宝',
                 'role': 'child',
                 'name': '家',
+                'members': [],
+                'pets': [],
               },
             ),
           );
@@ -74,6 +206,62 @@ void main() {
     await stale;
     expect(family.state.familyName, '最近的名字');
   });
+  test('更新头像后强制重读，刷新期间拿到的旧头像不能覆盖新头像', () async {
+    final api = _DelayedFamilyService();
+    final family = _notifier(api);
+    await Future<void>.delayed(Duration.zero);
+    final saving = family.updateMemberAvatar(memberId: 2, avatarUrl: 'new');
+    final old = family.loadFamily(reusePending: true);
+    api.avatarSaved.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(api.reads, hasLength(2));
+    api.reads.last.complete(
+      _familyResult(
+        members: [
+          {'id': 2, 'nickname': '小宝', 'avatar_url': 'new'},
+        ],
+        pets: [],
+      ),
+    );
+    await saving;
+    api.reads.first.complete(_namedFamily('旧数据'));
+    await old;
+    expect(family.state.members.single.avatarUrl, 'new');
+  });
+
+  test('头像已保存时，家庭资料刷新失败只记录同步错误', () async {
+    final api = _DelayedFamilyService();
+    final family = _notifier(api);
+    await Future<void>.delayed(Duration.zero);
+    final saving = family.updateMemberAvatar(memberId: 2, avatarUrl: 'new');
+    api.avatarSaved.complete();
+    await Future<void>.delayed(Duration.zero);
+    api.reads.single.completeError(StateError('offline'));
+    await saving;
+    expect(family.state.errorMessage, contains('offline'));
+    expect(family.state.loading, isFalse);
+  });
+
+  test('家庭面板和首页共享进行中的读取，失败后可以重试', () async {
+    final api = _DelayedFamilyService();
+    final family = _notifier(api);
+    await Future<void>.delayed(Duration.zero);
+    final first = family.loadFamily(reusePending: true);
+    final panel = family.loadFamily(reusePending: true);
+    expect(api.reads, hasLength(1));
+    final checks = [
+      expectLater(first, throwsStateError),
+      expectLater(panel, throwsStateError),
+    ];
+    api.reads.single.completeError(StateError('offline'));
+    await Future.wait(checks);
+    final retry = family.loadFamily(reusePending: true);
+    expect(api.reads, hasLength(2));
+    api.reads.last.complete(_namedFamily('小家'));
+    await retry;
+    expect(family.state.familyName, '小家');
+  });
+
   test('二次刷新成功后，一次较早的请求失败不会重新显示错误', () async {
     final api = _DelayedFamilyService();
     final container = _container(api);
@@ -352,6 +540,7 @@ family_provider.FamilyNotifier _notifier(
 ProviderContainer _container(
   FamilyService service, {
   bool subscriptionAllowed = true,
+  ApiClient? client,
 }) {
   final container = ProviderContainer(
     overrides: [
@@ -372,6 +561,7 @@ ProviderContainer _container(
         ),
       ),
       family_provider.familyServiceProvider.overrideWithValue(service),
+      if (client != null) apiClientProvider.overrideWithValue(client),
       coreMutationBlockedProvider.overrideWithValue(!subscriptionAllowed),
     ],
   );
@@ -401,7 +591,10 @@ class _FakeFamilyService extends FamilyService {
   int? assignedMemberId;
 
   @override
-  Future<FamilyLoadResult> fetchFamily(int familyId) async {
+  Future<FamilyLoadResult> fetchFamily(
+    int familyId, {
+    required int accountId,
+  }) async {
     return familyResult;
   }
 
@@ -449,9 +642,18 @@ class _DelayedFamilyService extends _FakeFamilyService {
     : super(memberResponse: {}, familyResult: _namedFamily('家庭'));
   final reads = <Completer<FamilyLoadResult>>[];
   final rename = Completer<Map<String, dynamic>>();
+  final avatarSaved = Completer<void>();
+
+  @override
+  Future<void> updateMemberAvatar({
+    required int accountId,
+    required int memberId,
+    required String? avatarUrl,
+  }) => avatarSaved.future;
+
   final member = Completer<Map<String, dynamic>>();
   @override
-  Future<FamilyLoadResult> fetchFamily(int familyId) {
+  Future<FamilyLoadResult> fetchFamily(int familyId, {required int accountId}) {
     final read = Completer<FamilyLoadResult>();
     reads.add(read);
     return read.future;
