@@ -1,3 +1,4 @@
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -6,7 +7,8 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlalchemy import event, update
+from sqlmodel import Session, SQLModel, col, create_engine, select
 
 from app.models.family import Family
 from app.models.pet import Pet
@@ -101,6 +103,45 @@ def test_list_tasks_success_after_completion(client: TestClient, db: Session) ->
     )
     assert tasks_response.status_code == 200
     assert tasks_response.json()[0]["completed_today"] is True
+
+
+def test_list_tasks_only_loads_visible_tasks_and_the_caller(
+    client: TestClient, db: Session
+) -> None:
+    token, family, child, _ = _setup_family(client, db)
+    done = _create_task(client, token, family, "已完成")
+    pending = _create_task(client, token, family, "未完成")
+    former = User(nickname="已离开")
+    db.add(former)
+    db.flush()
+    db.add_all(Task(title="旧任务", family_id=family, is_active=False) for _ in range(100))
+    db.add_all(
+        TaskCompletion(task_id=done["id"], member_id=child, status="approved") for _ in range(300)
+    )
+    db.add_all(
+        [
+            TaskCompletion(task_id=pending["id"], member_id=child, status="rejected"),
+            TaskCompletion(task_id=pending["id"], member_id=former.account_id, status="approved"),
+        ]
+    )
+    db.commit()
+
+    loaded: Counter[str] = Counter()
+
+    def record_load(session: Session, instance: object) -> None:
+        loaded[type(instance).__name__] += 1
+
+    event.listen(Session, "loaded_as_persistent", record_load)
+    try:
+        response = client.get(f"/api/families/{family}/tasks", headers=_auth_header(token))
+    finally:
+        event.remove(Session, "loaded_as_persistent", record_load)
+    response.raise_for_status()
+    assert {row["title"]: row["status"] for row in response.json()} == {
+        "已完成": "completed",
+        "未完成": "pending",
+    }
+    assert loaded == {"Task": 2, "User": 1}
 
 
 def test_list_tasks_resets_completed_status_after_four_hours(
@@ -211,6 +252,46 @@ def test_member_home_limits_history_after_filtering_and_reports_own_task_status(
     }
 
 
+def test_family_history_merges_members_by_time_then_id_after_filtering(
+    client: TestClient, db: Session
+) -> None:
+    token, family, child, _ = _setup_family(client, db)
+    headers = _auth_header(token)
+    owner = client.get("/api/auth/me", headers=headers).json()["id"]
+    task = _create_task(client, token, family, "读书")
+    now = datetime.now(UTC)
+    other = Family(name="之前的家", owner_id=child)
+    db.add(other)
+    db.flush()
+    previous = Task(title="旧任务", family_id=other.id)
+    db.add(previous)
+    db.flush()
+
+    members = [owner, child] * 25
+    entries = [
+        TaskCompletion(task_id=task["id"], member_id=uid, status="approved", created_at=now)
+        for uid in members
+    ]
+    db.add_all(entries)
+    db.flush()
+    latest_ids = [entry.id for entry in reversed(entries[-20:])]
+    db.add_all(
+        TaskCompletion(
+            task_id=previous.id,
+            member_id=child,
+            status="approved",
+            created_at=now + timedelta(days=1),
+        )
+        for _ in range(25)
+    )
+    db.commit()
+    path = f"/api/families/{family}/completions"
+    rows = client.get(path, headers=headers).json()
+    assert [row["id"] for row in rows] == latest_ids
+    assert [row["member_id"] for row in rows] == members[-20:][::-1]
+    assert all(row["task_title"] == "读书" for row in rows)
+
+
 def test_retry_keeps_one_reward_and_history_keeps_original_task(
     client: TestClient, db: Session
 ) -> None:
@@ -270,6 +351,31 @@ def test_failed_reward_rolls_back_completion(
     db.expire_all()
     assert len(db.exec(select(TaskCompletion)).all()) == 1
     assert db.get(User, member).points == db.get(Pet, pet_id).experience == 20  # type: ignore[union-attr]
+
+
+def test_submission_returns_the_snapshot_at_settlement(client: TestClient, db: Session) -> None:
+    token, family, member, _ = _setup_family(client, db)
+    task = _create_task(client, token, family)
+    path = f"/api/tasks/{task['id']}/completions"
+    body = {"member_id": member, "submission_id": "concurrent-delete"}
+
+    def archive_after_settlement(session: Session) -> None:
+        # Simulate a second request archiving the task just after the first commit.
+        if any(isinstance(row, TaskCompletion) for row in session.identity_map.values()):
+            with conftest.test_engine.begin() as connection:
+                connection.execute(
+                    update(Task).where(col(Task.id) == task["id"]).values(is_active=False)
+                )
+
+    event.listen(Session, "after_commit", archive_after_settlement)
+    try:
+        result = client.post(path, headers=_auth_header(token), json=body)
+    finally:
+        event.remove(Session, "after_commit", archive_after_settlement)
+    result.raise_for_status()
+    assert result.json()["task_is_active"] is True
+    retry = client.post(path, headers=_auth_header(token), json=body)
+    assert retry.json() == {**result.json(), "task_is_active": False}
 
 
 def test_history_and_rewards_stay_with_the_family_that_owns_the_task(
