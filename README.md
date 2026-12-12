@@ -11,6 +11,15 @@
 - `backend/docker-compose.yml` 用于本地开发。PostgreSQL 18 的具名卷应挂载到 `/var/lib/postgresql`。如果以前用这份开发配置启动过数据库，先从旧实例导出并核实数据，再切换卷。旧版子目录挂载可能将实际数据库留在匿名卷中。
 - Android 调试使用 debug 构建。签发 Android 内测或上架包时，在已被 Git 忽略的 `app/android/key.properties` 提供 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`；相对密钥库路径以 `app/android/app/` 为起点。缺少签名配置时，release 产物为未签名包。发布环境的 API 使用 HTTPS。
 
+## 首页加载与升级验证
+
+- 家庭首页并行读取家庭资料和任务。家庭资料中的 `members` 与 `pets` 来自同一次查询，每位成员取本家庭最新的宠物。需要完整宠物列表时仍可调用原来的 `/api/families/{id}/pets`。新版客户端连接旧后端时会补查缺少的列表。
+- 个人首页的被动刷新会共享正在进行的请求。打卡等操作成功后会重新查询，防止较早的结果覆盖新进度。支持 gzip 的客户端可以接收压缩的 API 查询结果，压缩门槛为 2 KiB。
+- 首次启动会为任务、完成记录、宠物和旅行表补建组合索引。已有 PostgreSQL 大表建立索引时可能暂时阻塞写入，建议在低峰升级。原有记录和旧索引会保留。
+- 在 `backend/` 执行 `uv run pytest app/tests/test_family.py app/tests/test_task.py app/tests/test_personal.py app/tests/test_database_migration.py` 可检查查询量、返回内容和旧库升级。在 `app/` 执行 `flutter test test/providers/ test/screens/home/home_scene_game_test.dart test/screens/personal/` 可检查请求次数、账号切换和场景加载。
+- 需要验证 PostgreSQL 时，启动 Docker，在 `backend/` 运行 `uv run pytest --postgres`。测试使用临时的 `postgres:18-alpine` 容器、随机本机端口和独立的数据库模式，正常退出后容器自动移除。SQLite 专属迁移用例继续使用临时 SQLite 文件。
+- Android 使用 Flutter 3.44 及以上版本，按 `app/pubspec.lock` 安装依赖。运行 `flutter build apk --release --target-platform android-arm,android-arm64 --split-per-abi` 可分别检查 32 位和 64 位 ARM 构建。构建、数据库和模拟器验证结果见[性能复测记录](docs/performance-checks.md)。
+
 <details>
 <summary>家庭版早期需求记录</summary>
 
