@@ -119,10 +119,19 @@ class _CatalogStore extends _Store {
 }
 
 class _Receipts extends Fake implements SubscriptionService {
+  final reads = <Completer<SubscriptionStatus>>[];
+  bool delayReads = false;
   final verifications = <Completer<SubscriptionStatus>>[];
   @override
-  Future<SubscriptionStatus> fetchStatus() async =>
-      SubscriptionStatus.fromJson({'status': 'trial_active'});
+  Future<SubscriptionStatus> fetchStatus() async {
+    if (!delayReads) {
+      return SubscriptionStatus.fromJson({'status': 'trial_active'});
+    }
+    final next = Completer<SubscriptionStatus>();
+    reads.add(next);
+    return next.future;
+  }
+
   @override
   Future<SubscriptionStatus> syncStatus({
     required int accountId,
@@ -137,6 +146,49 @@ class _Receipts extends Fake implements SubscriptionService {
 }
 
 void main() {
+  test('登录只读一次会员信息，同账号并发刷新共享请求，换号后忽略旧回执', () async {
+    final accounts = _Accounts();
+    final receipts = _Receipts()..delayReads = true;
+    final container = ProviderContainer(
+      overrides: [
+        authServiceProvider.overrideWithValue(accounts),
+        subscriptionServiceProvider.overrideWithValue(receipts),
+      ],
+    );
+    addTearDown(container.dispose);
+    final subscription = container.read(subscriptionProvider.notifier);
+    final auth = container.read(authProvider.notifier);
+    await auth.login('13800000001', '123456');
+    expect(receipts.reads, hasLength(1));
+    final oldRead = subscription.refresh();
+    expect(receipts.reads, hasLength(1));
+    await auth.logout();
+    accounts.id = 2;
+    await auth.login('13800000002', '123456');
+    final newRead = subscription.refresh();
+    expect(receipts.reads, hasLength(2));
+    receipts.reads.last.complete(
+      SubscriptionStatus.fromJson({'status': 'trial_active'}),
+    );
+    await newRead;
+    receipts.reads.first.complete(
+      SubscriptionStatus.fromJson({'status': 'trial_expired'}),
+    );
+    await oldRead;
+    expect(container.read(subscriptionProvider).status?.status, 'trial_active');
+    final retry = subscription.refresh();
+    expect(receipts.reads, hasLength(3));
+    receipts.reads.last.completeError(StateError('offline'));
+    await retry;
+    expect(container.read(subscriptionProvider).error, isNotNull);
+    final recovered = subscription.refresh();
+    receipts.reads.last.complete(
+      SubscriptionStatus.fromJson({'status': 'trial_active'}),
+    );
+    await recovered;
+    expect(container.read(subscriptionProvider).error, isNull);
+  });
+
   test('开启 App 时商店连不上，登录后能在同一页面重试', () async {
     final store = _CatalogStore()..failSdk = true;
     final container = ProviderContainer(

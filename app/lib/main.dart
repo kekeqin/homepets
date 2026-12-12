@@ -30,8 +30,9 @@ class PickStarPetApp extends ConsumerWidget {
       }
     });
     final router = ref.watch(routerProvider);
-    ref.watch(revenueCatProvider.select((state) => state.isInitialized));
-    ref.watch(subscriptionProvider.select((state) => state.isInitialized));
+    // Start the listeners once. Their state belongs to the screens that use it.
+    ref.watch(revenueCatProvider.notifier);
+    ref.watch(subscriptionProvider.notifier);
 
     return MaterialApp.router(
       title: '拾星小宠',

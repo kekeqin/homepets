@@ -72,22 +72,19 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
   SubscriptionNotifier(this._service, this._ref)
     : super(const SubscriptionState()) {
     _authSubscription = _ref.listen<AuthState>(authProvider, (previous, next) {
-      if (!next.isInitialized) {
+      if (!next.isInitialized) return;
+      if (previous?.isInitialized == true &&
+          previous?.user?.id == next.user?.id &&
+          previous?.isAuthenticated == next.isAuthenticated) {
         return;
       }
-      if (!next.isAuthenticated) {
-        _requestVersion++;
-        _syncing = null;
-        state = const SubscriptionState(isInitialized: true);
-        return;
-      }
-      if (previous?.user?.id != next.user?.id ||
-          previous?.isAuthenticated != next.isAuthenticated) {
-        _syncing = null;
-        state = const SubscriptionState();
-        refresh();
-      }
-    });
+      _requestVersion++;
+      _refreshing = null;
+      _syncing = null;
+      state = SubscriptionState(isInitialized: !next.isAuthenticated);
+      // A restored token may still need renewal before the profile arrives.
+      if (next.isAuthenticated && next.user != null) unawaited(refresh());
+    }, fireImmediately: true);
     _accessSubscription = _ref
         .read(subscriptionAccessBusProvider)
         .stream
@@ -95,13 +92,6 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
           state = state.copyWith(lastEntitlementReason: event.reason);
           refresh(forceBlockingFallback: true);
         });
-
-    final authState = _ref.read(authProvider);
-    if (authState.isInitialized && authState.isAuthenticated) {
-      refresh();
-    } else if (authState.isInitialized) {
-      state = const SubscriptionState(isInitialized: true);
-    }
   }
 
   final SubscriptionService _service;
@@ -110,18 +100,23 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
   late final StreamSubscription<SubscriptionAccessEvent> _accessSubscription;
   int _requestVersion = 0;
   Future<bool>? _syncing;
+  Future<void>? _refreshing;
 
-  Future<void> refresh({bool forceBlockingFallback = false}) async {
-    if (!_ref.read(authProvider).isAuthenticated) {
-      state = const SubscriptionState(isInitialized: true);
-      return;
-    }
-
+  Future<void> refresh({bool forceBlockingFallback = false}) {
+    final auth = _ref.read(authProvider);
+    if (!auth.isAuthenticated || auth.user == null) return Future.value();
     final syncing = _syncing;
-    if (syncing != null) {
-      await syncing;
-      return;
-    }
+    if (syncing != null) return syncing.then<void>((_) {});
+    final pending = _refreshing;
+    if (pending != null && !forceBlockingFallback) return pending;
+    final next = _fetchStatus();
+    _refreshing = next;
+    return next.whenComplete(() {
+      if (identical(_refreshing, next)) _refreshing = null;
+    });
+  }
+
+  Future<void> _fetchStatus() async {
     final requestVersion = ++_requestVersion;
     state = state.copyWith(isLoading: true, error: null);
 
@@ -160,6 +155,7 @@ class SubscriptionNotifier extends StateNotifier<SubscriptionState> {
     }
     final pending = _syncing;
     if (pending != null) return pending;
+    _refreshing = null;
     final next = _verifyPurchase(accountId, revenueCatAppUserId);
     _syncing = next;
     return next.whenComplete(() {

@@ -20,12 +20,12 @@ class _RouterRefreshNotifier extends ChangeNotifier {
 
 final routerRefreshProvider = Provider<_RouterRefreshNotifier>((ref) {
   final notifier = _RouterRefreshNotifier();
-  ref.listen<AuthState>(authProvider, (_, _) {
-    notifier.refresh();
-  });
-  ref.listen<SubscriptionState>(subscriptionProvider, (_, _) {
-    notifier.refresh();
-  });
+  ref.listen(
+    authProvider.select(
+      (state) => (state.isInitialized, state.isAuthenticated),
+    ),
+    (_, _) => notifier.refresh(),
+  );
   ref.onDispose(notifier.dispose);
   return notifier;
 });
@@ -61,7 +61,7 @@ String? resolveAppRedirect({
 final routerProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = ref.watch(routerRefreshProvider);
 
-  return GoRouter(
+  final router = GoRouter(
     initialLocation: appBootstrapPath,
     refreshListenable: refreshNotifier,
     redirect: (context, state) {
@@ -168,6 +168,8 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
     ],
   );
+  ref.onDispose(router.dispose);
+  return router;
 });
 
 class MainShell extends StatelessWidget {
