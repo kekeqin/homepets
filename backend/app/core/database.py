@@ -2,6 +2,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 
 from sqlalchemy import Connection, Engine, inspect, text
+from sqlalchemy.schema import CreateIndex
 from sqlmodel import Session, SQLModel, create_engine
 
 import app.models  # noqa: F401
@@ -49,6 +50,16 @@ def create_db_and_tables() -> None:
         _ensure_public_ids(conn)
         _ensure_completion_snapshots(conn)
         _upgrade_personal_progress(conn)
+        _ensure_query_indexes(conn)
+
+
+def _ensure_query_indexes(conn: Connection) -> None:
+    """Backfill compound lookup indexes on existing tables after legacy column upgrades."""
+    for table_name in ("tasks", "task_completions", "pets", "journey"):
+        table = SQLModel.metadata.tables[table_name]
+        for index in table.indexes:
+            if not index.unique and len(index.columns) > 1:
+                conn.execute(CreateIndex(index, if_not_exists=True))
 
 
 def _fill_public_ids(conn: Connection) -> None:

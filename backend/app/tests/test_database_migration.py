@@ -1,20 +1,39 @@
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
 import pytest
-from sqlalchemy import inspect, text
+from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import create_engine
 
 from app.core.database import create_db_and_tables, migrate_sqlite_legacy_tables
+from app.tests import postgres
+
+
+@pytest.fixture
+def migration_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, postgres_server: Engine | None
+) -> Iterator[Engine]:
+    """Exercise startup on an empty database, before SQLModel creates any tables."""
+    if postgres_server is not None:
+        with postgres.isolated_schema(postgres_server) as engine:
+            monkeypatch.setattr("app.core.database.engine", engine)
+            yield engine
+        return
+    engine = create_engine(f"sqlite:///{tmp_path / 'upgrade.db'}")
+    monkeypatch.setattr("app.core.database.engine", engine)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 def test_startup_upgrades_existing_completion_table_and_keeps_old_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migration_engine: Engine,
 ) -> None:
-    engine = create_engine(f"sqlite:///{tmp_path / 'legacy_completions.db'}")
-    monkeypatch.setattr("app.core.database.engine", engine)
+    engine = migration_engine
     with engine.begin() as conn:
         conn.execute(
             text("""
@@ -25,8 +44,8 @@ def test_startup_upgrades_existing_completion_table_and_keeps_old_rows(
         )
         conn.execute(
             text("""
-            INSERT INTO task_completions (task_id, member_id, status, created_at)
-            VALUES (7, 9, 'approved', CURRENT_TIMESTAMP), (7, 9, 'approved', CURRENT_TIMESTAMP)
+            INSERT INTO task_completions (id, task_id, member_id, status, created_at)
+            VALUES (1, 7, 9, 'approved', CURRENT_TIMESTAMP), (2, 7, 9, 'approved', CURRENT_TIMESTAMP)
         """)
         )
     create_db_and_tables()
@@ -47,7 +66,36 @@ def test_startup_upgrades_existing_completion_table_and_keeps_old_rows(
         conn.execute(text("UPDATE task_completions SET submission_id='one' WHERE id=1"))
         with pytest.raises(IntegrityError), conn.begin_nested():
             conn.execute(text("UPDATE task_completions SET submission_id='one' WHERE id=2"))
-    engine.dispose()
+
+
+def test_startup_restores_query_indexes_on_existing_tables(
+    migration_engine: Engine,
+) -> None:
+    engine = migration_engine
+    create_db_and_tables()
+    expected = {
+        "tasks": {"ix_tasks_family_active_time": ["family_id", "is_active", "created_at", "id"]},
+        "task_completions": {
+            "ix_completion_task_status_time": ["task_id", "status", "created_at", "member_id"],
+            "ix_completion_member_time": ["member_id", "created_at", "id"],
+        },
+        "pets": {"ix_pets_family_owner_time": ["family_id", "owner_id", "created_at", "id"]},
+        "journey": {
+            "ix_journey_user_page": ["user_id", "id"],
+            "ix_journey_user_story": ["user_id", "story"],
+        },
+    }
+    with engine.begin() as conn:
+        for indexes in expected.values():
+            for name in indexes:
+                conn.exec_driver_sql(f"DROP INDEX {name}")
+    create_db_and_tables()
+    create_db_and_tables()
+    with engine.connect() as conn:
+        for table, indexes in expected.items():
+            actual = {i["name"]: i["column_names"] for i in inspect(conn).get_indexes(table)}
+            for name, columns in indexes.items():
+                assert actual[name] == columns
 
 
 def test_migrate_sqlite_legacy_tables_drops_removed_task_columns(tmp_path: Path) -> None:
@@ -351,10 +399,9 @@ def test_migrate_sqlite_legacy_tables_drops_removed_user_password_hash(tmp_path:
 
 
 def test_startup_backfills_partial_legacy_public_ids_and_keeps_existing_ids(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migration_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    engine = create_engine(f"sqlite:///{tmp_path / 'partial.db'}")
-    monkeypatch.setattr("app.core.database.engine", engine)
+    engine = migration_engine
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "CREATE TABLE users (id INTEGER PRIMARY KEY, public_id TEXT, nickname TEXT)"
@@ -370,14 +417,10 @@ def test_startup_backfills_partial_legacy_public_ids_and_keeps_existing_ids(
         ids = conn.exec_driver_sql("SELECT public_id FROM users ORDER BY id").scalars().all()
     assert ids[0] == "ABCD23"
     assert len(set(ids)) == 3 and all(len(value) == 6 for value in ids)
-    engine.dispose()
 
 
-def test_concurrent_startup_creates_one_schema(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    engine = create_engine(f"sqlite:///{tmp_path / 'workers.db'}")
-    monkeypatch.setattr("app.core.database.engine", engine)
+def test_concurrent_startup_creates_one_schema(migration_engine: Engine) -> None:
+    engine = migration_engine
     start = Barrier(4)
 
     def boot() -> None:
@@ -389,14 +432,12 @@ def test_concurrent_startup_creates_one_schema(
         for job in jobs:
             job.result(timeout=30)
     assert "task_completions" in inspect(engine).get_table_names()
-    engine.dispose()
 
 
 def test_legacy_companion_identity_survives_restart_and_is_new_for_each_adoption(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migration_engine: Engine,
 ) -> None:
-    engine = create_engine(f"sqlite:///{tmp_path / 'companions.db'}")
-    monkeypatch.setattr("app.core.database.engine", engine)
+    engine = migration_engine
     with engine.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE companion (user_id INTEGER PRIMARY KEY)")
         conn.exec_driver_sql("INSERT INTO companion VALUES (1), (2)")
@@ -417,14 +458,12 @@ def test_legacy_companion_identity_survives_restart_and_is_new_for_each_adoption
         )
     assert current[:2] == ids
     assert len(set(current)) == 3 and all(len(value) == 32 for value in current)
-    engine.dispose()
 
 
 def test_old_personal_trips_and_completed_one_time_goals_survive_upgrade(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migration_engine: Engine,
 ) -> None:
-    engine = create_engine(f"sqlite:///{tmp_path / 'early-beta.db'}")
-    monkeypatch.setattr("app.core.database.engine", engine)
+    engine = migration_engine
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "CREATE TABLE dailygoal (id INTEGER PRIMARY KEY, user_id INTEGER, weekdays TEXT)"
@@ -459,4 +498,3 @@ def test_old_personal_trips_and_completed_one_time_goals_survive_upgrade(
             (0, None, 1),
             (None, None, None),
         ]
-    engine.dispose()

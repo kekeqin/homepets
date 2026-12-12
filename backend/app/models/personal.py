@@ -47,9 +47,13 @@ class PetDay(SQLModel, table=True):
 
 
 class Journey(SQLModel, table=True):
-    __table_args__ = (UniqueConstraint("user_id", "day"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "day"),
+        Index("ix_journey_user_page", "user_id", "id"),
+        Index("ix_journey_user_story", "user_id", "story"),
+    )
     id: int | None = Field(default=None, primary_key=True)
-    user_id: int = Field(index=True, foreign_key="companion.user_id")
+    user_id: int = Field(foreign_key="companion.user_id")
     day: date
     story: int
     returns_at: datetime

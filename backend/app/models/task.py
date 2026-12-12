@@ -6,11 +6,14 @@ from sqlmodel import Field, SQLModel, col
 
 class Task(SQLModel, table=True):
     __tablename__ = "tasks"
+    __table_args__ = (
+        Index("ix_tasks_family_active_time", "family_id", "is_active", "created_at", "id"),
+    )
 
     id: int | None = Field(default=None, primary_key=True)
     title: str = Field(min_length=1, max_length=200)
     points: int = Field(default=10, ge=-1000, le=1000)
-    family_id: int = Field(foreign_key="families.id", index=True)
+    family_id: int = Field(foreign_key="families.id")
     is_active: bool = Field(default=True)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -19,11 +22,13 @@ class TaskCompletion(SQLModel, table=True):
     __tablename__ = "task_completions"
     __table_args__ = (
         Index("uq_completion_submission", "member_id", "task_id", "submission_id", unique=True),
+        Index("ix_completion_task_status_time", "task_id", "status", "created_at", "member_id"),
+        Index("ix_completion_member_time", "member_id", "created_at", "id"),
     )
 
     id: int | None = Field(default=None, primary_key=True)
-    task_id: int = Field(foreign_key="tasks.id", index=True)
-    member_id: int = Field(foreign_key="users.id", index=True)
+    task_id: int = Field(foreign_key="tasks.id")
+    member_id: int = Field(foreign_key="users.id")
     status: str = Field(default="pending")  # pending, approved, rejected
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     reviewed_at: datetime | None = Field(default=None)
