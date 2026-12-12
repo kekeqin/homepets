@@ -4,8 +4,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.types import Receive, Scope, Send
 
 from app.api.auth import router as auth_router
 from app.api.family import router as family_router
@@ -42,6 +45,50 @@ def resolve_website_dir() -> Path | None:
 WEBSITE_DIR = resolve_website_dir()
 
 
+def _accepts_gzip(value: str) -> bool:
+    """Honor an explicit gzip preference before falling back to a wildcard."""
+    wildcard = False
+    for item in value.lower().split(","):
+        name, _, params = item.partition(";")
+        if name.strip() not in {"gzip", "*"}:
+            continue
+        weight = 1.0
+        if params:
+            key, _, number = params.partition("=")
+            try:
+                weight = float(number) if key.strip() == "q" else 0
+            except ValueError:
+                weight = 0
+        allowed = 0 < weight <= 1
+        if name.strip() == "gzip":
+            return allowed
+        wildcard = allowed
+    return wildcard
+
+
+class ApiGZipMiddleware(GZipMiddleware):
+    """Compress large API reads without recompressing the site's image files."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "GET"
+            and scope["path"].startswith("/api/")
+        ):
+            # Starlette uses a case-sensitive substring match. Normalize only
+            # when that would choose the wrong encoding; keep Vary on both paths.
+            headers = Headers(scope=scope)
+            accepted = headers.get("accept-encoding", "")
+            gzip = _accepts_gzip(accepted)
+            if gzip != ("gzip" in accepted):
+                normalized = headers.mutablecopy()
+                normalized["accept-encoding"] = "gzip" if gzip else "identity"
+                scope = {**scope, "headers": normalized.raw}
+            await super().__call__(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     create_db_and_tables()
@@ -55,6 +102,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(ApiGZipMiddleware, minimum_size=2048, compresslevel=3)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

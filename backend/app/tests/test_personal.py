@@ -3,12 +3,13 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from sqlmodel import Session, select
 
 from app.core.config import settings
 from app.core.security import create_access_token
 from app.models.family import Family
-from app.models.personal import Companion, DailyGoal, Journey, MoodEntry, PersonalVisit
+from app.models.personal import CheckIn, Companion, DailyGoal, Journey, MoodEntry, PersonalVisit
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.services import personal_catalog, personal_service
@@ -111,11 +112,100 @@ def test_journal_retry_and_stale_deletion_leave_only_the_intended_entry(
     client.delete(base, headers=verified).raise_for_status()
     client.post(base + "/adopt", headers=headers, json={"name": "新伙伴"}).raise_for_status()
     assert save(second) == 403
+    assert save({"mood": "期待", "journal_key": space}) == 403
+    assert (
+        client.get(base + "/moods", headers={**verified, "X-Journal-Space": space}).status_code
+        == 403
+    )
     assert (
         client.delete(base + "/moods", headers={**verified, "X-Journal-Space": space}).status_code
         == 403
     )
     assert entries() == []
+
+
+def test_home_and_departure_bound_queries_with_checkins_and_old_journeys(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    day = date(2026, 11, 23)
+    monkeypatch.setattr(personal_service, "local_day", lambda offset: day)
+    headers = login(client)
+    base = "/api/personal"
+    client.post(base + "/adopt", headers=headers, json={"name": "团团"}).raise_for_status()
+    pet = db.exec(select(Companion)).one()
+    uid = pet.user_id
+    headers["X-Companion-Id"] = pet.companion_id
+    yesterday = day - timedelta(days=1)
+    goals = [
+        DailyGoal(user_id=uid, title="散步", weekdays="", start_day=day, finished=True)
+        for _ in range(128)
+    ]
+    db.add_all(goals)
+    db.add(
+        DailyGoal(user_id=uid, title="伸展", weekdays="7", start_day=yesterday, deferred_until=day)
+    )
+    db.flush()
+    db.add_all(CheckIn(goal_id=goal.id, day=day) for goal in goals)
+    for gap in range(1, 101):
+        db.add(
+            Journey(
+                user_id=uid,
+                day=day - timedelta(days=gap),
+                story=0,
+                returns_at=datetime.now(UTC) - timedelta(days=gap),
+                stars=6,
+                answer=1 if gap == 1 else None,
+            )
+        )
+    db.commit()
+    queries: list[int] = []
+
+    def record_select(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+        if sql.lstrip().lower().startswith(("select", "with")):
+            queries.append(len(params))
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", record_select)
+    try:
+        response = client.get(base, headers=headers, params={"journey_limit": 12})
+        response.raise_for_status()
+        home = response.json()
+        assert home["energy"] == 128 and len(home["goals"]) == 129
+        assert home["goals"][-1]["visible"] and not home["goals"][-1]["done"]
+        assert len(home["journeys"]) == 12 and home["next_before"] is not None
+        assert home["last_memory"]["id"] == home["discoveries"]["find_0"]["id"]
+        home_queries = queries.copy()
+        queries.clear()
+        client.post(base + "/journeys", headers=headers, json={"place": 0}).raise_for_status()
+        assert len(home_queries) <= 7
+        assert len(queries) <= 8
+        assert max(home_queries) < 20  # No IN (...) containing every completed goal.
+    finally:
+        event.remove(engine, "before_cursor_execute", record_select)
+
+
+def test_home_compression_preserves_json_and_skips_small_responses(client: TestClient) -> None:
+    headers = login(client)
+    base = "/api/personal"
+    compressed = {**headers, "Accept-Encoding": "gzip"}
+    starter = client.get(base, headers=compressed)
+    assert "content-encoding" not in starter.headers
+    client.post(base + "/adopt", headers=headers, json={"name": "团团"}).raise_for_status()
+    plain = client.get(base, headers={**headers, "Accept-Encoding": "identity"})
+    encoded = client.get(base, headers=compressed)
+    assert "Accept-Encoding" in plain.headers["vary"]
+    assert encoded.json() == plain.json()
+    assert encoded.headers.get("content-encoding") == "gzip"
+    assert "Accept-Encoding" in encoded.headers["vary"]
+    assert int(encoded.headers["content-length"]) < len(plain.content)
+    refused = client.get(base, headers={**headers, "Accept-Encoding": "gzip;q=0, identity"})
+    assert "content-encoding" not in refused.headers
+    assert "Accept-Encoding" in refused.headers["vary"]
+    assert refused.json() == plain.json()
+    for encoding in ("GZip, identity;q=0", "gzip;q=1, identity;q=0", "br, gzip;q=0.8"):
+        weighted = client.get(base, headers={**headers, "Accept-Encoding": encoding})
+        assert weighted.headers["content-encoding"] == "gzip"
+        assert weighted.json() == plain.json()
 
 
 def test_old_goal_and_journey_ids_are_invalid_after_readoption(client: TestClient) -> None:

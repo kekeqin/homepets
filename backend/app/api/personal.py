@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import delete, update
+from sqlalchemy import and_, delete, update
 from sqlmodel import Session, col, select
 
 from app.api.auth import ensure_admin_family
@@ -267,7 +267,7 @@ def change_goal(
         pet = service.companion(db, user.account_id)
         if db.get(CheckIn, (goal_id, day)):
             return {"ok": True, "credited": False, "experience": pet.experience}
-        if not service.scheduled_goal_ids(db, user.account_id, day, [goal]):
+        if not service.scheduled_today(db, goal, day):
             raise HTTPException(409, "这个目标今天未安排")
         pet.experience += 1
         result.update(credited=True, experience=pet.experience)
@@ -287,7 +287,7 @@ def change_goal(
             and goal.deferred_until == day + timedelta(days=1)
         ):
             return {"ok": True}
-        if not service.scheduled_goal_ids(db, user.account_id, day, [goal]):
+        if not service.scheduled_today(db, goal, day):
             raise HTTPException(409, "这个目标今天未安排")
         goal.skipped_day = day
         goal.deferred_until = day + timedelta(days=1)
@@ -390,10 +390,18 @@ def moods(
     uid = user.account_id
     query = (
         select(Companion.journal_key, MoodEntry)
-        .outerjoin(MoodEntry, col(MoodEntry.user_id) == col(Companion.user_id))
+        .outerjoin(
+            MoodEntry,
+            and_(
+                col(Companion.journal_key).is_not(None),
+                col(MoodEntry.user_id) == col(Companion.user_id),
+            ),
+        )
         .where(Companion.user_id == uid)
         .order_by(col(MoodEntry.id).desc())
     )
+    if key is not None:
+        query = query.where(Companion.journal_key == key)
     rows = db.exec(query).all()
     if rows and rows[0][0] is None and key is None:
         # An upgraded companion can have its journal opened on two devices at once.
@@ -418,8 +426,10 @@ def add_mood(body: Mood, db: Database, user: Private, offset: Offset = 480) -> d
     uid = user.account_id
     service.lock_account(db, uid)
     pet = service.companion(db, uid)
+    if body.journal_key is not None and body.journal_key != pet.journal_key:
+        raise HTTPException(403, "个人空间已更换，请重新验证身份")
     if body.submission_id is not None:
-        if body.journal_key is None or body.journal_key != pet.journal_key:
+        if body.journal_key is None:
             raise HTTPException(403, "个人空间已更换，请重新验证身份")
         receipt = db.get(MoodSubmission, (uid, body.submission_id))
         if receipt is not None:
