@@ -13,6 +13,7 @@ from app.main import app
 from app.models import Family, Pet, Subscription, Task, TaskCompletion, User
 from app.models.personal import CheckIn, Companion, DailyGoal, MoodEntry
 from app.services.apple_identity import AppleIdentity, get_apple_identity_verifier
+from app.services.sms_verification import get_sms_verification_client
 from app.tests.test_personal import login
 
 
@@ -72,8 +73,9 @@ def test_delete_account_requires_owner_and_preserves_other_accounts(
     assert not db.exec(select(Subscription).where(Subscription.user_id == account["id"])).all()
 
 
+@pytest.mark.parametrize("offline", [False, True])
 def test_apple_deletion_requires_fresh_matching_identity(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, offline: bool
 ) -> None:
     class Verifier:
         def verify(self, identity_token: str, nonce: str | None = None) -> AppleIdentity:
@@ -83,6 +85,11 @@ def test_apple_deletion_requires_fresh_matching_identity(
                 issued_at=0 if identity_token == "old" else int(datetime.now(UTC).timestamp()),
             )
 
+    # Apple credentials must work even when no SMS gateway is installed.
+    app.dependency_overrides.pop(get_sms_verification_client)
+    monkeypatch.setattr(settings, "DEBUG", False)
+    monkeypatch.setattr(settings, "SMS_VERIFICATION_MOCK_ENABLED", False)
+    monkeypatch.setattr(settings, "ALIBABA_CLOUD_ACCESS_KEY_ID", None)
     app.dependency_overrides[get_apple_identity_verifier] = Verifier
     monkeypatch.setattr(settings, "APPLE_SIGN_IN_CLIENT_SECRET", "test-client-secret")
     try:
@@ -109,10 +116,10 @@ def test_apple_deletion_requires_fresh_matching_identity(
             "app.services.apple_identity._apple_token_request",
             side_effect=[
                 b'{"id_token":"fresh", "refresh_token":"test-refresh"}',
-                b"",
+                TimeoutError() if offline else b"",
             ],
         ) as exchange:
-            assert close("fresh").json() == {"apple_manual_revocation": False}
+            assert close("fresh").json() == {"apple_manual_revocation": offline}
             assert [call.args[0] for call in exchange.call_args_list] == ["token", "revoke"]
             assert exchange.call_args.args[1]["token"] == "test-refresh"
         assert client.get("/api/auth/me", headers=headers).status_code == 401

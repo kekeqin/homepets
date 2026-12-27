@@ -25,6 +25,7 @@ services:
     restart: unless-stopped
     environment:
       PERSONAL_ENROLLMENT_OPEN: ${PERSONAL_ENROLLMENT_OPEN:-true}
+      PERSONAL_TESTFLIGHT: ${PERSONAL_TESTFLIGHT:-false}
       DATABASE_URL: "postgresql://"
       PGHOST: db
       PGUSER: ${POSTGRES_USER:-pickstarpet}

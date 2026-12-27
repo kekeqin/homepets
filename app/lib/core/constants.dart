@@ -15,31 +15,48 @@ class ApiConstants {
     required bool isProductionBuild,
     required String configuredBaseUrl,
   }) {
-    final trimmedConfiguredBaseUrl = configuredBaseUrl.trim();
-    if (trimmedConfiguredBaseUrl.isNotEmpty) {
-      if (isProductionBuild) {
-        final uri = Uri.tryParse(trimmedConfiguredBaseUrl);
-        if (uri == null ||
-            uri.scheme != 'https' ||
-            uri.host.isEmpty ||
-            uri.userInfo.isNotEmpty ||
-            uri.hasQuery ||
-            uri.hasFragment ||
-            uri.port < 1 ||
-            uri.port > 65535 ||
-            RegExp(r'\s').hasMatch(trimmedConfiguredBaseUrl)) {
-          throw StateError('发布版的 API_BASE_URL 需要有效的 HTTPS 服务地址');
-        }
-      }
-      return trimmedConfiguredBaseUrl;
+    final url = configuredBaseUrl.trim();
+    if (url.isEmpty) {
+      return isProductionBuild ? productionBaseUrl : _developmentBaseUrl;
     }
-    return isProductionBuild ? productionBaseUrl : _developmentBaseUrl;
+    if (!isProductionBuild) return url;
+
+    final uri = Uri.tryParse(url);
+    // Uri normalizes away a trailing colon and empty user information.
+    final authority = url.split('/').elementAtOrNull(2) ?? '';
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host.isEmpty ||
+        authority.isEmpty ||
+        authority.endsWith(':') ||
+        authority.contains('@') ||
+        uri.path.replaceFirst(RegExp(r'/+$'), '').contains('//') ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        uri.port < 1 ||
+        uri.port > 65535 ||
+        RegExp(r'[\s\\\x00-\x1f\x7f]').hasMatch(url)) {
+      throw StateError('发布版的 API_BASE_URL 需要有效的 HTTPS 服务地址');
+    }
+    return url;
   }
 
-  static const String tokenKey = 'access_token';
+  // Older builds shared unscoped keys across installations. Their original
+  // server is unknown, so an upgrade requires one fresh sign-in.
+  static Uri serviceUri([String? url]) {
+    final address = resolveBaseUrl(
+      isProductionBuild: isProductionBuild,
+      configuredBaseUrl: url ?? _configuredBaseUrl,
+    );
+    final uri = Uri.parse(address).normalizePath();
+    return uri.replace(path: uri.path.replaceFirst(RegExp(r'/+$'), ''));
+  }
 
-  /// ISO-8601 UTC timestamp when the stored access token expires.
-  static const String tokenExpiresAtKey = 'access_token_expires_at';
+  static String tokenKeyFor(Uri service) => 'access_token@$service';
+  static String expiryKeyFor(Uri service) => 'access_token_expires_at@$service';
+
+  static final tokenKey = tokenKeyFor(serviceUri());
+  static final tokenExpiresAtKey = expiryKeyFor(serviceUri());
 }
 
 class RevenueCatConstants {
@@ -63,22 +80,31 @@ class RevenueCatConstants {
     defaultValue: !bool.fromEnvironment('dart.vm.product'),
   );
 
-  static String get iosPublicSdkKey => _publicSdkKeyFor(
-    _iosPublicSdkKey,
-    productionDefaultKey: productionIosPublicSdkKey,
-  );
+  static String get iosPublicSdkKey =>
+      resolvePublicSdkKey(_iosPublicSdkKey, ios: true);
 
   static String get androidPublicSdkKey =>
-      _publicSdkKeyFor(_androidPublicSdkKey);
+      resolvePublicSdkKey(_androidPublicSdkKey, ios: false);
 
-  static String _publicSdkKeyFor(
+  static String resolvePublicSdkKey(
     String configuredKey, {
-    String productionDefaultKey = '',
+    required bool ios,
+    bool production = ApiConstants.isProductionBuild,
+    bool useTestStore = _useTestStoreKey,
   }) {
-    final trimmed = configuredKey.trim();
-    if (trimmed.isNotEmpty) {
-      return trimmed;
+    final key = configuredKey.trim();
+    if (key.startsWith('sk_') || (production && useTestStore)) return '';
+    if (key.isEmpty) {
+      if (useTestStore) return testStorePublicSdkKey;
+      return ios ? productionIosPublicSdkKey : '';
     }
-    return _useTestStoreKey ? testStorePublicSdkKey : productionDefaultKey;
+    final prefix = ios ? 'appl_' : 'goog_';
+    if (production &&
+        (!key.startsWith(prefix) ||
+            key.length == prefix.length ||
+            RegExp(r'\s').hasMatch(key))) {
+      return '';
+    }
+    return key;
   }
 }

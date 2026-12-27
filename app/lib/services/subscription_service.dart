@@ -25,6 +25,11 @@ class SubscriptionService {
       options: Options(extra: {'expectedUserId': accountId}),
     );
     final payload = Map<String, dynamic>.from(response.data as Map);
+    // A failed verification can still include a previously active membership.
+    // Older servers returned the subscription without a sync flag.
+    if (payload.containsKey('synced') && payload['synced'] != true) {
+      throw StateError('商店会员状态尚未核验');
+    }
     return SubscriptionStatus.fromJson(
       Map<String, dynamic>.from(payload['subscription'] as Map),
     );

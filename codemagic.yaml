@@ -24,10 +24,7 @@ workflows:
         REVENUECAT_ENTITLEMENT_ID: "premium"
         # 生产构建必须为 false，强制使用真实 SDK key 而不是测试商店 key
         REVENUECAT_USE_TEST_STORE: "false"
-        # 敏感变量：在 Codemagic UI 中以 Secure 方式添加以下两项，构建时自动解密注入
-        #   REVENUECAT_IOS_API_KEY     (appl_ 开头)
-        #   REVENUECAT_ANDROID_API_KEY (goog_ 开头)
-        # 它们不在 yaml 中明文出现，脚本里通过 $VAR_NAME 引用
+        # 在 Codemagic 私有变量中设置 REVENUECAT_IOS_API_KEY，iOS 包不传入 Android 密钥。
 
     triggering:
       events:
@@ -89,38 +86,12 @@ workflows:
         working_directory: app
         script: |
           set -euo pipefail
-          # RevenueCat API keys are set as Secure environment variables in
-          # Codemagic UI. Provide empty fallback so the build doesn't fail
-          # with "unbound variable" before you've configured them.
-          : "${REVENUECAT_IOS_API_KEY:=}"
-          : "${REVENUECAT_ANDROID_API_KEY:=}"
-          if [[ "${PERSONAL_TESTFLIGHT:-false}" == "true" ]]; then
-            API_BASE_URL=$(python3 - <<'PY'
-          import os
-          from urllib.parse import urlsplit
-
-          base = os.environ.get("PERSONAL_BETA_API_URL", "").strip().rstrip("/")
-          try:
-              url = urlsplit(base)
-              port = url.port
-          except ValueError:
-              raise SystemExit("Set PERSONAL_BETA_API_URL to the HTTPS staging backend.")
-          if (url.scheme != "https" or not url.hostname or url.username is not None
-                  or port == 0 or url.netloc.endswith(":")
-                  or url.hostname.rstrip(".") == "pickstarpet.kkqin.com" or "?" in base or "#" in base
-                  or any(c.isspace() for c in base)):
-              raise SystemExit("Set PERSONAL_BETA_API_URL to the HTTPS staging backend.")
-          if not os.environ.get("REVENUECAT_IOS_API_KEY", "").startswith("appl_"):
-              raise SystemExit("Set the iOS app's RevenueCat public SDK key.")
-          print(base)
-          PY
-            )
-          fi
-          flutter build ipa --release --verbose \
+          API_BASE_URL=$(dart tool/check_release.dart ios)
+          flutter build ipa --release \
             --build-number=$PROJECT_BUILD_NUMBER \
             --dart-define=API_BASE_URL="$API_BASE_URL" \
-            --dart-define=REVENUECAT_IOS_API_KEY="$REVENUECAT_IOS_API_KEY" \
-            --dart-define=REVENUECAT_ANDROID_API_KEY="$REVENUECAT_ANDROID_API_KEY" \
+            --dart-define=PERSONAL_TESTFLIGHT="${PERSONAL_TESTFLIGHT:-false}" \
+            --dart-define=REVENUECAT_IOS_API_KEY="${REVENUECAT_IOS_API_KEY:-}" \
             --dart-define=REVENUECAT_ENTITLEMENT_ID="$REVENUECAT_ENTITLEMENT_ID" \
             --dart-define=REVENUECAT_USE_TEST_STORE="$REVENUECAT_USE_TEST_STORE" \
             --export-options-plist=/Users/builder/export_options.plist

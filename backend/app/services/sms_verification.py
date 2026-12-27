@@ -5,10 +5,10 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPException
 from secrets import randbelow
 from threading import Lock
 from typing import Any, Protocol
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -115,7 +115,7 @@ class AliyunSmsVerificationClient:
             "ALIYUN_SMS_SIGN_NAME": app_settings.ALIYUN_SMS_SIGN_NAME,
             "ALIYUN_SMS_TEMPLATE_CODE": app_settings.ALIYUN_SMS_TEMPLATE_CODE,
         }
-        missing = [name for name, value in required.items() if not value]
+        missing = [name for name, value in required.items() if not value or not value.strip()]
         if missing:
             raise SmsVerificationConfigurationError(
                 f"Missing SMS configuration: {', '.join(missing)}"
@@ -157,9 +157,10 @@ class AliyunSmsVerificationClient:
         )
         self._ensure_ok(response)
         model = response.get("Model")
-        if not isinstance(model, dict):
-            return False
-        return model.get("VerifyResult") == "PASS"
+        result = model.get("VerifyResult") if isinstance(model, dict) else None
+        if not isinstance(result, str) or not result.strip():
+            raise SmsVerificationError("Aliyun SMS omitted the verification result")
+        return result == "PASS"
 
     def _template_param(self) -> str:
         valid_minutes = max(1, self._valid_seconds // 60)
@@ -188,45 +189,20 @@ class AliyunSmsVerificationClient:
         }
         signed_params = {**params, "Signature": self._signature("POST", params)}
         body = self._encode_query(signed_params).encode()
-        request = Request(
-            self._endpoint,
-            data=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            method="POST",
-        )
         try:
-            raw = urlopen(request, timeout=self._timeout_seconds).read()
-        except HTTPError as exc:
-            error_body = exc.read().decode("utf-8", errors="replace")
-            message = self._error_message(error_body)
-            raise SmsVerificationError(
-                f"Aliyun SMS request failed: HTTP {exc.code}: {message}"
-            ) from exc
-        except URLError as exc:
-            raise SmsVerificationError(f"Aliyun SMS request failed: {exc.reason}") from exc
-
-        payload = json.loads(raw.decode("utf-8"))
+            request = Request(
+                self._endpoint,
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(request, timeout=self._timeout_seconds) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (OSError, HTTPException, ValueError) as exc:
+            raise SmsVerificationError("Aliyun SMS request failed") from exc
         if not isinstance(payload, dict):
             raise SmsVerificationError("Aliyun SMS returned an invalid payload")
         return dict(payload)
-
-    def _error_message(self, raw_body: str) -> str:
-        if not raw_body:
-            return "empty response body"
-        try:
-            payload = json.loads(raw_body)
-        except json.JSONDecodeError:
-            return raw_body
-        if not isinstance(payload, dict):
-            return raw_body
-
-        code = payload.get("Code")
-        message = payload.get("Message")
-        request_id = payload.get("RequestId")
-        parts = [
-            str(value) for value in (code, message, request_id) if isinstance(value, str) and value
-        ]
-        return " | ".join(parts) if parts else raw_body
 
     def _signature(self, method: str, params: dict[str, str]) -> str:
         canonicalized_query = self._encode_query(dict(sorted(params.items())))
@@ -259,7 +235,17 @@ mock_sms_verification_client = MockSmsVerificationClient(
 )
 
 
+class _LazyAliyunClient:
+    """Resolve credentials inside the SMS error handler, never on Apple-only requests."""
+
+    def send_code(self, phone: str) -> None:
+        AliyunSmsVerificationClient.from_settings(settings).send_code(phone)
+
+    def check_code(self, phone: str, code: str) -> bool:
+        return AliyunSmsVerificationClient.from_settings(settings).check_code(phone, code)
+
+
 def get_sms_verification_client() -> SmsVerificationClient:
     if settings.DEBUG or settings.SMS_VERIFICATION_MOCK_ENABLED:
         return mock_sms_verification_client
-    return AliyunSmsVerificationClient.from_settings(settings)
+    return _LazyAliyunClient()

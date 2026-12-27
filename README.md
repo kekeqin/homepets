@@ -4,6 +4,8 @@
 
 ## 运行与升级
 
+- 首次升级需重新登录一次。旧版登录记录没有服务地址，新版会清除旧的登录令牌与到期时间。此后按 API 地址分别保存会话。请填写最终 HTTPS 地址，接口请求不会自动跟随重定向。
+- 验收真实短信、Apple 注销和购买前，在 `backend/` 运行 `uv run --frozen python -m app.core.release_check`。内测先按[内测准备步骤](docs/personal-testflight.md#构建与放量)配置独立的后端，再创建测试账号。开发机可以沿用本地模拟设置。
 - 单机开发可在 `backend/` 运行 `uv sync` 和 `uv run uvicorn app.main:app --reload`。Flutter 在 `app/` 下运行。后端测试在 `backend/` 执行 `uv run pytest`，测试请求与启动迁移均使用隔离测试库。
 - 根目录 Compose 使用生产配置。启动之前通过运行环境提供私有 `SECRET_KEY`，并提供 `POSTGRES_PASSWORD`。数据库端口默认只绑定本机，已有远程数据库运维入口可显式设置 `POSTGRES_BIND_ADDRESS`。签名密钥生成方式见 [backend/.env.example](backend/.env.example)。升级已有部署时沿用现有私有密钥，更换密钥会使已签发的会话失效。
 - 根目录 Compose 从运行环境读取 RevenueCat 的项目、密钥、webhook 验证值和权益 ID。启用付费内容时按 [backend/.env.example](backend/.env.example) 填写。

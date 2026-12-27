@@ -1,4 +1,6 @@
 import 'dart:async';
+
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/models/subscription_status.dart';
@@ -181,6 +183,102 @@ ProviderContainer _container({
 }
 
 void main() {
+  test('个人内测包遇到旧版购买账号时会在调用商店前停止', () {
+    final store = RevenueCatService(personalTestFlight: true);
+    for (final id in ['family_1', 'user_1', '']) {
+      expect(
+        () => store.logIn(id),
+        throwsA(isA<RevenueCatConfigurationException>()),
+      );
+    }
+  });
+
+  test('正式包不能用内测账号进入商店', () {
+    final store = RevenueCatService(personalTestFlight: false);
+    expect(
+      () => store.logIn('sandbox_fixture'),
+      throwsA(isA<RevenueCatConfigurationException>()),
+    );
+  });
+
+  for (final restore in [false, true]) {
+    test('${restore ? '恢复' : '购买'}未获后端确认时不采用旧回执，重试仅核对会员', () async {
+      final store = _CatalogStore()
+        ..failOffers = false
+        ..restoreActive = true;
+      final container = _container(store: store);
+      final requests = <RequestOptions>[];
+      final dio = container.read(apiClientProvider).dio;
+      addTearDown(dio.close);
+      void respond(RequestOptions request, RequestInterceptorHandler handler) {
+        void ok(Map<String, dynamic> data) => handler.resolve(
+          Response(requestOptions: request, statusCode: 200, data: data),
+        );
+        if (request.path == '/api/subscription/status') {
+          return ok({
+            'status': restore ? 'subscribed_active' : 'trial_active',
+            'is_premium_active': restore,
+            if (restore) 'product_id': 'existing',
+          });
+        }
+        requests.add(request);
+        if (requests.length == 2) {
+          return handler.reject(
+            DioException(
+              requestOptions: request,
+              type: DioExceptionType.connectionError,
+            ),
+          );
+        }
+        ok({
+          if (requests.length == 1)
+            'synced': false
+          else if (!restore)
+            'synced': true,
+          'subscription': {
+            'status': 'subscribed_active',
+            'is_premium_active': true,
+            'product_id': 'monthly',
+          },
+        });
+      }
+
+      dio.interceptors
+        ..clear()
+        ..add(InterceptorsWrapper(onRequest: respond));
+      final provider = container.read(revenueCatProvider.notifier);
+      await container
+          .read(authProvider.notifier)
+          .login('13800000001', '123456');
+      await container.read(subscriptionProvider.notifier).refresh();
+      await provider.refreshOfferings();
+      final result = restore
+          ? await provider.restorePurchases()
+          : await provider.purchaseSelectedPackage();
+      expect(result, isFalse);
+      final failed = container.read(subscriptionProvider);
+      expect(failed.error, contains('同步会员状态失败'));
+      expect(failed.status?.productId, restore ? 'existing' : isNull);
+      expect(failed.canStartPurchase, isFalse);
+      expect(await provider.purchaseSelectedPackage(), isFalse);
+      expect(await provider.retryMembershipSync(), isFalse);
+      expect(container.read(subscriptionProvider).status, same(failed.status));
+      expect(await provider.purchaseSelectedPackage(), isFalse);
+      expect(await provider.retryMembershipSync(), isTrue);
+      expect(container.read(subscriptionProvider).status?.productId, 'monthly');
+      expect(container.read(subscriptionProvider).error, isNull);
+      expect(store.purchases, restore ? 0 : 1);
+      expect(store.restores, restore ? 1 : 0);
+      expect(requests, hasLength(3));
+      for (final request in requests) {
+        expect(request.path, '/api/subscription/sync');
+        expect(request.method, 'POST');
+        expect(request.extra['expectedUserId'], 1);
+        expect(request.data, {'revenuecat_app_user_id': 'user_1'});
+      }
+    });
+  }
+
   test('账号权益未确认或已生效时不扣款，确认未购买后只提交一次', () async {
     final store = _CatalogStore()..failOffers = false;
     final receipts = _Receipts()..delayReads = true;

@@ -39,16 +39,19 @@ def sync_subscription(
     current_user: User = Depends(get_current_user),
 ) -> SubscriptionSyncResponse:
     subscription = ensure_subscription_for_user(db, current_user)
+    expected_id = body.revenuecat_app_user_id if body else None
+    if expected_id is not None and expected_id != subscription.revenuecat_app_user_id:
+        raise HTTPException(409, "购买账号已变更，请刷新后重试")
     [(subscription, customer_payload)] = fetch_store_snapshots(
         db, [subscription], fetch_revenuecat_customer_info
     )
-    if customer_payload is not None:
-        sync_subscription_from_customer_payload(subscription, customer_payload)
+    synced = customer_payload is not None
+    sync_subscription_from_customer_payload(subscription, customer_payload)
     result = build_subscription_status(subscription)
     db.commit()
     return SubscriptionSyncResponse(
-        synced=True,
-        message="订阅状态已刷新。",
+        synced=synced,
+        message="订阅状态已刷新。" if synced else "暂时无法核对商店购买，请稍后重试。",
         subscription=result,
     )
 

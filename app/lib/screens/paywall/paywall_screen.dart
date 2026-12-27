@@ -246,7 +246,9 @@ class _PaywallContentState extends ConsumerState<PaywallContent> {
     final permanent = status?.isPermanentPremium == true;
     final active = status?.isPremiumActive == true;
     final awaitingSync =
-        !active && store.isPremiumActive && status?.status != 'blocked';
+        store.isPremiumActive &&
+        status?.status != 'blocked' &&
+        (!active || subscription.error != null);
     final offerPlans = !active && !awaitingSync;
     final needsRefresh =
         offerPlans &&

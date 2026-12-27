@@ -187,6 +187,21 @@ void main() {
     expect(store.syncs, 1);
     expect(store.restores, 0);
   });
+  testWidgets('恢复失败保留已有会员时仍可重试同步，不再次调用商店', (tester) async {
+    final store = _Store([])..storeConfirmed();
+    final membership = _Membership(null)
+      ..finish('subscribed_active', premium: true, error: '同步会员状态失败');
+    await _open(tester, store, membership: membership);
+    expect(find.textContaining('会员有效期至'), findsOneWidget);
+    expect(find.text('同步会员状态失败'), findsOneWidget);
+    expect(find.byKey(const ValueKey('purchase-plan')), findsNothing);
+    final retry = find.text('重新同步会员');
+    await tester.ensureVisible(retry);
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(store.syncs, 1);
+    expect(store.restores, 0);
+  });
   testWidgets('会员状态缺失、未确认或刷新失败时只能刷新，恢复后才允许订阅', (tester) async {
     final plan = _plan(PackageType.monthly, '¥12.00', 'P1M');
     final store = _Store([plan]);

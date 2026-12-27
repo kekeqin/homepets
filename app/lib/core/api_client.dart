@@ -13,10 +13,11 @@ class ApiClient {
     this._authSessionBus, [
     this._subscriptionAccessBus,
     this._preferences = SharedPreferences.getInstance,
-  ]) {
+    String? baseUrl,
+  ]) : _service = ApiConstants.serviceUri(baseUrl) {
     _dio = Dio(
       BaseOptions(
-        baseUrl: ApiConstants.baseUrl,
+        baseUrl: _service.toString(),
         connectTimeout: _defaultTimeout,
         receiveTimeout: const Duration(seconds: 10),
         headers: {'Content-Type': 'application/json'},
@@ -39,7 +40,28 @@ class ApiClient {
     RequestOptions options,
     RequestInterceptorHandler handler,
   ) async {
-    final public = _publicPaths.contains(Uri.tryParse(options.path)?.path);
+    // Check Dio's resolved destination, including any path prefix. An absolute
+    // request URL can bypass BaseOptions.baseUrl.
+    final Uri target;
+    try {
+      target = options.uri;
+    } on FormatException {
+      handler.reject(_cancel(options, '服务地址无效'));
+      return;
+    }
+    if (options.baseUrl != _service.toString() ||
+        target.scheme != _service.scheme ||
+        target.authority != _service.authority ||
+        (target.path != _service.path &&
+            !target.path.startsWith('${_service.path}/'))) {
+      handler.reject(_cancel(options, '服务地址已变更，请检查设置'));
+      return;
+    }
+    // Redirects handled by the transport do not pass through this check.
+    options.followRedirects = false;
+    final public = _publicPaths.contains(
+      target.path.substring(_service.path.length),
+    );
     final expected = options.extra['expectedUserId'];
     // Journal verification uses the login endpoint but is bound to its owner.
     if (public && expected == null) {
@@ -81,7 +103,7 @@ class ApiClient {
         final update = _changeCredentials((prefs) async {
           if (handler.isCompleted ||
               options.extra['_authVersion'] != _sessionVersion ||
-              bearer != 'Bearer ${prefs.getString(ApiConstants.tokenKey)}') {
+              bearer != 'Bearer ${prefs.getString(_tokenKey)}') {
             return false;
           }
           if (detail != null) {
@@ -145,6 +167,9 @@ class ApiClient {
   final AuthSessionBus _authSessionBus;
   final SubscriptionAccessBus? _subscriptionAccessBus;
   final Future<SharedPreferences> Function() _preferences;
+  final Uri _service;
+  late final String _tokenKey = ApiConstants.tokenKeyFor(_service);
+  late final String _expiryKey = ApiConstants.expiryKeyFor(_service);
   late final Dio _dio;
 
   Dio get dio => _dio;
@@ -166,6 +191,18 @@ class ApiClient {
     );
   }
 
+  Future<SharedPreferences> _sessionPreferences() async {
+    final prefs = await _preferences();
+    // Old versions could reuse a signed-out session after a downgrade.
+    // These two keys have no origin. Never read or migrate their values.
+    for (final key in const ['access_token', 'access_token_expires_at']) {
+      if (prefs.containsKey(key) && !await prefs.remove(key)) {
+        throw StateError('无法清理旧版登录信息，请稍后重试。');
+      }
+    }
+    return prefs;
+  }
+
   Future<T> _changeCredentials<T>(
     Future<T> Function(SharedPreferences) write,
   ) async {
@@ -174,7 +211,7 @@ class ApiClient {
     while (_credentialWrite != null) {
       await _storage(_credentialWrite!);
     }
-    final change = _storage(_preferences()).then(write);
+    final change = _storage(_sessionPreferences()).then(write);
     _credentialWrite = change
         .then<void>((_) {}, onError: (Object _) {})
         .whenComplete(() => _credentialWrite = null);
@@ -185,7 +222,7 @@ class ApiClient {
     while (_credentialWrite != null) {
       await _storage(_credentialWrite!);
     }
-    return _storage(_preferences());
+    return _storage(_sessionPreferences());
   }
 
   Future<void> saveToken(
@@ -200,15 +237,13 @@ class ApiClient {
       await _changeCredentials((prefs) async {
         final previous = replacingBearer == null
             ? null
-            : prefs.getString(ApiConstants.tokenKey);
+            : prefs.getString(_tokenKey);
         if (version != _sessionVersion ||
             (replacingBearer != null &&
                 replacingBearer != 'Bearer $previous')) {
           throw StateError('登录会话已更新');
         }
-        final oldExpiry = previous == null
-            ? null
-            : prefs.get(ApiConstants.tokenExpiresAtKey);
+        final oldExpiry = previous == null ? null : prefs.get(_expiryKey);
         final expiresAt = expiresIn != null
             ? DateTime.now().toUtc().add(expiresIn)
             : readJwtExpiry(token);
@@ -224,7 +259,7 @@ class ApiClient {
         } catch (_) {
           // SharedPreferences changes its cache before confirming persistence.
           // Undo this write before another account can acquire the same keys.
-          if (prefs.get(ApiConstants.tokenKey) == token) {
+          if (prefs.get(_tokenKey) == token) {
             if (previous != null && version == _sessionVersion) {
               await _storeCredentials(
                 prefs,
@@ -265,20 +300,20 @@ class ApiClient {
     Future<bool> write(String key, String? value) async =>
         value == null ? prefs.remove(key) : prefs.setString(key, value);
     final results = await Future.wait([
-      write(ApiConstants.tokenKey, token),
-      write(ApiConstants.tokenExpiresAtKey, expiry),
+      write(_tokenKey, token),
+      write(_expiryKey, expiry),
     ]);
     if (results.contains(false)) throw StateError('本机登录信息保存失败，请稍后重试。');
   }
 
   Future<String?> getToken() async {
     final prefs = await _readCredentials();
-    return prefs.getString(ApiConstants.tokenKey);
+    return prefs.getString(_tokenKey);
   }
 
   Future<DateTime?> getTokenExpiresAt() async {
     final prefs = await _readCredentials();
-    final stored = prefs.get(ApiConstants.tokenExpiresAtKey);
+    final stored = prefs.get(_expiryKey);
     if (stored is String && stored.isNotEmpty) {
       final parsed = DateTime.tryParse(stored);
       if (parsed != null) {
@@ -286,7 +321,7 @@ class ApiClient {
       }
     }
 
-    final token = prefs.getString(ApiConstants.tokenKey);
+    final token = prefs.getString(_tokenKey);
     if (token == null || token.isEmpty) {
       return null;
     }

@@ -200,11 +200,13 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
         _loggedInAppUserId = id;
         _applyCustomer(result.customerInfo);
         unawaited(_loadOfferings(version));
-      } catch (_) {
+      } catch (error) {
         if (mounted && version == _identityVersion) {
           state = state.copyWith(
             isLoadingOfferings: false,
-            errorMessage: '购买账号连接失败，可刷新套餐重试。',
+            errorMessage: error is RevenueCatConfigurationException
+                ? error.message
+                : '购买账号连接失败，可刷新套餐重试。',
           );
         }
       }

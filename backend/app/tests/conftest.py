@@ -87,6 +87,7 @@ def setup_db(monkeypatch: pytest.MonkeyPatch, isolated_engine: Engine) -> None:
     # TestClient also runs application startup, including schema migrations.
     monkeypatch.setattr(database, "engine", isolated_engine)
     monkeypatch.setattr(settings, "SECRET_KEY", secrets.token_urlsafe(32))
+    monkeypatch.setattr(settings, "PERSONAL_TESTFLIGHT", False)
     monkeypatch.setattr(settings, "REVENUECAT_SECRET_API_KEY", None)
     monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", None)
     sms_rate_limiter.reset()

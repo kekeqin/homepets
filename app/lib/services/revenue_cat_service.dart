@@ -22,10 +22,14 @@ class RevenueCatUnavailableException implements Exception {
 }
 
 class RevenueCatService {
-  RevenueCatService({TargetPlatform? platform})
-    : _platform = platform ?? defaultTargetPlatform;
+  RevenueCatService({
+    TargetPlatform? platform,
+    bool personalTestFlight = const bool.fromEnvironment('PERSONAL_TESTFLIGHT'),
+  }) : _platform = platform ?? defaultTargetPlatform,
+       _personalTestFlight = personalTestFlight;
 
   final TargetPlatform _platform;
+  final bool _personalTestFlight;
   CustomerInfoUpdateListener? _customerInfoUpdateListener;
 
   String get entitlementId => RevenueCatConstants.entitlementId;
@@ -90,6 +94,9 @@ class RevenueCatService {
   }
 
   Future<LogInResult> logIn(String appUserId) {
+    if (_personalTestFlight != appUserId.startsWith('sandbox_')) {
+      throw const RevenueCatConfigurationException('购买账号与当前版本不匹配，请核对使用的版本和账号。');
+    }
     return Purchases.logIn(appUserId);
   }
 

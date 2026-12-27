@@ -6,6 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Resolve backend/.env even when the process is started from the monorepo root.
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
 _ENV_FILE = _BACKEND_DIR / ".env"
+_DEV_SIGNING_KEY = "dev-secret-key-change-in-production"
+EXAMPLE_SIGNING_KEYS = frozenset({"", "change-me", _DEV_SIGNING_KEY})
 
 
 class Settings(BaseSettings):
@@ -13,10 +15,11 @@ class Settings(BaseSettings):
     DEBUG: bool = True
 
     PERSONAL_ENROLLMENT_OPEN: bool = True
+    PERSONAL_TESTFLIGHT: bool = False
     DATABASE_URL: str | None = None
     TEST_DATABASE_URL: str = "sqlite:///./test.db"
 
-    SECRET_KEY: str = "dev-secret-key-change-in-production"
+    SECRET_KEY: str = _DEV_SIGNING_KEY
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 30  # 30 days
 
@@ -59,11 +62,7 @@ class Settings(BaseSettings):
     @field_validator("SECRET_KEY")
     @classmethod
     def validate_signing_key(cls, value: str, info: ValidationInfo) -> str:
-        if info.data.get("DEBUG") is False and value.strip() in {
-            "",
-            "change-me",
-            "dev-secret-key-change-in-production",
-        }:
+        if info.data.get("DEBUG") is False and value.strip() in EXAMPLE_SIGNING_KEYS:
             raise ValueError("Set a private SECRET_KEY before starting in production.")
         return value
 

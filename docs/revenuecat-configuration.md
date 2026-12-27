@@ -28,7 +28,9 @@ flutter run --dart-define=REVENUECAT_USE_TEST_STORE=true
 
 ## Flutter 生产配置
 
-release 构建不会默认使用 Test Store key。上线包必须传 RevenueCat 后台对应平台的 public SDK key：
+正式构建禁止使用 Test Store。iOS 正式工作流保留内置的公钥回退，个人 TestFlight 工作流要求显式提供 iOS 公钥。Android 未设置公钥时仅能验收免费功能。构建前在 `app/` 执行 `dart tool/check_release.dart ios` 或 `dart tool/check_release.dart android` 检查当前环境。公钥平台与应用须对应。[RevenueCat SDK 配置](https://www.revenuecat.com/docs/getting-started/configuring-sdk)
+
+Android 可以通过根目录的 `scripts/build_android_release_apk.ps1` 或 `scripts/build_android_release_apk.sh` 构建。脚本会检查 `API_BASE_URL`、`REVENUECAT_ANDROID_API_KEY`、`REVENUECAT_ENTITLEMENT_ID` 和 `REVENUECAT_USE_TEST_STORE`。这些值请使用环境变量或直接传 `--dart-define`，同名值冲突会停止打包。未指定地址时使用正式服务。直接调用 Flutter 构建会跳过脚本预检。
 
 ```bash
 flutter build ipa --dart-define=REVENUECAT_IOS_API_KEY=你的_ios_public_key
@@ -55,9 +57,15 @@ REVENUECAT_ENTITLEMENT_ID=premium
 说明：
 
 - `REVENUECAT_SECRET_API_KEY`：RevenueCat 服务端 secret key，通常以 `sk_` 开头，只能放后端。
-- `REVENUECAT_PROJECT_ID`：调用 RevenueCat REST API v2 时使用。
+- `REVENUECAT_PROJECT_ID` 预留给 REST API v2。当前订阅核验使用 v1 的订阅者查询。
 - `REVENUECAT_WEBHOOK_AUTH`：RevenueCat webhook 的 Authorization header 校验值，建议使用长随机字符串。
 - `REVENUECAT_ENTITLEMENT_ID`：与 RevenueCat Dashboard 中的 entitlement 保持一致，当前默认 `premium`。
+
+### 内测与退款
+
+启用个人内测的步骤见[内测准备](personal-testflight.md#构建与放量)。内测账号使用独立的购买编号。请在商店侧核对沙盒授权范围、应用与 webhook 环境，确认测试和正式账号没有被合并。相同的商店项目可能同时包含两种环境的数据。[RevenueCat 沙盒访问设置](https://www.revenuecat.com/docs/projects/sandbox-access)
+
+同步返回 `synced=false` 时，应用只重试核验。用户关闭续订后，已付费的有效期仍然保留。客服退款和退款撤销会重新查询商店，遇到商店故障时允许重试。权益映射为空的退款通知还要匹配已知购买账号与商品，不能直接用于授权。[RevenueCat 通知字段](https://www.revenuecat.com/docs/integrations/webhooks/event-types-and-fields)
 
 ## 最佳实践
 
@@ -65,7 +73,7 @@ REVENUECAT_ENTITLEMENT_ID=premium
 - secret key 只放后端 `.env` 或部署平台密钥管理中，不要写入 Flutter、前端资源或 git。
 - Test Store key 只用于开发/测试。生产 iOS/Android 包使用各自平台的 RevenueCat public SDK key。
 - 推荐 CI/CD 或 IDE run configuration 通过 `--dart-define` 注入生产 key，不要把正式 key 写死在业务代码里。
-- 如果后端需要稳定识别订阅用户，前端应使用后端用户 ID 或家庭 owner ID 作为 RevenueCat app user id，避免长期依赖匿名用户 ID。
+- 前端优先使用 `/api/auth/me` 返回的 `purchase_identity`。切换家庭、恢复购买或换设备时沿用服务端的购买编号。
 
 ## 常见问题
 

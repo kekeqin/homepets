@@ -23,7 +23,9 @@ from app.schemas.auth import (
 )
 from app.services.account_deletion import delete_account
 from app.services.apple_identity import (
+    AppleIdentity,
     AppleIdentityConfigurationError,
+    AppleIdentityProviderError,
     AppleIdentityVerificationError,
     AppleIdentityVerifierProtocol,
     get_apple_identity_verifier,
@@ -122,6 +124,27 @@ def _create_session_token(db: Session, user: User, personal: bool, journal: bool
     return _issue_access_token(user)
 
 
+def _verify_apple(
+    body: AppleLoginRequest,
+    verifier: AppleIdentityVerifierProtocol,
+    *,
+    deleting: bool = False,
+) -> AppleIdentity:
+    try:
+        return verifier.verify(body.identity_token, body.nonce)
+    except AppleIdentityConfigurationError as exc:
+        logger.error("Apple Sign In is not configured")
+        raise HTTPException(503, "苹果登录服务尚未配置") from exc
+    except AppleIdentityProviderError as exc:
+        logger.warning("Apple Sign In service unavailable: %s", exc)
+        raise HTTPException(502, "苹果登录服务暂不可用，请稍后重试") from exc
+    except AppleIdentityVerificationError as exc:
+        logger.warning("Apple Sign In identity verification failed: %s", exc)
+        if deleting:
+            raise HTTPException(403, "请重新使用当前 Apple 账号验证") from exc
+        raise HTTPException(401, "苹果登录凭证无效") from exc
+
+
 @router.post("/apple", response_model=TokenResponse)
 def login_with_apple(
     body: AppleLoginRequest,
@@ -130,21 +153,7 @@ def login_with_apple(
     db: Session = Depends(get_db),
     apple_verifier: AppleIdentityVerifierProtocol = Depends(get_apple_identity_verifier),
 ) -> TokenResponse:
-    try:
-        identity = apple_verifier.verify(body.identity_token, body.nonce)
-    except AppleIdentityConfigurationError as exc:
-        logger.error("Apple Sign In is not configured: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="\u82f9\u679c\u767b\u5f55\u670d\u52a1\u5c1a\u672a\u914d\u7f6e",
-        ) from exc
-    except AppleIdentityVerificationError as exc:
-        logger.warning("Apple Sign In identity verification failed: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="\u82f9\u679c\u767b\u5f55\u51ed\u8bc1\u65e0\u6548",
-        ) from exc
-
+    identity = _verify_apple(body, apple_verifier)
     if journal and not identity.recent:
         raise HTTPException(403, "请重新使用 Apple 验证身份")
     user = db.exec(select(User).where(User.apple_sub == identity.subject)).first()
@@ -277,10 +286,7 @@ def erase_account(
         raise HTTPException(403, "请核对当前账号的专属 ID")
     manual_revocation = False
     if current_user.apple_sub and body.apple:
-        try:
-            identity = apple_verifier.verify(body.apple.identity_token, body.apple.nonce)
-        except AppleIdentityVerificationError as exc:
-            raise HTTPException(403, "请重新使用当前 Apple 账号验证") from exc
+        identity = _verify_apple(body.apple, apple_verifier, deleting=True)
         if identity.subject != current_user.apple_sub or not identity.recent:
             raise HTTPException(403, "请重新使用当前 Apple 账号验证")
         manual_revocation = not revoke_apple_authorization(

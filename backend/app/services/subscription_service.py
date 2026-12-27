@@ -1,8 +1,10 @@
+import http.client
 import json
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib import error, parse, request
+from urllib import parse, request
+from uuid import uuid4
 
 from fastapi import HTTPException, status
 from sqlmodel import Session, col, select
@@ -24,6 +26,7 @@ REVENUECAT_PURCHASE_EVENTS = {
     "NON_RENEWING_PURCHASE",
 }
 REVENUECAT_BLOCKING_EVENTS = {"EXPIRATION", "CANCELLATION"}
+_SANDBOX_PREFIX = "sandbox_"
 
 
 def now_utc() -> datetime:
@@ -59,6 +62,11 @@ def ensure_subscription_for_user(db: Session, user: User) -> Subscription:
         return subscription
     family_id = owned_family_id(db, current_user)
     started_at = now_utc()
+    # Two databases can both assign family_1. Keep existing purchases stable,
+    # and give a fresh test database its own identities even after a reset.
+    identity = f"family_{family_id}" if family_id is not None else f"user_{current_user.account_id}"
+    if settings.PERSONAL_TESTFLIGHT:
+        identity = f"{_SANDBOX_PREFIX}{uuid4().hex}"
     subscription = Subscription(
         user_id=current_user.account_id if family_id is None else None,
         family_id=family_id,
@@ -66,9 +74,7 @@ def ensure_subscription_for_user(db: Session, user: User) -> Subscription:
         trial_ends_at=started_at + timedelta(days=7),
         status="trial_active",
         entitlement_id=settings.REVENUECAT_ENTITLEMENT_ID,
-        revenuecat_app_user_id=f"family_{family_id}"
-        if family_id is not None
-        else f"user_{current_user.account_id}",
+        revenuecat_app_user_id=identity,
         last_verified_at=started_at,
     )
     db.add(subscription)
@@ -180,17 +186,17 @@ def sync_subscription_from_customer_payload(
         )
         if expiry_key is None or not product:
             raise HTTPException(502, "商店尚未返回完整的会员期限，请稍后重试")
-        raw_expiry = entitlement[expiry_key]
-        expires_at = _parse_datetime(raw_expiry)
-        if raw_expiry is not None and expires_at is None:
-            raise HTTPException(502, "无法确认商店会员的到期时间，请稍后重试")
+        expires_at = _store_expiry(entitlement[expiry_key])
         plans = subscriber.get("subscriptions") or {}
         plan = plans.get(product) if isinstance(plans, dict) else None
         if not isinstance(plan, dict):
             plan = {}
-        grace = _parse_datetime(plan.get("grace_period_expires_date"))
         status_value = "subscribed_active"
         if expires_at is not None and expires_at <= current_time:
+            raw_grace = entitlement.get("grace_period_expires_date")
+            if raw_grace is None:
+                raw_grace = plan.get("grace_period_expires_date")
+            grace = _store_expiry(raw_grace)
             if grace is not None and grace > current_time:
                 expires_at = grace
                 status_value = "subscription_grace_period"
@@ -225,6 +231,11 @@ def fetch_store_snapshots(
     webhook: bool = False,
 ) -> list[tuple[Subscription, dict[str, Any] | None]]:
     """Fetch outside the transaction, then lock in ID order and reject stale store replies."""
+    if any(
+        sub.revenuecat_app_user_id.startswith(_SANDBOX_PREFIX) != settings.PERSONAL_TESTFLIGHT
+        for sub in subscriptions
+    ):
+        raise HTTPException(409, "购买账号与当前环境不匹配，请核对测试账号")
     # A conflicting commit might be older OR newer than our store response.
     # Refresh manually once. For webhooks, let the sender retry the entire event.
     for _ in range(1 if webhook else 2):
@@ -252,7 +263,7 @@ def fetch_store_snapshots(
 
 def fetch_revenuecat_customer_info(app_user_id: str) -> dict[str, Any] | None:
     """Fetch current RevenueCat subscriber state when server credentials exist."""
-    secret_api_key = settings.REVENUECAT_SECRET_API_KEY
+    secret_api_key = (settings.REVENUECAT_SECRET_API_KEY or "").strip()
     if not secret_api_key:
         return None
 
@@ -269,7 +280,7 @@ def fetch_revenuecat_customer_info(app_user_id: str) -> dict[str, Any] | None:
     try:
         with request.urlopen(revenuecat_request, timeout=8) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, error.HTTPError, json.JSONDecodeError) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="RevenueCat 订阅状态验证失败",
@@ -283,6 +294,40 @@ def fetch_revenuecat_customer_info(app_user_id: str) -> dict[str, Any] | None:
     return dict(payload)
 
 
+def _field(event: dict[str, Any], key: str, legacy: str) -> object:
+    """Accept omitted or null current fields without hiding malformed non-null values."""
+    value = event.get(key)
+    return event.get(legacy) if value is None else value
+
+
+def _matches_entitlement(event: dict[str, Any], sub: Subscription, *, refund: bool) -> bool:
+    legacy = event.get("entitlement_id")
+    ids = event.get("entitlement_ids")
+    if "entitlement_ids" not in event:
+        if "entitlement_id" not in event:
+            return True
+        if legacy is not None:
+            return isinstance(legacy, str) and legacy == sub.entitlement_id
+    elif ids not in (None, []):
+        return (
+            isinstance(ids, list)
+            and all(isinstance(item, str) for item in ids)
+            and sub.entitlement_id in ids
+        )
+
+    # A product can lose its mapping after a sale. Only recheck that purchase
+    # against the store, never grant access from an unmapped event or alias.
+    owner = _field(event, "app_user_id", "original_app_user_id")
+    product = _field(event, "product_id", "product_identifier")
+    return (
+        refund
+        and legacy in (None, sub.entitlement_id)
+        and owner == sub.revenuecat_app_user_id
+        and bool(sub.product_id)
+        and product == sub.product_id
+    )
+
+
 def apply_revenuecat_event(
     db: Session,
     payload: dict[str, Any],
@@ -292,9 +337,15 @@ def apply_revenuecat_event(
     event: dict[str, Any] = dict(event_payload) if isinstance(event_payload, dict) else payload
     kind = str(event.get("type", ""))
     supported = (
-        REVENUECAT_PURCHASE_EVENTS | REVENUECAT_BLOCKING_EVENTS | {"TRANSFER", "BILLING_ISSUE"}
+        REVENUECAT_PURCHASE_EVENTS
+        | REVENUECAT_BLOCKING_EVENTS
+        | {"TRANSFER", "BILLING_ISSUE", "REFUND_REVERSED"}
     )
     if kind not in supported:
+        return None, False
+    raw_id = _field(event, "id", "event_id")
+    event_id = _string_or_none(raw_id)
+    if raw_id is not None and event_id is None:
         return None, False
     identities: set[str] = set()
     for key in (
@@ -303,9 +354,22 @@ def apply_revenuecat_event(
         else ("app_user_id", "original_app_user_id", "aliases")
     ):
         value = event.get(key)
-        identities.update(
-            v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str) and v
-        )
+        if value is None:
+            continue
+        for identity in value if isinstance(value, list) else [value]:
+            if not isinstance(identity, str) or "\x00" in identity or len(identity) > 150:
+                return None, False
+            if identity:
+                identities.add(identity)
+    # Never let an alias or a transfer bridge the personal beta and live users.
+    sandbox = any(identity.startswith(_SANDBOX_PREFIX) for identity in identities)
+    if sandbox != settings.PERSONAL_TESTFLIGHT:
+        return None, False
+    if sandbox and (
+        event.get("environment") == "PRODUCTION"
+        or any(identity.startswith(("user_", "family_")) for identity in identities)
+    ):
+        return None, False
     matches = db.exec(
         select(Subscription)
         .where(col(Subscription.revenuecat_app_user_id).in_(identities))
@@ -320,31 +384,30 @@ def apply_revenuecat_event(
         if owner is None:
             return None, False
         matches = [owner]
-    event_id = _string_or_none(event.get("id") or event.get("event_id"))
-    entitlements = event.get("entitlement_ids")
+    refund = kind == "REFUND_REVERSED" or (
+        kind == "CANCELLATION" and event.get("cancel_reason") == "CUSTOMER_SUPPORT"
+    )
     targets = [
         sub
         for sub in matches
         if sub.provider != "admin"
         and sub.status != "blocked"
         and not (event_id and sub.last_event_id == event_id)
-        and (
-            kind == "TRANSFER"
-            or not isinstance(entitlements, list)
-            or sub.entitlement_id in entitlements
-        )
+        and (kind == "TRANSFER" or _matches_entitlement(event, sub, refund=refund))
     ]
     if not targets:
         return (matches[0] if matches else None), False
 
+    # A refund can leave access in place. Only the current subscriber record
+    # tells us whether it was revoked or restored.
     changed = False
     for sub, snapshot in fetch_store_snapshots(
         db, targets, fetch_revenuecat_customer_info, webhook=True
     ):
         if snapshot is not None:
             sync_subscription_from_customer_payload(sub, snapshot)
-        elif kind == "TRANSFER":
-            raise HTTPException(503, "需要配置商店订阅查询以核对购买账号")
+        elif kind == "TRANSFER" or refund:
+            raise HTTPException(503, "需要配置商店订阅查询以核对购买权益")
         elif not _apply_dated_event(sub, event, kind):
             continue
         sub.last_event_id = event_id
@@ -382,7 +445,10 @@ def _apply_dated_event(sub: Subscription, event: dict[str, Any], kind: str) -> b
     )
     if expires is None:
         return False
-    product = _string_or_none(event.get("product_id") or event.get("product_identifier"))
+    raw_product = _field(event, "product_id", "product_identifier")
+    product = _string_or_none(raw_product)
+    if raw_product is not None and product is None:
+        return False
     if sub.product_id and product != sub.product_id and kind in REVENUECAT_BLOCKING_EVENTS:
         return False
     if kind == "BILLING_ISSUE":
@@ -454,6 +520,13 @@ def _extract_entitlement(
     return None
 
 
+def _store_expiry(value: object) -> datetime | None:
+    expiry = _parse_datetime(value)
+    if value is not None and expiry is None:
+        raise HTTPException(502, "无法确认商店会员的到期时间，请稍后重试")
+    return expiry
+
+
 def _parse_datetime(value: Any) -> datetime | None:
     if value is None:
         return None
@@ -476,8 +549,8 @@ def _parse_datetime(value: Any) -> datetime | None:
     return None
 
 
-def _string_or_none(value: Any) -> str | None:
-    if value is None:
+def _string_or_none(value: object) -> str | None:
+    if not isinstance(value, str) or "\x00" in value:
         return None
-    text = str(value).strip()
-    return text or None
+    text = value.strip()
+    return text if 0 < len(text) <= 200 else None

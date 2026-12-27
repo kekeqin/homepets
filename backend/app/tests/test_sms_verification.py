@@ -1,11 +1,19 @@
 import json
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from unittest.mock import patch
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.core.config import settings
+from app.main import app
 from app.services import sms_verification
-from app.services.sms_verification import AliyunSmsVerificationClient, MockSmsVerificationClient
+from app.services.sms_verification import (
+    AliyunSmsVerificationClient,
+    MockSmsVerificationClient,
+    SmsVerificationConfigurationError,
+)
 
 
 def test_mock_sms_verification_prints_and_accepts_generated_code(
@@ -50,6 +58,63 @@ def test_sms_client_factory_uses_mock_when_enabled(monkeypatch: pytest.MonkeyPat
     client = sms_verification.get_sms_verification_client()
 
     assert isinstance(client, MockSmsVerificationClient)
+
+
+@pytest.fixture
+def aliyun(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the provider adapter without relying on the developer's credentials."""
+    app.dependency_overrides.pop(sms_verification.get_sms_verification_client)
+    monkeypatch.setattr(settings, "DEBUG", False)
+    monkeypatch.setattr(settings, "SMS_VERIFICATION_MOCK_ENABLED", False)
+    monkeypatch.setattr(settings, "ALIBABA_CLOUD_ACCESS_KEY_ID", "test-id")
+    monkeypatch.setattr(settings, "ALIBABA_CLOUD_ACCESS_KEY_SECRET", "test-secret")
+    monkeypatch.setattr(settings, "ALIYUN_SMS_SIGN_NAME", "test")
+    monkeypatch.setattr(settings, "ALIYUN_SMS_TEMPLATE_CODE", "test-template")
+    monkeypatch.setattr(settings, "ALIYUN_SMS_ENDPOINT", "https://example.test/")
+
+
+@pytest.mark.usefixtures("aliyun")
+@pytest.mark.parametrize("missing", [None, "   "])
+def test_sms_unconfigured_returns_503_without_sending(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, missing: str | None
+) -> None:
+    monkeypatch.setattr(settings, "ALIBABA_CLOUD_ACCESS_KEY_ID", missing)
+    with patch.object(sms_verification, "urlopen") as send:
+        with pytest.raises(SmsVerificationConfigurationError):
+            AliyunSmsVerificationClient.from_settings(settings)
+        for route in ("sms-code", "login"):
+            response = client.post(
+                f"/api/auth/{route}", json={"phone": "13800000001", "code": "123456"}
+            )
+            assert response.status_code == 503
+            assert response.json() == {"detail": "短信服务尚未配置"}
+        send.assert_not_called()
+
+
+@pytest.mark.usefixtures("aliyun")
+def test_sms_provider_errors_do_not_consume_customer_retries(client: TestClient) -> None:
+    phone = {"phone": "13800000001"}
+    body = {**phone, "code": "123456"}
+    replies = [
+        TimeoutError(),
+        BytesIO(b'{"Code": "OK"}'),
+        BytesIO(b"not json"),
+        BytesIO(b"\xff"),
+        BytesIO(b"[]"),
+        BytesIO(b'{"Code": "OK"}'),
+        BytesIO(b'{"Code":"OK", "Model":{"VerifyResult":"FAIL"}}'),
+        BytesIO(b'{"Code":"OK", "Model":{"VerifyResult":"PASS"}}'),
+    ]
+    with patch.object(sms_verification, "urlopen", side_effect=replies) as provider:
+        assert client.post("/api/auth/sms-code", json=phone).status_code == 502
+        sent = client.post("/api/auth/sms-code", json=phone)
+        assert sent.status_code == 200 and "dev_code" not in sent.json()
+        assert client.post("/api/auth/sms-code", json=phone).status_code == 429
+        for _ in range(4):
+            assert client.post("/api/auth/login", json=body).status_code == 502
+        assert client.post("/api/auth/login", json=body).status_code == 401
+        assert client.post("/api/auth/login", json=body).status_code == 200
+        assert provider.call_count == len(replies)
 
 
 def test_aliyun_template_param_matches_supported_minute_variables() -> None:

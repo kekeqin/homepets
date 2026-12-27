@@ -8,7 +8,7 @@
 
 ## 构建与放量
 
-1. 在独立测试数据库部署同版本后端，启动时增量创建个人空间数据表。准备新个人账号、旧家庭购买者、同家庭成员和试用已过期家庭的测试数据，覆盖升级路径。
+1. 在独立测试库部署同版本后端，**先在后端设 `PERSONAL_TESTFLIGHT=true`，重启并核对，再创建测试账号**。在 `backend/` 运行 `uv run --frozen python -m app.core.release_check`，确认显示个人内测模式已开启，命令成功退出。用新测试账号在商店沙盒验证购买，用独立的旧家庭样例验证兼容性。正式后端保持该开关为 `false`。
 2. 在 Codemagic 建立变量组 `personal_testflight`，填写 `PERSONAL_BETA_API_URL` 和 `REVENUECAT_IOS_API_KEY`，配置签名与 App Store Connect 集成。测试后端配置 RevenueCat REST 凭据和 webhook 鉴权值。选择 `ios-personal-testflight` 手动启动，工作流检查测试地址、运行 Flutter 分析及测试、构建签名 IPA 并提交 TestFlight。[Codemagic 配置说明](https://docs.codemagic.io/yaml/yaml/)
 3. 先用测试账号验证真实短信和 Apple 登录、商店沙盒购买和恢复、旅程结束提醒、每日提醒及心情手记二次验证。老家庭试用过期后，应能给原来的宠物完成任务。
 4. 用专门的测试账号分别走一遍短信和 Apple 注销。确认个人进度消失、已登录的第二台设备失去访问权、同家庭独立账号仍可打开自己的手记。后端的 `APPLE_SIGN_IN_CLIENT_SECRET` 使用与 App 标识匹配的有效客户端密钥 JWT。检查 Apple 撤销成功，以及暂时无法撤销时客户端展示的手动操作提示。[Apple 账号删除与授权撤销说明](https://developer.apple.com/documentation/technotes/tn3194-handling-account-deletions-and-revoking-tokens-for-sign-in-with-apple)
@@ -16,6 +16,13 @@
 6. 需要暂缓新增领养时，在后端设置 `PERSONAL_ENROLLMENT_OPEN=false` 并重启服务。已领养的账号可继续使用，未领养的账号可以从「我的」进入家庭。
 7. Android 内测沿用相同的账号提醒开关。模拟器可先验证允许和拒绝通知、旅程归来、取消和重启恢复。Android 使用系统可合并调度的本地闹钟，归来提醒的实际送达时间可能稍晚。待 iOS 反馈后再安排 Android 真机内测。[Android 本地闹钟调度说明](https://developer.android.com/develop/background-work/services/alarms)
 8. 在测试数据库运行 [内测指标 SQL](../scripts/personal_beta_metrics.sql)，观察首次打卡、读故事、兑换和次日/七日回访。结合一周的真实用户反馈调整玩法参数，再启动 Android 内测。
+
+### 安装前检查
+
+- 在测试后端关闭 `DEBUG` 和 `SMS_VERIFICATION_MOCK_ENABLED`，配置独立的 `SECRET_KEY`、短信、Apple 及[商店凭据](revenuecat-configuration.md#后端配置)。Compose 部署需将设置传给 Compose 进程，在实际测试容器里运行 `python -m app.core.release_check`。本机通过仅代表本机配置符合要求。
+- 在 `app/` 执行 `flutter pub get` 后，使用与构建相同的环境变量运行 `dart tool/check_release.dart ios`。内测工作流传入 `PERSONAL_TESTFLIGHT=true`，需要独立的 `PERSONAL_BETA_API_URL` 和 iOS 公钥。请核对输出地址确实指向测试服务，且无需跳转。预检不会发短信、验证签名、连库或下单。
+- 内测购买账号由后端分配，以 `sandbox_` 开头。旧测试账号不会自动改号。若已有账号返回 409 或客户端提示购买账号与版本不匹配，确认开关后新建专用测试账号。不要改写正式购买记录。测试人员使用独立的沙盒商店账号。
+- 从旧版覆盖安装后需要重新登录。先验证面向不同后端的包不会沿用登录，再验证同一环境更新后仍能恢复会话。使用同一台手机换包时，额外检查系统通知、商店原生缓存和待重试打卡，避免相同数字账号编号造成混淆。
 
 ## 内测验收用例
 
@@ -35,6 +42,8 @@
 | 错过归来或积累多页手记 | 首页进入今天，旧故事从手记分页翻阅。打开后即标记已读，稍后仍可回应。收藏品可以重温出处，宠物仍能记起更早的回应。 |
 | 会员中途到期 | 到期前出发的主题旅行能读、回应、领取纪念品。已有衣物和家具可继续穿戴摆放，新的主题旅行和主题兑换需要有效权益。 |
 | 续费、宽限与购买转移 | 沙盒关闭续费后保留到期日，检查宽限和恢复状态。商店发生购买转移时，核对转出和转入账号。重复投递不会重复发放权益。[RevenueCat 权益同步说明](https://www.revenuecat.com/docs/integrations/webhooks) |
+| 支付后暂时断网 | 确认商店扣款后断开测试后端，再联网重试核验。商店应只有一笔订单。恢复购买同样只执行一次。切换账号后不应接收上一账号的结果。 |
+| 退款与退款撤销 | 在商店沙盒核对生效时间和当前权益。模拟查询中断，原权益应保留到原期限，通知重试后按最新结果更新。核对另一台设备、同家庭其他账号和免费打卡。 |
 | 共用设备和手记清理 | 个人主页可直接打开。心情手记需本人刚完成验证，切到后台或换账号后返回需要重新验证。依次验收删除单条、清空手记和单独删除个人空间。 |
 | 重访与房间的纪念品 | 用已有重复故事的测试账号先回应较晚的旅行，再补回较早一趟。检查两次星星结算、收藏数量、衣橱重温打开的日期和回应，再把纪念品摆进房间，首页伙伴应提起那段对话。 |
 | 两台设备的旧货架 | 在第一台试穿并查看将替换的物品。在第二台删除空间、重新领养并攒够相同物品的星星。回到第一台尝试兑换，用新伙伴核对余额、收藏和穿搭。 |

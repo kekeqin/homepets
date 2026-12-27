@@ -34,6 +34,8 @@ class _DelayedRemoval extends Fake implements SharedPreferences {
   @override
   Object? get(String key) => getString(key);
   @override
+  bool containsKey(String key) => values.containsKey(key);
+  @override
   Future<bool> setString(String key, String value) async {
     writes.add(key);
     values[key] = value;
@@ -112,6 +114,110 @@ void main() {
   });
 
   const wait = Duration(seconds: 2);
+  test('覆盖旧版后不再把来源不明的令牌或到期时间带到当前环境', () async {
+    SharedPreferences.setMockInitialValues({
+      'access_token': 'old-unscoped',
+      'access_token_expires_at': '2030-01-01T00:00:00Z',
+    });
+    final profile = api.dio.get('/api/auth/me');
+    final request = await wire.request(0).timeout(wait);
+    wire.reply(0, {});
+    await profile;
+    expect(request.headers['Authorization'], isNull);
+    expect(await api.getToken(), isNull);
+    expect(await api.getTokenExpiresAt(), isNull);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.containsKey('access_token'), isFalse);
+    expect(prefs.containsKey('access_token_expires_at'), isFalse);
+  });
+  ApiClient clientAt(String base) {
+    final client = ApiClient(bus, access, SharedPreferences.getInstance, base);
+    client.dio.httpClientAdapter = wire;
+    return client;
+  }
+
+  test('同一应用按服务地址隔离登录、续期和退出', () async {
+    final live = clientAt(ApiConstants.productionBaseUrl);
+    final beta = clientAt('https://Beta.invalid:443/my/app/');
+    await live.saveToken('live', expiresIn: const Duration(days: 2));
+    final liveExpiry = await live.getTokenExpiresAt();
+    expect(await beta.getToken(), isNull);
+    expect(await beta.getTokenExpiresAt(), isNull);
+    await beta.saveToken('beta', expiresIn: const Duration(hours: 1));
+    final reopened = clientAt('https://beta.invalid/my/app');
+    final refresh = AuthService(reopened).refreshAccessToken();
+    final request = await wire.request(0).timeout(wait);
+    expect(
+      request.uri.toString(),
+      'https://beta.invalid/my/app/api/auth/refresh',
+    );
+    expect(request.headers['Authorization'], 'Bearer beta');
+    expect(request.followRedirects, isFalse);
+    wire.reply(0, {'access_token': 'renewed', 'expires_in': 1800});
+    await refresh;
+    expect(await beta.getToken(), 'renewed');
+    for (final different in [
+      'http://beta.invalid/my/app',
+      'https://beta.invalid:444/my/app',
+      'https://beta.invalid/my/other',
+    ]) {
+      final client = clientAt(different);
+      expect(await client.getToken(), isNull);
+      expect(await client.getTokenExpiresAt(), isNull);
+    }
+    await beta.clearToken();
+    expect(await reopened.getToken(), isNull);
+    expect(await reopened.getTokenExpiresAt(), isNull);
+    expect(await live.getToken(), 'live');
+    expect(await live.getTokenExpiresAt(), liveExpiry);
+  });
+  test('拒绝非当前服务的地址，同一服务下的完整地址仍可用', () async {
+    const prefix = 'https://beta.invalid/test';
+    final client = clientAt(prefix);
+    await client.saveToken('local');
+    for (final outside in [
+      'https://outside.invalid/test/api/auth/me',
+      'http://beta.invalid/test/api/auth/me',
+      'https://beta.invalid:444/test/api/auth/me',
+      'https://beta.invalid/testing/api/auth/me',
+      '/../../api/auth/me',
+    ]) {
+      await expectLater(
+        client.dio.get(outside).timeout(wait),
+        throwsA(
+          isA<DioException>().having(
+            (e) => e.type,
+            'type',
+            DioExceptionType.cancel,
+          ),
+        ),
+      );
+    }
+    expect(wire.pending, isEmpty);
+    final profile = client.dio.get('$prefix/api/auth/me');
+    final request = await wire.request(0).timeout(wait);
+    expect(request.headers['Authorization'], 'Bearer local');
+    wire.reply(0, {});
+    await profile;
+    final signIn = client.dio.post('$prefix/api/auth/login?personal=true');
+    expect(
+      (await wire.request(1).timeout(wait)).headers['Authorization'],
+      isNull,
+    );
+    wire.reply(1, {});
+    await signIn;
+  });
+  test('运行中改写基础地址也不能把会话带到另一套服务', () async {
+    final client = clientAt('https://example.invalid');
+    await client.saveToken('initial');
+    client.dio.options.baseUrl = 'https://example.invalid/beta';
+    await expectLater(
+      client.dio.get('/api/auth/me').timeout(wait),
+      throwsA(isA<DioException>()),
+    );
+    expect(wire.pending, isEmpty);
+    expect(await client.getToken(), 'initial');
+  });
   const limit = Duration(milliseconds: 50);
   final storageTimeout = throwsA(
     isA<TimeoutException>()
@@ -323,14 +429,19 @@ void main() {
   });
 
   test('API 地址带路径前缀时，普通登录也能直接换掉损坏的凭据', () async {
-    api.dio.options.baseUrl = 'https://example.invalid/prefix';
-    SharedPreferences.setMockInitialValues({ApiConstants.tokenKey: 42});
-    final login = auth.login(phone: '13800000001', code: '123456');
+    const prefix = 'https://example.invalid/prefix';
+    final client = clientAt(prefix);
+    SharedPreferences.setMockInitialValues({
+      ApiConstants.tokenKeyFor(Uri.parse(prefix)): 42,
+    });
+    final login = AuthService(
+      client,
+    ).login(phone: '13800000001', code: '123456');
     final request = await wire.request(0).timeout(wait);
     expect(request.headers['Authorization'], isNull);
     wire.reply(0, {'access_token': 'new'});
     await login;
-    expect(await api.getToken(), 'new');
+    expect(await client.getToken(), 'new');
   });
 
   test('仅过期时间缓存格式异常时沿用令牌自带的过期时间', () async {

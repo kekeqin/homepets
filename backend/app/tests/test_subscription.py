@@ -1,9 +1,14 @@
+import json
 from datetime import UTC, datetime, timedelta
+from http.client import IncompleteRead
+from io import BytesIO
+from unittest.mock import call, patch
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, col, select
 
+from app.core.config import settings
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.services.subscription_service import as_utc
@@ -57,6 +62,76 @@ def test_sms_login_auto_register_creates_family_trial(client: TestClient, db: Se
     trial_started_at = as_utc(subscription.trial_started_at)
     assert before <= trial_started_at <= after
     assert subscription.trial_ends_at == subscription.trial_started_at + timedelta(days=7)
+
+
+@pytest.mark.parametrize("personal", [True, False])
+def test_testflight_accounts_have_separate_stable_store_ids(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, personal: bool
+) -> None:
+    monkeypatch.setattr(settings, "PERSONAL_TESTFLIGHT", True)
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    path = "/api/auth/login?personal=true" if personal else "/api/auth/login"
+    response = client.post(path, json={"phone": "13800000001", "code": "123456"})
+    headers = _auth_header(response.json()["access_token"])
+    identity = client.get("/api/auth/me", headers=headers).json()["purchase_identity"]
+    assert identity.startswith("sandbox_")
+    assert identity == _subscription(db).revenuecat_app_user_id
+    status = client.get("/api/subscription/status", headers=headers).json()
+    assert status["revenuecat_app_user_id"] == identity
+    with patch("app.services.subscription_service.fetch_revenuecat_customer_info") as store:
+        event = {
+            "app_user_id": "family_1",
+            "aliases": [identity],
+            "environment": "PRODUCTION",
+            "type": "RENEWAL",
+            "id": "other-store",
+        }
+        mixed_transfer = {
+            "type": "TRANSFER",
+            "transferred_from": ["user_1"],
+            "transferred_to": [identity],
+        }
+        for mixed in (event, {**event, "environment": "SANDBOX"}, mixed_transfer):
+            result = client.post(
+                "/api/revenuecat/webhook", headers={"Authorization": "test"}, json={"event": mixed}
+            )
+            assert result.status_code == 200
+            assert not result.json()["processed"]
+        store.assert_not_called()
+
+
+def test_testflight_database_does_not_contact_store_with_unscoped_legacy_id(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _auth_header(_login(client))
+    legacy = _subscription(db).revenuecat_app_user_id
+    monkeypatch.setattr(settings, "PERSONAL_TESTFLIGHT", True)
+    with patch("app.api.subscription.fetch_revenuecat_customer_info") as store:
+        assert client.post("/api/subscription/sync", headers=headers).status_code == 409
+        store.assert_not_called()
+    assert client.get("/api/auth/me", headers=headers).json()["purchase_identity"] == legacy
+    assert client.get("/api/subscription/status", headers=headers).json()["access_allowed"]
+
+
+def test_live_account_ignores_testflight_alias(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    alias = _subscription(db).revenuecat_app_user_id
+    event = {
+        "app_user_id": "sandbox_fixture",
+        "aliases": [alias],
+        "type": "RENEWAL",
+        "id": "testflight",
+    }
+    with patch("app.services.subscription_service.fetch_revenuecat_customer_info") as store:
+        result = client.post(
+            "/api/revenuecat/webhook", headers={"Authorization": "test"}, json={"event": event}
+        )
+        assert result.status_code == 200
+        assert not result.json()["processed"]
+        store.assert_not_called()
 
 
 def test_subscription_status_returns_trial_active(client: TestClient, db: Session) -> None:
@@ -205,10 +280,12 @@ def test_revenuecat_webhook_requires_configured_auth(client: TestClient, db: Ses
     assert response.status_code == 503
 
 
+@pytest.mark.parametrize("use_legacy_fields", [False, True])
 def test_revenuecat_webhook_updates_and_deduplicates(
     client: TestClient,
     db: Session,
     monkeypatch: pytest.MonkeyPatch,
+    use_legacy_fields: bool,
 ) -> None:
     monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "secret")
     _create_admin(db)
@@ -225,6 +302,10 @@ def test_revenuecat_webhook_updates_and_deduplicates(
             "will_renew": True,
         }
     }
+    if use_legacy_fields:
+        payload["event"].update(
+            id=None, event_id="evt_1", product_id=None, product_identifier="pickstarpet_monthly"
+        )
     first = client.post(
         "/api/revenuecat/webhook",
         json=payload,
@@ -316,10 +397,208 @@ def test_subscription_sync_rejects_unverified_client_entitlement(
     )
 
     assert response.status_code == 200
+    assert response.json()["synced"] is False
     data = response.json()["subscription"]
     assert data["is_premium_active"] is False
     assert data["product_id"] is None
     assert data["subscription_expires_at"] is None
+
+
+def test_purchase_restore_refund_and_reversal_use_current_store_access(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _auth_header(_login(client))
+    customer = _subscription(db).revenuecat_app_user_id
+    monkeypatch.setattr(settings, "REVENUECAT_SECRET_API_KEY", "test-only")
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    now = datetime.now(UTC)
+    expiry = (now + timedelta(days=20)).isoformat()
+    premium = {"product_identifier": "monthly", "expires_date": expiry}
+    entitlements = {"premium": premium}
+    plan: dict[str, str] = {}
+    subscriber = {"entitlements": entitlements, "subscriptions": {"monthly": plan}}
+
+    def notify(kind: str, event_id: str, **fields: object) -> bool:
+        event = {"id": event_id, "app_user_id": customer, "type": kind, **fields}
+        response = client.post(
+            "/api/revenuecat/webhook", json={"event": event}, headers={"Authorization": "test"}
+        )
+        response.raise_for_status()
+        return bool(response.json()["processed"])
+
+    def active() -> bool:
+        return bool(
+            client.get("/api/subscription/status", headers=headers).json()["is_premium_active"]
+        )
+
+    with patch("urllib.request.urlopen") as store:
+
+        def snapshot(*args: object, **kwargs: object) -> BytesIO:
+            return BytesIO(json.dumps({"subscriber": subscriber}).encode())
+
+        store.side_effect = snapshot
+        assert notify("INITIAL_PURCHASE", "purchase") and active()
+        assert not notify("INITIAL_PURCHASE", "purchase")
+        store.assert_called_once()
+        request = store.call_args.args[0]
+        assert request.full_url == f"https://api.revenuecat.com/v1/subscribers/{customer}"
+        assert request.get_header("Authorization") == "Bearer test-only"
+        assert store.call_args.kwargs["timeout"] > 0
+
+        plan["unsubscribe_detected_at"] = now.isoformat()
+        assert notify("CANCELLATION", "cancel", cancel_reason="UNSUBSCRIBE")
+        restored = client.post("/api/subscription/sync", headers=headers).json()
+        assert restored["synced"] and restored["subscription"]["is_premium_active"]
+        assert not restored["subscription"]["will_renew"]
+        assert datetime.fromisoformat(restored["subscription"]["subscription_expires_at"]) == (
+            datetime.fromisoformat(expiry)
+        )
+
+        # Some refunds do not revoke access. The subscriber snapshot decides.
+        assert notify("CANCELLATION", "partial", cancel_reason="CUSTOMER_SUPPORT") and active()
+        entitlements.clear()
+        assert notify(
+            "CANCELLATION", "refund", cancel_reason="CUSTOMER_SUPPORT", entitlement_ids=["premium"]
+        )
+        assert not active()
+        entitlements["premium"] = premium
+        assert notify("REFUND_REVERSED", "reversed") and active()
+        assert not notify("REFUND_REVERSED", "reversed")
+        assert store.call_count == 6
+
+
+@pytest.mark.parametrize("kind", ["CANCELLATION", "REFUND_REVERSED"])
+def test_refund_notification_requires_a_store_lookup(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    sub = _subscription(db)
+    event = {
+        "type": kind,
+        "id": "pending",
+        "app_user_id": sub.revenuecat_app_user_id,
+        "expires_at": (datetime.now(UTC) + timedelta(days=7)).isoformat(),
+    }
+    if kind == "CANCELLATION":
+        event["cancel_reason"] = "CUSTOMER_SUPPORT"
+    result = client.post(
+        "/api/revenuecat/webhook", json={"event": event}, headers={"Authorization": "test"}
+    )
+    assert result.status_code == 503
+    db.refresh(sub)
+    assert sub.status == "trial_active" and sub.last_event_id is None
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [{"entitlement_ids": None}, {"entitlement_ids": []}, {"entitlement_id": None}],
+)
+def test_unmapped_refunds_retry_and_recheck_the_known_purchase(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, mapping: dict[str, object]
+) -> None:
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    sub = _subscription(db)
+    sub.status = "subscribed_active"
+    sub.product_id = "monthly"
+    db.commit()
+    customer = sub.revenuecat_app_user_id
+    event = {
+        "app_user_id": customer,
+        "product_id": "monthly",
+        "type": "CANCELLATION",
+        "cancel_reason": "CUSTOMER_SUPPORT",
+        "id": "refund",
+        **mapping,
+    }
+
+    def notify(expected_status: int = 200) -> bool:
+        response = client.post(
+            "/api/revenuecat/webhook", headers={"Authorization": "test"}, json={"event": event}
+        )
+        assert response.status_code == expected_status
+        db.refresh(sub)
+        return bool(response.json().get("processed"))
+
+    premium = {"product_identifier": "monthly", "expires_date": None}
+    with patch("app.services.subscription_service.fetch_revenuecat_customer_info") as store:
+        store.side_effect = [None, {"entitlements": {}}, {"entitlements": {"premium": premium}}]
+        assert not notify(503)
+        assert sub.status == "subscribed_active" and sub.last_event_id is None
+        assert notify() and not notify()
+        assert sub.status == "subscription_expired" and sub.last_event_id == "refund"
+        event.update(type="REFUND_REVERSED", id="reversal")
+        assert notify() and not notify()
+        assert sub.status == "subscribed_active" and sub.last_event_id == "reversal"
+        assert store.call_args_list == [call(customer)] * 3
+
+
+def test_unmapped_refunds_require_same_owner_and_product_without_conflicting_mapping(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    sub = _subscription(db)
+    sub.product_id = "monthly"
+    db.commit()
+    event = {
+        "app_user_id": sub.revenuecat_app_user_id,
+        "product_id": "monthly",
+        "type": "CANCELLATION",
+        "cancel_reason": "CUSTOMER_SUPPORT",
+        "id": "other",
+        "entitlement_ids": None,
+    }
+    cases: list[dict[str, object]] = [
+        {"app_user_id": "other", "aliases": [sub.revenuecat_app_user_id]},
+        {"product_id": None},
+        {"product_id": "annual"},
+        {"entitlement_ids": ["other"]},
+        {"entitlement_ids": ["premium", 7]},
+        {"entitlement_ids": "premium"},
+        {"entitlement_id": "other"},
+        {"cancel_reason": "UNSUBSCRIBE"},
+        {"type": "RENEWAL"},
+    ]
+    with patch("app.services.subscription_service.fetch_revenuecat_customer_info") as store:
+        for fields in cases:
+            response = client.post(
+                "/api/revenuecat/webhook",
+                headers={"Authorization": "test"},
+                json={"event": {**event, **fields}},
+            )
+            assert response.json()["processed"] is False
+        store.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), IncompleteRead(b"part"), b"\xff", b"{", b"[]"],
+    ids=["timeout", "truncated", "encoding", "json", "shape"],
+)
+def test_store_failure_does_not_revoke_or_consume_the_notification(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, error: Exception | bytes
+) -> None:
+    headers = _auth_header(_login(client))
+    sub = _subscription(db)
+    sub.status = "subscribed_active"
+    db.commit()
+    monkeypatch.setattr(settings, "REVENUECAT_SECRET_API_KEY", "test-only")
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    event = {"app_user_id": sub.revenuecat_app_user_id, "type": "EXPIRATION", "id": "retry"}
+    with patch("urllib.request.urlopen") as store:
+        store.side_effect = [
+            BytesIO(error) if isinstance(error, bytes) else error for _ in range(2)
+        ]
+        response = client.post("/api/subscription/sync", headers=headers)
+        assert response.status_code == 502
+        failed = client.post(
+            "/api/revenuecat/webhook", json={"event": event}, headers={"Authorization": "test"}
+        )
+        assert failed.status_code == 502
+    db.refresh(sub)
+    assert sub.status == "subscribed_active" and sub.last_event_id is None
 
 
 def test_subscription_sync_preserves_verified_expiration(
@@ -427,6 +706,20 @@ def test_only_legacy_purchaser_receives_personal_membership(
     assert member["revenuecat_app_user_id"] != legacy.revenuecat_app_user_id
     assert client.get("/api/subscription/status", headers=headers).json()["is_premium_active"]
 
+    # Restoring on a shared device must check the purchaser before querying the store.
+    identities = (legacy.revenuecat_app_user_id, member["revenuecat_app_user_id"])
+    with patch("app.api.subscription.fetch_revenuecat_customer_info", return_value=None) as store:
+        path = "/api/subscription/sync"
+        wrong = client.post(
+            path, headers=member_headers, json={"revenuecat_app_user_id": identities[0]}
+        )
+        assert wrong.status_code == 409
+        store.assert_not_called()
+        for auth, identity in zip((headers, member_headers), identities, strict=True):
+            response = client.post(path, headers=auth, json={"revenuecat_app_user_id": identity})
+            assert response.status_code == 200
+            store.assert_called_with(identity)
+
 
 def test_webhook_ignores_unrelated_and_incomplete_events(
     client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
@@ -439,6 +732,9 @@ def test_webhook_ignores_unrelated_and_incomplete_events(
         {"type": "TEST"},
         {"type": "RENEWAL"},
         {"type": "RENEWAL", "entitlement_ids": ["another"], "expiration_at_ms": 1999999999000},
+        {"type": "RENEWAL", "product_id": [], "expiration_at_ms": 1999999999000},
+        {"type": "RENEWAL", "id": "malformed\x00", "expiration_at_ms": 1999999999000},
+        {"type": "RENEWAL", "original_app_user_id": "a" * 151, "expiration_at_ms": 1999999999000},
     ]
     for fields in events:
         result = client.post(
@@ -449,6 +745,50 @@ def test_webhook_ignores_unrelated_and_incomplete_events(
         assert result.json()["processed"] is False
     db.refresh(sub)
     assert sub.status == "trial_active" and sub.last_event_id is None
+
+
+@pytest.mark.parametrize(
+    ("mapping", "grants"),
+    [
+        ({}, True),
+        ({"entitlement_id": "premium"}, True),
+        ({"entitlement_id": "other"}, False),
+        ({"entitlement_id": None}, False),
+        ({"entitlement_ids": None}, False),
+        ({"entitlement_ids": None, "entitlement_id": "premium"}, False),
+        ({"entitlement_ids": "premium"}, False),
+        ({"entitlement_ids": ["premium", 7]}, False),
+        ({"entitlement_ids": [], "entitlement_id": "premium"}, False),
+        ({"entitlement_ids": ["other", "premium"], "entitlement_id": "other"}, True),
+    ],
+)
+def test_webhook_only_grants_the_mapped_entitlement(
+    client: TestClient,
+    db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: dict[str, object],
+    grants: bool,
+) -> None:
+    monkeypatch.setattr(settings, "REVENUECAT_WEBHOOK_AUTH", "test")
+    headers = _auth_header(_login(client))
+    sub = _subscription(db)
+    event = {
+        "type": "INITIAL_PURCHASE",
+        "id": "purchase",
+        "app_user_id": sub.revenuecat_app_user_id,
+        "expires_at": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+        **mapping,
+    }
+    response = client.post(
+        "/api/revenuecat/webhook", headers={"Authorization": "test"}, json={"event": event}
+    )
+    assert response.json()["processed"] is grants
+    assert (
+        client.get("/api/subscription/status", headers=headers).json()["is_premium_active"]
+        is grants
+    )
+    db.refresh(sub)
+    assert sub.last_event_id == ("purchase" if grants else None)
 
 
 def test_store_grace_cancellation_and_malformed_expiry(client: TestClient, db: Session) -> None:
@@ -486,6 +826,33 @@ def test_store_grace_cancellation_and_malformed_expiry(client: TestClient, db: S
     assert sub.expires_at == grace
 
 
+def test_grace_period_on_store_entitlement_applies_without_a_matching_plan(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _auth_header(_login(client))
+    grace = datetime.now(UTC) + timedelta(days=1)
+    premium = {
+        "product_identifier": "monthly",
+        "expires_date": (grace - timedelta(days=2)).isoformat(),
+        "grace_period_expires_date": grace.isoformat(),
+    }
+    monkeypatch.setattr(
+        "app.api.subscription.fetch_revenuecat_customer_info",
+        lambda _: {"subscriber": {"entitlements": {"premium": premium}}},
+    )
+    response = client.post("/api/subscription/sync", headers=headers)
+    response.raise_for_status()
+    status = response.json()["subscription"]
+    assert status["status"] == "subscription_grace_period"
+    assert datetime.fromisoformat(status["subscription_expires_at"]) == grace
+    assert status["is_premium_active"]
+
+    premium["grace_period_expires_date"] = "invalid"
+    assert client.post("/api/subscription/sync", headers=headers).status_code == 502
+    recorded = _subscription(db).expires_at
+    assert recorded is not None and as_utc(recorded) == grace
+
+
 def test_purchase_transfer_reconciles_both_accounts_atomically(
     client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -517,6 +884,7 @@ def test_purchase_transfer_reconciles_both_accounts_atomically(
         "event": {
             "type": "TRANSFER",
             "id": "transfer-1",
+            "entitlement_ids": None,
             "transferred_from": [sender_id],
             "transferred_to": [recipient_id],
         }
@@ -602,7 +970,18 @@ def test_first_membership_lookup_keeps_family_purchase_created_by_parallel_login
     assert len(db.exec(select(Subscription)).all()) == 1
 
 
-@pytest.mark.parametrize("store_data", [{"premium": None}, {"active": []}, {"active": None}])
+@pytest.mark.parametrize(
+    "store_data",
+    [
+        {"premium": None},
+        {"active": []},
+        {"active": None},
+        *[
+            {"premium": {"product_identifier": value, "expires_date": None}}
+            for value in (["monthly"], "a\x00b", "a" * 201)
+        ],
+    ],
+)
 def test_malformed_store_entitlement_preserves_active_membership_until_verified(
     client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, store_data: dict[str, object]
 ) -> None:
