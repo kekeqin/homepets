@@ -3,6 +3,18 @@ from fastapi.testclient import TestClient
 from app.tests.test_personal import login
 
 
+def test_explicit_coat_conflict_does_not_report_success_for_the_wrong_pet(
+    client: TestClient,
+) -> None:
+    headers = login(client)
+    url = "/api/personal/adopt"
+    for data in ({"coat": "cream"}, {"coat": "cream"}, {}):
+        client.post(url, headers=headers, json={"name": "团团", **data}).raise_for_status()
+    mismatch = client.post(url, headers=headers, json={"name": "团团", "coat": "peach"})
+    assert mismatch.status_code == 409
+    assert client.get("/api/personal", headers=headers).json()["coat"] == "cream"
+
+
 def test_retrying_goal_creation_keeps_one_occurrence_and_stays_in_its_space(
     client: TestClient,
 ) -> None:

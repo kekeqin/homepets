@@ -247,6 +247,16 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
     expect(title, findsNothing);
+    game.openTaskPanel();
+    await _waitUntil(tester, () => title.evaluate().isNotEmpty);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(title, findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+    expect(title, findsNothing);
+    expect(find.byType(HomeSceneScreen), findsOneWidget);
     expect(api.taskReads, 1);
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 2));

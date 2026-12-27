@@ -71,6 +71,30 @@ class PersonalService {
     Json? data,
     String? day,
   }) => _post(path, data, options(null, day, null, companionId));
+
+  Future<Json> readInSpace(
+    String companionId,
+    String path, {
+    required String day,
+    Json? query,
+  }) async => (await dio.get<Json>(
+    '/api/personal$path',
+    queryParameters: query,
+    options: options(null, day, null, companionId),
+  )).data!;
+
+  Future<Json> putInSpace(
+    String companionId,
+    String path, {
+    required String day,
+    required Json data,
+  }) async =>
+      (await dio.put<Json>(
+        '/api/personal$path',
+        data: data,
+        options: options(null, day, null, companionId),
+      )).data ??
+      {};
   Future<void> renameCompanion(
     String companionId,
     String previous,

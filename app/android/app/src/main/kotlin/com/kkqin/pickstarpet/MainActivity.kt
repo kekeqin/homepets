@@ -12,6 +12,18 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pickstarpet/companion_widget")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "update" -> CompanionWidgetProvider.sync(
+                        this, call.argument<String>("coat"), call.argument<String>("state"),
+                        call.argument<Number>("returnsAtMillis")?.toLong()
+                    )
+                    "clear" -> CompanionWidgetProvider.sync(this, null, null)
+                    else -> return@setMethodCallHandler result.notImplemented()
+                }
+                result.success(null)
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "pickstarpet/reminders")
             .setMethodCallHandler { call, result ->
                 val id = call.argument<String>("id").orEmpty()
@@ -24,6 +36,7 @@ class MainActivity : FlutterActivity() {
                         val minute = call.argument<Int>("minute")
                         val value = when {
                             id.matches(Regex("arrival_[0-9]+")) && arrival != null -> arrival
+                            id.matches(Regex("goal_[0-9]+_[0-9]+")) && arrival != null -> arrival
                             id.matches(Regex("daily_[0-9]+")) && hour != null && hour in 0..23 &&
                                 minute != null && minute in 0..59 -> (hour * 60 + minute).toLong()
                             else -> null

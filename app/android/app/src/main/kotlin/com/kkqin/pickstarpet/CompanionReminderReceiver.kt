@@ -27,6 +27,7 @@ class CompanionReminderReceiver : BroadcastReceiver() {
         val id = intent.data?.lastPathSegment ?: return
         val value = prefs.getLong(id, -1L)
         if (value < 0 || value != intent.getLongExtra("value", -1L)) return
+        if (id.startsWith("arrival_")) CompanionWidgetProvider.refresh(context)
         if (!enabled(context)) {
             cancel(context, id)
             return
@@ -44,7 +45,11 @@ class CompanionReminderReceiver : BroadcastReceiver() {
             else Notification.Builder(context)
         context.getSystemService(NotificationManager::class.java).notify(id, 1, notification
             .setSmallIcon(R.drawable.ic_companion_notification).setContentTitle("拾星小宠")
-            .setContentText(if (daily) "今天有什么想为自己做的小事？" else "伙伴回来啦，带回了一段旅行故事。")
+            .setContentText(when {
+                daily -> "今天有什么想为自己做的小事？"
+                id.startsWith("goal_") -> "有一件小事等着你，方便时来看看吧。"
+                else -> "伙伴回来啦，带回了一段旅行故事。"
+            })
             .setAutoCancel(true).setContentIntent(open).build())
     }
 

@@ -4,7 +4,8 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import Date, Integer, and_, bindparam, delete, func, or_
+from sqlalchemy import Date, Integer, and_, bindparam, delete, func
+from sqlalchemy import select as sa_select
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
@@ -12,12 +13,17 @@ from app.core.database import commit_snapshot
 from app.models.identity_sequence import reserve_existing_ids
 from app.models.personal import (
     DISCOVERY_ROWS,
+    CareEvent,
     CheckIn,
     Companion,
     DailyGoal,
+    EnergyDay,
+    GoalPlan,
+    GoalProgress,
     Journey,
     MoodEntry,
     MoodSubmission,
+    PersonalProgress,
     PersonalVisit,
     PetDay,
     Possession,
@@ -25,6 +31,7 @@ from app.models.personal import (
 )
 from app.models.user import User
 from app.services import personal_catalog as catalog
+from app.services import personal_progress as progress
 from app.services.subscription_service import as_utc, calculate_status, ensure_subscription_for_user
 
 
@@ -46,66 +53,8 @@ def premium(db: Session, user: User) -> bool:
     }
 
 
-def _scheduled(goal: DailyGoal, day: date, checked_yesterday: bool) -> bool:
-    # Older clients could postpone an occurrence another device had already finished.
-    deferred = goal.deferred_until == day and not checked_yesterday
-    return (
-        not goal.paused
-        and not goal.finished
-        and goal.start_day <= day
-        and goal.skipped_day != day
-        and (deferred or not goal.weekdays or str(day.isoweekday()) in goal.weekdays)
-    )
-
-
-def scheduled_today(db: Session, goal: DailyGoal, day: date) -> bool:
-    """Check one owned goal without loading other goals' check-ins."""
-    checked_yesterday = (
-        goal.deferred_until == day
-        and db.get(CheckIn, (goal.id, day - timedelta(days=1))) is not None
-    )
-    return _scheduled(goal, day, checked_yesterday)
-
-
-# Reuse immutable statements on every home refresh. Only bound values vary by request.
 _UID = bindparam("uid", type_=Integer)
 _DAY = bindparam("day", type_=Date)
-_PREVIOUS = aliased(CheckIn)
-_GOALS = (
-    select(DailyGoal, CheckIn.goal_id, _PREVIOUS.goal_id, Companion.experience)
-    .join_from(DailyGoal, Companion)
-    .outerjoin(CheckIn, and_(col(CheckIn.goal_id) == col(DailyGoal.id), col(CheckIn.day) == _DAY))
-    .outerjoin(
-        _PREVIOUS,
-        and_(
-            col(DailyGoal.deferred_until) == _DAY,
-            col(_PREVIOUS.goal_id) == col(DailyGoal.id),
-            col(_PREVIOUS.day) == bindparam("yesterday", type_=Date),
-        ),
-    )
-    .where(
-        col(DailyGoal.user_id) == _UID,
-        or_(col(DailyGoal.finished).is_(False), col(CheckIn.goal_id).is_not(None)),
-    )
-    .order_by(col(DailyGoal.id))
-)
-
-
-def _goal_views(db: Session, pet: Companion, day: date) -> tuple[list[dict[str, Any]], int]:
-    """Read experience and goals from the same snapshot in case another device just checked in."""
-    params = {"uid": pet.user_id, "day": day, "yesterday": day - timedelta(days=1)}
-    rows = db.exec(_GOALS, params=params).all()
-    goals = [
-        {
-            **goal.model_dump(),
-            "done": today is not None,
-            "visible": today is not None or _scheduled(goal, day, yesterday is not None),
-        }
-        for goal, today, yesterday, _ in rows
-    ]
-    return goals, rows[0][3] if rows else pet.experience
-
-
 _STAR_TOTAL = select(func.coalesce(func.sum(StarEntry.amount), 0)).where(
     col(StarEntry.user_id) == _UID
 )
@@ -179,8 +128,9 @@ _LATEST_ANSWER = (
     .scalar_subquery()
 )
 _SUMMARY = (
-    select(Companion, PetDay.gentle, Journey)
+    select(Companion, PetDay.gentle, Journey, PersonalProgress)
     .select_from(Companion)
+    .outerjoin(PersonalProgress, col(PersonalProgress.user_id) == col(Companion.user_id))
     .outerjoin(PetDay, and_(col(PetDay.user_id) == col(Companion.user_id), col(PetDay.day) == _DAY))
     .outerjoin(Journey, col(Journey.id) == _LATEST_ANSWER)
     .where(col(Companion.user_id) == _UID)
@@ -213,10 +163,19 @@ def home(db: Session, user: User, day: date, journey_limit: int | None = None) -
     summary = db.exec(_SUMMARY, params={"uid": uid, "day": day}).one_or_none()
     if summary is None:
         return {"adopted": False, "starter_goals": catalog.TEMPLATES[:3]}
-    pet, gentle, memory = summary
-    goals, experience = _goal_views(db, pet, day)
+    pet, gentle, memory, row = summary
+    row = row or progress.profile(db, uid, save=False)
+    goals, experience = progress.goal_views(db, pet, day, paused=row.paused)
     page = journey_page(db, uid, limit=journey_limit)
-    discoveries = db.exec(_DISCOVERIES, params={"uid": uid}).all()
+    discoveries = db.exec(_DISCOVERIES.order_by(_AWARDS.c.id.desc()), params={"uid": uid}).all()
+    traits: dict[str, int] = {}
+    preferences = []
+    for discovery in discoveries:
+        assert discovery.answer is not None
+        story = catalog.STORIES[discovery.story]
+        trait = catalog.STORY_TRAITS[discovery.story][discovery.answer]
+        traits[trait] = traits.get(trait, 0) + 1
+        preferences.append(f"{story.title} · {story.answers[discovery.answer]}")
     wardrobe = db.exec(_WARDROBE, params={"uid": uid}).all()
     if not wardrobe:
         return {"adopted": False}
@@ -231,6 +190,12 @@ def home(db: Session, user: User, day: date, journey_limit: int | None = None) -
         "companion_id": pet.companion_id,
         "adopted_on": pet.adopted_on,
         "name": pet.name,
+        "coat": row.coat,
+        "paused": row.paused,
+        "visit_streak": progress.streak(row, day),
+        "traits": traits,
+        "preferences": preferences,
+        "egg": progress.egg(row),
         "experience": experience,
         "day": day,
         "stars": wardrobe[0][1],
@@ -271,8 +236,8 @@ def _departure_conditions(
         .subquery()
     )
     start = place * 14
-    last_return, gentle, energy, visits = db.exec(
-        select(
+    last_return, gentle, energy, visits, paused = db.execute(
+        sa_select(
             select(func.max(Journey.returns_at)).where(Journey.user_id == uid).scalar_subquery(),
             select(PetDay.gentle).where(PetDay.user_id == uid, PetDay.day == day).scalar_subquery(),
             select(func.count()).select_from(checkins).scalar_subquery(),
@@ -280,8 +245,13 @@ def _departure_conditions(
             .select_from(Journey)
             .where(Journey.user_id == uid, Journey.story >= start, Journey.story < start + 14)
             .scalar_subquery(),
+            select(PersonalProgress.paused)
+            .where(PersonalProgress.user_id == uid)
+            .scalar_subquery(),
         )
     ).one()
+    if paused:
+        raise HTTPException(409, "恢复日常后再一起出发")
     if last_return is not None and as_utc(last_return) > now:
         raise HTTPException(409, "伙伴还在路上")
     first = last_return is None
@@ -311,6 +281,13 @@ def start_trip(db: Session, user: User, day: date, place: int) -> Journey:
         story=story,
         returns_at=now + timedelta(minutes=0 if first else catalog.TRAVEL_MINUTES),
         stars=catalog.GENTLE_STARS if gentle else catalog.NORMAL_STARS,
+    )
+    progress.settle(
+        db,
+        uid,
+        day,
+        day,
+        needed=catalog.GENTLE_GOALS if first or gentle else catalog.NORMAL_GOALS,
     )
     return commit_snapshot(db, trip)
 
@@ -345,11 +322,18 @@ def read_story(
 
 def erase_space_rows(db: Session, uid: int) -> None:
     """Remove one personal space inside the caller's transaction."""
+    from app.services.personal_social import erase_social
+
+    erase_social(db, uid)
     for table in ("dailygoal", "journey", "moodentry"):
         reserve_existing_ids(db.connection(), table)
     goal_ids = select(DailyGoal.id).where(DailyGoal.user_id == uid)
-    db.execute(delete(CheckIn).where(col(CheckIn.goal_id).in_(goal_ids)))
+    for record in (CheckIn, GoalProgress, GoalPlan):
+        db.execute(delete(record).where(col(record.goal_id).in_(goal_ids)))
     for model in (
+        PersonalProgress,
+        CareEvent,
+        EnergyDay,
         DailyGoal,
         PersonalVisit,
         PetDay,

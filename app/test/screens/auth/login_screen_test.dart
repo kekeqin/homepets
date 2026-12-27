@@ -9,10 +9,87 @@ import 'package:pickstarpet/core/auth_session_bus.dart';
 import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/screens/auth/login_screen.dart';
+import 'package:pickstarpet/screens/personal/pig_choice.dart';
+import 'package:pickstarpet/screens/personal/piglet.dart';
 import 'package:pickstarpet/services/apple_sign_in_service.dart';
 import 'package:pickstarpet/services/auth_service.dart';
 
 void main() {
+  testWidgets('先遇见小猪，再选颜色并验证，返回时保留预览', (tester) async {
+    final auth = _FakeAuthService();
+    _setPhoneViewport(tester);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [authServiceProvider.overrideWithValue(auth)],
+        child: const MaterialApp(home: LoginScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(TextFormField), findsNothing);
+    expect(tester.widget<Piglet>(find.byType(Piglet)).coat, 'rose');
+    expect(find.text('用户协议'), findsOneWidget);
+    expect(find.text('隐私政策'), findsOneWidget);
+    await tester.tap(find.text('认识我的小猪'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('蜜桃橘'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Piglet>(find.byType(Piglet)).coat, 'peach');
+    await tester.tap(find.text('选蜜桃橘，继续'));
+    await tester.pumpAndSettle();
+    expect(auth.loginCalls, 0);
+    await tester.tap(find.byKey(LoginScreen.submitButtonKey));
+    await tester.pumpAndSettle();
+    expect(find.text('请输入有效手机号'), findsOneWidget);
+    final scope = ProviderScope.containerOf(
+      tester.element(find.byType(LoginScreen)),
+    );
+    auth.loginError = Exception('invalid credential');
+    await tester.enterText(find.byType(TextFormField).first, '13800000001');
+    await tester.enterText(find.byType(TextFormField).last, '123456');
+    await tester.tap(find.byKey(LoginScreen.submitButtonKey));
+    await tester.pumpAndSettle();
+    expect(auth.loginCalls, 1);
+    expect(find.text('登录失败，请稍后重试'), findsOneWidget);
+    expect(scope.read(pigChoiceProvider), 'peach');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('选蜜桃橘，继续'), findsOneWidget);
+    expect(scope.read(pigChoiceProvider), isNull);
+    await tester.tap(find.text('我已有小猪'));
+    await tester.pumpAndSettle();
+    expect(scope.read(pigChoiceProvider), isNull);
+    expect(tester.widget<Piglet>(find.byType(Piglet)).coat, 'rose');
+    expect(find.text('13800000001'), findsNothing);
+    expect(find.text('123456'), findsNothing);
+  });
+
+  testWidgets('临时颜色跟随本次成功登录，退出后清空', (tester) async {
+    _setPhoneViewport(tester);
+    final auth = _FakeAuthService();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [authServiceProvider.overrideWithValue(auth)],
+        child: const MaterialApp(home: LoginScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final scope = ProviderScope.containerOf(
+      tester.element(find.byType(LoginScreen)),
+    );
+    for (final label in ['认识我的小猪', '奶油白', '选奶油白，继续']) {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    await tester.enterText(find.byType(TextFormField).first, '13800000001');
+    await tester.enterText(find.byType(TextFormField).last, '123456');
+    await tester.tap(find.byKey(LoginScreen.submitButtonKey));
+    await tester.pumpAndSettle();
+    expect(scope.read(authProvider).user?.id, 1);
+    expect(scope.read(pigChoiceProvider), 'cream');
+    await scope.read(authProvider.notifier).logout();
+    expect(scope.read(pigChoiceProvider), isNull);
+  });
+
   testWidgets('login button submits phone and sms code', (tester) async {
     final authService = _FakeAuthService();
 
@@ -25,6 +102,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
 
     await tester.enterText(find.byType(TextFormField).at(0), '13800000001');
     await tester.enterText(find.byType(TextFormField).at(1), '123456');
@@ -48,6 +126,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
 
     await tester.enterText(find.byType(TextFormField).first, '13800000001');
     await tester.tap(find.byKey(LoginScreen.sendCodeButtonKey));
@@ -75,6 +154,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
 
     await tester.enterText(find.byType(TextFormField).first, '13800000001');
     await tester.tap(find.byKey(LoginScreen.sendCodeButtonKey));
@@ -105,6 +185,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
 
     await tester.enterText(find.byType(TextFormField).first, '13800000001');
     await tester.tap(find.byKey(LoginScreen.sendCodeButtonKey));
@@ -140,6 +221,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
     final send = find.byKey(LoginScreen.sendCodeButtonKey);
     await tester.ensureVisible(send);
     expect(tester.getSize(send).height, greaterThanOrEqualTo(48));
@@ -172,6 +254,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
     tester.view.viewInsets = const FakeViewPadding(bottom: 300);
     await tester.pump();
     for (final (index, value) in [(0, '13800000001'), (1, '123456')]) {
@@ -202,6 +285,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
 
     await tester.enterText(find.byType(TextFormField).first, '13800000001');
     await tester.tap(find.byKey(LoginScreen.sendCodeButtonKey));
@@ -230,6 +314,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await _quickLogin(tester);
 
       await tester.tap(find.byKey(LoginScreen.submitButtonKey));
       await tester.pumpAndSettle();
@@ -264,6 +349,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _quickLogin(tester);
 
     await tester.tap(find.byKey(LoginScreen.appleButtonKey));
     await tester.pumpAndSettle();
@@ -275,6 +361,14 @@ void main() {
     expect(authService.lastNonce, 'nonce-value');
     expect(authService.lastFullName, 'Apple Parent');
   });
+}
+
+Future<void> _quickLogin(WidgetTester tester) async {
+  final action = find.text('已有账号，登录');
+  await tester.ensureVisible(action);
+  await tester.pumpAndSettle();
+  await tester.tap(action);
+  await tester.pumpAndSettle();
 }
 
 void _setPhoneViewport(WidgetTester tester) {
@@ -297,6 +391,7 @@ class _FakeAuthService extends AuthService {
   String? lastNonce;
   String? lastFullName;
   Object? sendCodeError;
+  Object? loginError;
   int sendCodeCooldownSeconds = 60;
   String? sendCodeDevCode;
 
@@ -325,6 +420,7 @@ class _FakeAuthService extends AuthService {
   @override
   Future<String> login({required String phone, required String code}) async {
     loginCalls++;
+    if (loginError case final error?) throw error;
     lastPhone = phone;
     lastCode = code;
     return 'token';

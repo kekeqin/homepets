@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 
 import '../../services/personal_service.dart';
+import 'companion_backdrop.dart';
+import 'companion_day.dart';
+import 'piglet.dart';
 import 'journey_tile.dart';
 import 'personal_theme.dart';
 
@@ -11,7 +14,9 @@ class TravelJournal extends StatelessWidget {
     required this.onMood,
     required this.onStory,
     this.onArchive,
+    this.day,
   });
+  final CompanionDay? day;
   final List<Json> journeys;
   final VoidCallback onMood;
   final ValueChanged<Json> onStory;
@@ -21,6 +26,7 @@ class TravelJournal extends StatelessWidget {
   Widget build(BuildContext context) {
     final trips = journeys.where((trip) => trip['ready'] == true).toList();
     final text = Theme.of(context).textTheme;
+    final away = journeys.any((trip) => trip['ready'] == false);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -34,9 +40,15 @@ class TravelJournal extends StatelessWidget {
               padding: const EdgeInsets.all(16),
               child: Row(
                 children: [
-                  const Icon(
-                    Icons.lock_outline_rounded,
-                    color: PersonalPalette.pine,
+                  ExcludeSemantics(
+                    child: Piglet(
+                      faceOnly: true,
+                      size: 52,
+                      coat: day?.coat ?? 'rose',
+                      experience: day?.experience ?? 0,
+                      head: day?.slot('head') ?? '',
+                      animate: false,
+                    ),
                   ),
                   const SizedBox(width: 14),
                   Expanded(
@@ -60,7 +72,7 @@ class TravelJournal extends StatelessWidget {
                     ),
                   ),
                   const Icon(
-                    Icons.chevron_right_rounded,
+                    Icons.lock_outline_rounded,
                     color: PersonalPalette.pine,
                   ),
                 ],
@@ -82,7 +94,9 @@ class TravelJournal extends StatelessWidget {
         const SizedBox(height: 10),
         if (trips.isEmpty)
           JournalEmpty(
-            message: journeys.any((trip) => trip['ready'] == false)
+            day: day,
+            away: away,
+            message: away
                 ? '伙伴正在旅行，归来后就能在这里读到故事。'
                 : '完成今天的小事，陪伙伴出发。归来时，它会带回第一篇故事。',
           ),
@@ -100,7 +114,14 @@ class TravelJournal extends StatelessWidget {
 }
 
 class JournalEmpty extends StatelessWidget {
-  const JournalEmpty({super.key, required this.message});
+  const JournalEmpty({
+    super.key,
+    required this.message,
+    this.day,
+    this.away = false,
+  });
+  final CompanionDay? day;
+  final bool away;
   final String message;
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -113,10 +134,33 @@ class JournalEmpty extends StatelessWidget {
       padding: const EdgeInsets.all(24),
       child: Column(
         children: [
-          const Icon(
-            Icons.auto_stories_outlined,
-            size: 32,
-            color: PersonalPalette.pine,
+          ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: SizedBox(
+              height: 132,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  CompanionBackdrop(
+                    away: away,
+                    place: away ? day?.destination ?? 'courtyard' : 'courtyard',
+                  ),
+                  Center(
+                    child: ExcludeSemantics(
+                      child: Piglet(
+                        size: 110,
+                        coat: day?.coat ?? 'rose',
+                        experience: day?.experience ?? 0,
+                        head: day?.slot('head') ?? '',
+                        neck: day?.slot('neck') ?? '',
+                        away: away,
+                        animate: false,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
           const SizedBox(height: 12),
           Text(

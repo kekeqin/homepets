@@ -1,36 +1,83 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../../providers/auth_provider.dart';
-import '../../services/personal_service.dart';
 import '../../services/companion_reminders.dart';
-import 'companion_scene.dart';
-import 'goal_editor.dart';
-import 'personal_theme.dart';
-import 'today_journey.dart';
-import 'personal_dialogs.dart';
-import 'personal_paper_dialog.dart';
+import '../../services/companion_routine.dart';
+import '../../services/companion_widget.dart';
+import '../../services/personal_service.dart';
 import 'adoption_dialog.dart';
+import 'companion_day.dart';
+import 'companion_profile.dart';
+import 'companion_scene.dart';
+import 'companion_welcome.dart';
+import 'goal_detail.dart';
+import 'goal_editor.dart';
+import 'goal_history.dart';
 import 'journey_archive.dart';
+import 'journey_destination.dart';
 import 'journey_story.dart';
-import 'travel_journal.dart';
 import 'mode_entry.dart';
+import 'my_companion.dart';
+import 'personal_dialogs.dart';
+import 'personal_friends.dart';
+import 'personal_navigation.dart';
+import 'personal_paper_dialog.dart';
+import 'personal_rewards.dart';
 import 'personal_settings_section.dart';
+import 'personal_theme.dart';
 import 'personal_wardrobe.dart';
+import 'pig_choice.dart';
+import 'piglet.dart';
+import 'practice_library.dart';
+import 'routine_settings.dart';
+import 'today_goals.dart' show periodGoals;
+import 'today_view.dart';
+import 'travel_journal.dart';
+
+// Reset every personal route for this account, even when a new route replaces
+// the one that submitted a deletion before its response arrives.
+final _personalGeneration = StateProvider.autoDispose.family<int, int?>(
+  (ref, uid) => 0,
+);
 
 class PersonalScreen extends ConsumerWidget {
-  const PersonalScreen({super.key});
+  const PersonalScreen({
+    super.key,
+    this.familyPanel,
+    this.openShop = false,
+    this.openMine = false,
+  });
+
+  final String? familyPanel;
+  final bool openShop;
+  final bool openMine;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final account = ref.watch(authProvider.select((s) => s.user?.id));
-    return Theme(
-      data: personalTheme(Theme.of(context)),
-      child: ScaffoldMessenger(
-        key: ValueKey(account),
-        child: _PersonalNavigation(account: account),
+    final settings = ref.watch(companionRoutineProvider(account)).valueOrNull;
+    final media = MediaQuery.of(context);
+    return MediaQuery(
+      data: media.copyWith(
+        disableAnimations:
+            media.disableAnimations || settings?.reducedMotion == true,
+      ),
+      child: Theme(
+        data: personalTheme(Theme.of(context)),
+        child: ScaffoldMessenger(
+          key: ValueKey((account, ref.watch(_personalGeneration(account)))),
+          child: _PersonalNavigation(
+            account: account,
+            familyPanel: familyPanel,
+            openShop: openShop,
+            openMine: openMine,
+          ),
+        ),
       ),
     );
   }
@@ -38,8 +85,16 @@ class PersonalScreen extends ConsumerWidget {
 
 // Drafts, journal routes and popup menus all belong to this account's navigator.
 class _PersonalNavigation extends StatefulWidget {
-  const _PersonalNavigation({required this.account});
+  const _PersonalNavigation({
+    required this.account,
+    required this.familyPanel,
+    required this.openShop,
+    required this.openMine,
+  });
   final int? account;
+  final String? familyPanel;
+  final bool openShop;
+  final bool openMine;
 
   @override
   State<_PersonalNavigation> createState() => _PersonalNavigationState();
@@ -58,8 +113,13 @@ class _PersonalNavigationState extends State<_PersonalNavigation> {
           key: navigator,
           onGenerateRoute: (settings) => MaterialPageRoute<void>(
             settings: settings,
-            builder: (_) =>
-                _PersonalBody(account: widget.account, hostRoute: hostRoute),
+            builder: (_) => _PersonalBody(
+              account: widget.account,
+              hostRoute: hostRoute,
+              familyPanel: widget.familyPanel,
+              openShop: widget.openShop,
+              openMine: widget.openMine,
+            ),
           ),
         ),
       ),
@@ -68,8 +128,17 @@ class _PersonalNavigationState extends State<_PersonalNavigation> {
 }
 
 class _PersonalBody extends ConsumerStatefulWidget {
-  const _PersonalBody({required this.account, required this.hostRoute});
+  const _PersonalBody({
+    required this.account,
+    required this.hostRoute,
+    required this.familyPanel,
+    required this.openShop,
+    required this.openMine,
+  });
   final int? account;
+  final String? familyPanel;
+  final bool openShop;
+  final bool openMine;
   final ModalRoute<dynamic>? hostRoute;
   @override
   ConsumerState<_PersonalBody> createState() => _PersonalState();
@@ -77,14 +146,27 @@ class _PersonalBody extends ConsumerStatefulWidget {
 
 class _PersonalState extends ConsumerState<_PersonalBody>
     with WidgetsBindingObserver {
-  int tab = 0, suggestion = 0;
+  late PersonalTab tab = widget.familyPanel != null || widget.openMine
+      ? PersonalTab.me
+      : widget.openShop
+      ? PersonalTab.shop
+      : PersonalTab.today;
+  DateTime? syncedAt;
+  int? visitStreak;
+  (String, String)? lastPet;
+  final pendingTaps = <(String?, String, int, int, int?), String>{};
+  bool needsFreshHome = false;
   bool busy = false;
+  bool openEgg = false;
   String reaction = '';
   (int, DateTime)? lastVisit;
   bool foreground = true;
   Timer? clock;
   Timer? reactionTimer;
   PersonalService get api => ref.read(personalServiceProvider);
+  CompanionRoutine get routine =>
+      ref.read(companionRoutineProvider(widget.account)).valueOrNull ??
+      const CompanionRoutine();
   bool get currentOwner =>
       mounted && ref.read(authProvider).user?.id == widget.account;
   bool get visible =>
@@ -117,7 +199,9 @@ class _PersonalState extends ConsumerState<_PersonalBody>
 
   void refreshVisible() {
     final wardrobeVisible =
-        tab == 2 && foreground && widget.hostRoute?.isCurrent != false;
+        (tab == PersonalTab.shop || tab == PersonalTab.bag) &&
+        foreground &&
+        widget.hostRoute?.isCurrent != false;
     if (!busy && currentOwner && (visible || wardrobeVisible)) {
       unawaited(refreshHome());
     }
@@ -132,7 +216,10 @@ class _PersonalState extends ConsumerState<_PersonalBody>
     if (lastVisit == visit) return;
     lastVisit = visit;
     try {
-      await api.post('/visits');
+      final result = await api.post('/visits');
+      if (currentOwner && lastVisit == visit && result['visit_streak'] is int) {
+        setState(() => visitStreak = result['visit_streak'] as int);
+      }
     } catch (error) {
       if (lastVisit == visit) lastVisit = null;
       debugPrint('Personal visit failed: ${error.runtimeType}');
@@ -186,8 +273,19 @@ class _PersonalState extends ConsumerState<_PersonalBody>
   }
 
   List<Json> rows(Json h, String key) => (h[key] as List).cast<Json>();
-  Future<void> goal(Json home, [String title = '', Json? existing]) async {
+  Future<void> goal(
+    Json home, [
+    String title = '',
+    Json? existing,
+    String period = 'anytime',
+  ]) async {
     final companionId = home['companion_id'] as String?;
+    final reminder =
+        companionId != null &&
+            widget.account != null &&
+            CompanionDay(home).supportsProgress
+        ? GoalReminderDraft(uid, companionId, existing?['id'] as int?)
+        : null;
     final submissionId = existing == null && companionId != null
         ? newPersonalSubmissionId()
         : null;
@@ -197,21 +295,37 @@ class _PersonalState extends ConsumerState<_PersonalBody>
       context: context,
       builder: (_) => GoalEditor(
         title: title,
+        reminder: reminder,
         weekdays: existing?['weekdays'] as String? ?? '',
         editing: existing != null,
+        existing: existing,
+        initialPeriod: period,
+        extended: CompanionDay(home).supportsProgress,
+        areas: CompanionDay(
+          home,
+        ).goals.map((g) => g['area']).whereType<String>().toSet().toList(),
         supportsRetry: existing != null || submissionId != null,
         onSave: (data) async {
           if (!currentOwner) return;
-          if (existing != null) {
+          var savedId = existing?['id'];
+          if (existing != null && CompanionDay(home).supportsProgress) {
+            await CompanionDay(home).put(api, '/goals/${existing["id"]}', data);
+          } else if (existing != null) {
             await api.editGoal(existing['id'], data);
           } else if (companionId != null) {
-            await api.postInSpace(
+            final saved = await api.postInSpace(
               companionId,
               '/goals',
+              day: home['day'] as String?,
               data: {...data, 'submission_id': submissionId},
             );
+            savedId = saved['id'];
           } else {
             await api.post('/goals', data);
+          }
+          if (savedId is int && currentOwner && reminder != null) {
+            final ok = await reminder.commit(savedId, () => currentOwner);
+            if (!ok) message('小事已保存，本机提醒未能保存。');
           }
         },
       ),
@@ -222,36 +336,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
     final owner = ref.read(authProvider).user?.id;
     final companionId = home['companion_id'] as String?;
     bool stillOwner() => mounted && ref.read(authProvider).user?.id == owner;
-    final place = await showDialog<int>(
-      useRootNavigator: false,
-      context: context,
-      builder: (ctx) => PersonalPaperDialog(
-        title: '今天去哪里？',
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-        ],
-        children: [
-          PersonalDialogOption(
-            icon: Icons.yard_outlined,
-            title: home['places'][0],
-            onTap: () => Navigator.pop(ctx, 0),
-          ),
-          const SizedBox(height: 8),
-          PersonalDialogOption(
-            icon: Icons.menu_book_rounded,
-            title: home['places'][1],
-            subtitle: '主题会员',
-            trailingIcon: home['premium'] == true
-                ? Icons.chevron_right
-                : Icons.lock_outline_rounded,
-            onTap: () => Navigator.pop(ctx, 1),
-          ),
-        ],
-      ),
-    );
+    final place = await chooseDestination(context, CompanionDay(home));
     if (place == null || !stillOwner()) return;
     if (place == 1 && home['premium'] != true) {
       await pay();
@@ -307,9 +392,11 @@ class _PersonalState extends ConsumerState<_PersonalBody>
     if (latest.containsKey('answers')) trip = latest;
     if (!mounted || ref.read(authProvider).user?.id != account) return;
     final storyApi = api;
+    final snapshot = ref.read(personalHomeProvider(widget.account)).valueOrNull;
     await showJourneyStory(
       context,
       trip,
+      day: snapshot == null ? null : CompanionDay(snapshot),
       onRespond: (answer) async {
         try {
           return await storyApi.post('$path/respond', {'answer': answer});
@@ -323,305 +410,216 @@ class _PersonalState extends ConsumerState<_PersonalBody>
     );
   }
 
+  Future<void> rename(CompanionDay day, String name) async {
+    try {
+      await api.renameCompanion(day.id!, day.name, name);
+    } finally {
+      if (currentOwner) ref.invalidate(personalHomeProvider(widget.account));
+    }
+  }
+
   Widget scene(
-    Json h, {
+    Json home, {
     Json? preview,
     bool fittingRoom = false,
     bool offline = false,
   }) {
-    final items = rows(
-      h,
-      'shop',
-    ).where((e) => (h['equipped'] as List).contains(e['id'])).toList();
+    final day = CompanionDay(home);
+    final items = day.worn;
     if (preview != null) {
       items.removeWhere((item) => item['slot'] == preview['slot']);
       items.add(preview);
     }
     String slot(String type) =>
         items.where((e) => e['slot'] == type).firstOrNull?['id'] ?? '';
-    final trips = rows(h, 'journeys');
-    final away = !fittingRoom && trips.any((j) => j['ready'] == false);
-    final keepsake = h['keepsake_memory'] as Json?;
-    final memory =
-        h['last_memory'] as Json? ??
-        trips.where((j) => j['answer'] != null).firstOrNull;
-    final companionId = h['companion_id'] as String?;
     return CompanionScene(
-      name: h['name'],
-      experience: h['experience'],
-      adoptedOn: DateTime.tryParse(h['adopted_on'] as String? ?? ''),
-      onRename: fittingRoom || offline || companionId == null
+      name: day.name,
+      coat: day.coat,
+      experience: day.experience,
+      adoptedOn: day.birthday,
+      onRename: fittingRoom || offline || day.id == null
           ? null
-          : (name) async {
-              try {
-                await api.renameCompanion(companionId, h['name'], name);
-              } finally {
-                if (currentOwner) {
-                  ref.invalidate(personalHomeProvider(widget.account));
-                }
-              }
-            },
+          : (name) => rename(day, name),
       showGrowth: !fittingRoom,
       interactive: !fittingRoom,
       head: slot('head'),
       neck: slot('neck'),
-      away: away,
-      celebrating: reaction.isNotEmpty,
+      place: fittingRoom ? 'room' : day.place,
+      away: !fittingRoom && day.underway,
       furniture: {
         for (final e in items)
           if (!['head', 'neck'].contains(e['slot']))
             e['slot'] as String: (e['id'] as String, e['title'] as String),
       },
-      message: fittingRoom
-          ? ''
-          : offline
-          ? '陪你安静待一会儿。'
-          : away
-          ? '我在路上，回来讲给你听。'
-          : reaction.isNotEmpty
-          ? reaction
-          : keepsake != null
-          ? '看到「${keepsake["title"]}」，我就想起你说的那句「${keepsake["answers"][keepsake["answer"]]}」。'
-          : memory != null
-          ? '上次发现「${memory["title"]}」时，你说「${memory["answers"][memory["answer"]]}」。我还记得。'
-          : '你来啦。今天一起做件小事吧。',
+      message: offline ? '陪你安静待一会儿。' : '',
     );
   }
 
-  Widget today(Json h) {
-    final trips = rows(h, 'journeys');
-    final trip = trips
-        .where((j) => j['day'] == h['day'] || j['ready'] == false)
-        .firstOrNull;
-    final managed = rows(h, 'goals');
-    final goals = managed.where((g) => g['visible'] == true).toList();
-    final titles = managed.map((g) => g['title']).toSet();
-    final templates = (h['templates'] as List)
-        .cast<String>()
-        .where((title) => !titles.contains(title))
-        .toList();
-    final dailySuggestion = templates.isEmpty
-        ? null
-        : templates[(DateTime.parse(
-                    h['day'],
-                  ).difference(DateTime(2026)).inDays +
-                  suggestion) %
-              templates.length];
-    final energy = h['energy'] as int, needed = h['needed'] as int;
-    final hasDepartedToday = trips.any((j) => j['day'] == h['day']);
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        scene(h),
-        const SizedBox(height: 12),
-        TodayJourney(
-          energy: energy,
-          needed: needed,
-          gentle: h['gentle'] == true,
-          trip: trip,
-          onGentle: hasDepartedToday
-              ? null
-              : () => run(() async {
-                  final companionId = h['companion_id'] as String?;
-                  if (companionId != null) {
-                    await api.postInSpace(
-                      companionId,
-                      '/gentle',
-                      day: h['day'],
-                    );
-                  } else {
-                    await api.postForDay('/gentle', h['day']);
-                  }
-                  message('已切换轻松日。已做的小事算数，故事完整，奖励星星较少。');
-                }),
-          onDepart: () => run(() => depart(h)),
-          onRead: () => run(() => story(trip!)),
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            Semantics(
-              header: true,
-              child: Text(
-                '今日小事',
-                style: theme.textTheme.titleLarge?.copyWith(
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-            TextButton.icon(
-              onPressed: () => run(() => goal(h)),
-              icon: const Icon(Icons.add, size: 18),
-              label: const Text('添加目标'),
-            ),
-          ],
-        ),
-        if (managed.isEmpty && trips.isEmpty)
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: [
-              for (final value in ['喝几口水', '站起来伸个懒腰', '安静坐一分钟'])
-                if (value != dailySuggestion)
-                  ActionChip(
-                    label: Text(value),
-                    onPressed: () => run(() => goal(h, value)),
-                  ),
-            ],
-          ),
-        for (final g in goals)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 7),
-            child: Card(
-              clipBehavior: Clip.antiAlias,
-              color: g['done'] == true
-                  ? const Color(0xffedf2e9)
-                  : PersonalPalette.surface,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Semantics(
-                      button: g['done'] != true,
-                      excludeSemantics: true,
-                      onTap: g['done'] == true
-                          ? null
-                          : () => run(() => completeGoal(h, g)),
-                      label: g['done'] == true
-                          ? '已完成，${g["title"]}'
-                          : '完成目标，${g["title"]}',
-                      child: InkWell(
-                        onTap: g['done'] == true
-                            ? null
-                            : () => run(() => completeGoal(h, g)),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 14,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                g['done'] == true
-                                    ? Icons.check_circle
-                                    : Icons.radio_button_unchecked,
-                                color: PersonalPalette.pine,
-                                size: 25,
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Text(
-                                  g['title'],
-                                  style: theme.textTheme.titleMedium?.copyWith(
-                                    color: g['done'] == true
-                                        ? PersonalPalette.muted
-                                        : PersonalPalette.ink,
-                                    decoration: g['done'] == true
-                                        ? TextDecoration.lineThrough
-                                        : null,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (g['done'] != true)
-                    PopupMenuButton<String>(
-                      tooltip: '调整目标：${g["title"]}',
-                      onSelected: (v) => run(() async {
-                        if (v == 'snooze') {
-                          await api.postForDay(
-                            '/goals/${g["id"]}/$v',
-                            h['day'],
-                          );
-                        } else {
-                          await api.post('/goals/${g["id"]}/$v');
-                        }
-                      }),
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'snooze', child: Text('推迟到明天')),
-                        PopupMenuItem(value: 'pause', child: Text('暂停这个目标')),
-                      ],
-                    ),
-                ],
-              ),
-            ),
-          ),
-        if (dailySuggestion != null) ...[
-          const SizedBox(height: 7),
-          Container(
-            padding: const EdgeInsets.fromLTRB(14, 6, 6, 10),
-            decoration: BoxDecoration(
-              color: const Color(0xfff5edda),
-              borderRadius: BorderRadius.circular(18),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.wb_sunny_outlined,
-                      color: PersonalPalette.amber,
-                      size: 17,
-                    ),
-                    const SizedBox(width: 7),
-                    Expanded(
-                      child: Text(
-                        '今天的小建议',
-                        style: theme.textTheme.labelLarge?.copyWith(
-                          color: PersonalPalette.amber,
-                        ),
-                      ),
-                    ),
-                    if (templates.length > 1)
-                      IconButton(
-                        tooltip: '换条建议',
-                        icon: const Icon(Icons.refresh_rounded, size: 20),
-                        onPressed: () => setState(() => suggestion++),
-                      ),
-                  ],
-                ),
-                Wrap(
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 8,
-                  children: [
-                    Text(dailySuggestion, style: theme.textTheme.titleMedium),
-                    TextButton.icon(
-                      onPressed: () => run(() => goal(h, dailySuggestion)),
-                      icon: const Icon(Icons.add, size: 16),
-                      label: const Text('加入目标'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
-      ],
-    );
+  Future<void> pet(CompanionDay day) async {
+    if (!day.supportsProgress ||
+        !currentOwner ||
+        lastPet == (day.id, day.date)) {
+      return;
+    }
+    final receipt = (day.id!, day.date);
+    lastPet = receipt;
+    try {
+      await day.post(api, '/practices', {
+        'kind': 'pet',
+        'submission_id': newPersonalSubmissionId(),
+      });
+      // A quick switch to rewards can start reading before this tap arrives.
+      if (currentOwner && tab == PersonalTab.rewards) {
+        await refreshHome(afterAction: true);
+      }
+    } catch (e) {
+      if (lastPet == receipt) lastPet = null;
+      debugPrint('Pet action failed: ${e.runtimeType}');
+    }
   }
 
-  Future<void> completeGoal(Json home, Json goal) async {
-    final receipt = await api.postForDay(
-      '/goals/${goal["id"]}/complete',
-      home['day'],
-    );
+  Widget today(CompanionDay day) => TodayView(
+    key: ValueKey((widget.account, day.id, day.date)),
+    day: day,
+    reaction: reaction,
+    routine:
+        ref.watch(companionRoutineProvider(widget.account)).valueOrNull ??
+        const CompanionRoutine(),
+    onRefresh: refreshHome,
+    onMenu: () => tools(day),
+    onPet: () => unawaited(pet(day)),
+    onShop: () => selectTab(PersonalTab.shop),
+    onDepart: () => run(() => depart(day.home)),
+    onRead: (trip) => run(() => story(trip)),
+    onRelax: () => relax(day),
+    onResume: () => pause(day, false),
+    onPractice: () => practices(day),
+    onAdd: (title, period) => run(() => goal(day.home, title, null, period)),
+    onComplete: (g) => run(() => completeGoal(day, g), refreshOnError: true),
+    onDetails: (g, action) =>
+        run(() => adjust(day, g, action), refreshOnError: true),
+    onArrange: (items, before, after) =>
+        run(() => arrange(day, items, before, after)),
+  );
+
+  void relax(CompanionDay day) => run(() async {
+    if (!await confirm(
+      context,
+      '今天轻松一点？',
+      '只做一件小事就可以出发。已完成的进度保留，故事一样完整，这一趟会带回 3 颗星星。',
+    )) {
+      return;
+    }
     if (!currentOwner) return;
-    reaction = switch ((receipt['credited'], receipt['experience'])) {
-      (true, sproutExperience) => '看，我长出新芽了！',
-      (true, bloomExperience) => '看，我的星花开了！',
-      (true, _) => '收到了！和你一起又长大了一点。',
-      _ => '这件小事今天已经记下了。',
+    await day.post(api, '/gentle');
+    message('已切换轻松日。今天也可以慢慢来。');
+  });
+
+  void pause(CompanionDay day, bool paused) => run(() async {
+    if (paused &&
+        !await confirm(context, '暂停日常计划？', '暂时收起小事和提醒，连续到访也会暂停计算。仍可以陪小猪做练习。')) {
+      return;
+    }
+    if (!currentOwner) return;
+    await day.put(api, '/pause', {'paused': paused});
+    if (!currentOwner || widget.account == null) return;
+    await CompanionReminders.setPaused(uid, paused, () => currentOwner);
+    message(paused ? '小事和提醒已暂停。' : '欢迎回来，小猪准备好啦。');
+  });
+
+  Future<void> arrange(
+    CompanionDay day,
+    List<Json> items,
+    int before,
+    int after,
+  ) async {
+    if (before == after || before < 0 || after < 0 || after >= items.length) {
+      return;
+    }
+    if (items[before]['focus'] == true || items[after]['focus'] == true) {
+      message('今日重点会排在最前面。');
+      return;
+    }
+    final ids = items.map((g) => g['id'] as int).toList();
+    ids.insert(after, ids.removeAt(before));
+    await day.put(api, '/goal-order', {'ids': ids});
+  }
+
+  Future<void> adjust(CompanionDay day, Json g, String? selected) async {
+    final group = periodGoals(day, g['period'] ?? 'anytime');
+    final index = group.indexWhere((item) => item['id'] == g['id']);
+    final action =
+        selected ??
+        await showGoalDetail(
+          context,
+          g,
+          extended: day.supportsProgress,
+          canMoveUp: index > 0 && group[index - 1]['focus'] != true,
+          canMoveDown:
+              index >= 0 && index < group.length - 1 && g['focus'] != true,
+        );
+    if (action == null || !currentOwner) return;
+    switch (action) {
+      case 'edit':
+        await goal(day.home, g['title'], g);
+      case 'complete':
+        await completeGoal(day, g);
+      case 'down':
+        await arrange(day, group, index, index + 1);
+      case 'up':
+        await arrange(day, group, index, index - 1);
+      case 'undo':
+        await day.post(api, '/goals/${g["id"]}/undo', {
+          'submission_id': newPersonalSubmissionId(),
+          if (g['revision'] is int) 'expected_revision': g['revision'],
+        });
+        reaction = '';
+        message('已撤销这次打卡。');
+      default:
+        await day.post(api, '/goals/${g["id"]}/$action');
+        message(switch (action) {
+          'snooze' => '明天再做这件小事。',
+          'skip' => '今天先跳过。',
+          'pause' => '已暂停，可在全部目标中恢复。',
+          _ => '目标已归档，之前的记录会保留。',
+        });
+    }
+  }
+
+  Future<void> completeGoal(CompanionDay day, Json goal) async {
+    final count = goal['count'] as int? ?? 0;
+    final target = goal['target'] as int? ?? 1;
+    final revision = goal['revision'] as int?;
+    final key = (day.id, day.date, goal['id'] as int, count, revision);
+    // A timeout may follow a successful write. Reuse this receipt until the
+    // server acknowledges the operation or a different count is rendered.
+    final receipt = await day.post(
+      api,
+      '/goals/${goal["id"]}/complete',
+      day.supportsProgress
+          ? {
+              'expected_revision': ?revision,
+              'submission_id': pendingTaps.putIfAbsent(
+                key,
+                newPersonalSubmissionId,
+              ),
+            }
+          : null,
+    );
+    // Keep the receipt until we have actually seen a new count. An old
+    // snapshot can still be visible if the read after a write timed out.
+    if (!currentOwner) return;
+    unawaited(routine.acknowledge());
+    final text = switch ((receipt['credited'], receipt['experience'])) {
+      (true, sproutExperience) => '我又长大一点啦！',
+      (true, bloomExperience) => '我长成大猪啦！',
+      (true, _) => '哼哼，一起长大啦！',
+      _ when count + 1 < target => '再来 ${target - count - 1} 次就好啦',
+      _ => '这件小事记下啦！',
     };
     reactionTimer?.cancel();
-    reactionTimer = Timer(const Duration(seconds: 3), () {
+    setState(() => reaction = text);
+    reactionTimer = Timer(const Duration(milliseconds: 2200), () {
       if (mounted) setState(() => reaction = '');
     });
   }
@@ -648,6 +646,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
   Widget journal(Json h) {
     final before = h['next_before'] as int?;
     return TravelJournal(
+      day: CompanionDay(h),
       journeys: rows(h, 'journeys'),
       onMood: () => run(openJournal),
       onStory: (trip) => run(() => story(trip)),
@@ -672,7 +671,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
   }
 
   WardrobeShelf shelf = WardrobeShelf.owned;
-  Widget wardrobe() {
+  Widget wardrobe(CompanionDay day) {
     final account = ref.read(authProvider).user?.id;
     bool sameOwner() => mounted && ref.read(authProvider).user?.id == account;
     Future<Json> write(String path, String? companionId) => companionId == null
@@ -680,7 +679,32 @@ class _PersonalState extends ConsumerState<_PersonalBody>
         : api.postInSpace(companionId, path);
     return PersonalWardrobe(
       homeProvider: personalHomeProvider(account),
-      shelf: shelf,
+      shop: tab == PersonalTab.shop,
+      startWithEgg: openEgg,
+      shelf: tab == PersonalTab.bag
+          ? WardrobeShelf.owned
+          : (shelf == WardrobeShelf.owned ? WardrobeShelf.free : shelf),
+      onCoat: (h, coat) => run(() async {
+        await CompanionDay(h).put(api, '/companion/coat', {'coat': coat});
+        message('已换好颜色');
+      }, refreshOnError: true),
+      onEgg: (h, selection) => run(() async {
+        await CompanionDay(h).put(api, '/egg', selection);
+        message(selection.containsKey('goal_id') ? '已经绑好啦' : '随行设置已更新');
+      }, refreshOnError: true),
+      onShop: () => selectTab(PersonalTab.shop),
+      onTravel: () {
+        selectTab(PersonalTab.today);
+        if (day.trip == null && !day.needsEnergy && !day.paused) {
+          run(() => depart(day.home));
+        } else if (day.trip == null) {
+          message(
+            day.paused
+                ? '结束暂停后就能继续旅行。'
+                : '再做 ${day.needed - day.energy} 件小事就能出发。',
+          );
+        }
+      },
       onShelf: (value) => setState(() => shelf = value),
       scene: (home, item) => scene(home, preview: item, fittingRoom: true),
       onEquip: (item, wear, companionId) => run(() async {
@@ -718,19 +742,37 @@ class _PersonalState extends ConsumerState<_PersonalBody>
         ? '每天'
         : '每周${days.split('').map((v) => '一二三四五六日'[int.parse(v) - 1]).join('、')}';
     if (goal['paused'] == true) return '$schedule · 已暂停';
-    if (goal['skipped_day'] == day) return '$schedule · 已推迟到明天';
+    if (goal['skipped_day'] == day) {
+      return goal['deferred_until'] == null
+          ? '$schedule · 今天已跳过'
+          : '$schedule · 已推迟到明天';
+    }
     return schedule;
   }
 
   Widget settings(Json h) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
+      if (h['adopted'] == true)
+        MyCompanion(
+          day: CompanionDay(h),
+          onProfile: () => profile(CompanionDay(h)),
+          onStories: openStories,
+          onMood: () => run(openJournal),
+          onDiscoveries: () => push(
+            GrowthOverview(
+              day: CompanionDay(h),
+              onStory: (trip) => run(() => story(trip)),
+            ),
+          ),
+        ),
       PersonalSettingsSection(
-        title: '空间与会员',
+        title: '常用功能',
         children: [
           ListTile(
             leading: const Icon(Icons.cottage_outlined),
-            title: const Text('家庭空间'),
+            title: const Text('家庭'),
+            tileColor: widget.familyPanel != null ? PersonalPalette.sage : null,
             subtitle: Text(
               ref.watch(authProvider).user?.familyId == null
                   ? '创建家庭，与家人一起养宠物'
@@ -738,18 +780,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => run(() async {
-              if (ref.read(authProvider).user?.familyId == null) {
-                if (!await confirm(context, '创建家庭？', '家庭成员、任务和宠物成长免费使用。')) {
-                  return;
-                }
-                if (!currentOwner) return;
-                await api.post('/family');
-                if (!currentOwner) return;
-                await ref.read(authProvider.notifier).refreshUser();
-              }
-              if (mounted && currentOwner) {
-                await switchSpace(context, uid, '/home');
-              }
+              await openFamilySpace(context, ref, panel: widget.familyPanel);
             }, refreshOnSuccess: false),
           ),
           ListTile(
@@ -767,6 +798,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
           children: [
             if (h['adopted'] == true)
               ExpansionTile(
+                key: PageStorageKey(('managed-goals', h['companion_id'])),
                 leading: const Icon(Icons.event_repeat),
                 title: const Text('管理目标'),
                 children: [
@@ -798,7 +830,9 @@ class _PersonalState extends ConsumerState<_PersonalBody>
                             return;
                           }
                           if (currentOwner) {
-                            await api.post('/goals/${g["id"]}/$action');
+                            await CompanionDay(
+                              h,
+                            ).post(api, '/goals/${g["id"]}/$action');
                           }
                         }),
                         itemBuilder: (_) => [
@@ -825,12 +859,24 @@ class _PersonalState extends ConsumerState<_PersonalBody>
                     ),
                 ],
               ),
+            if (widget.account != null && h['adopted'] == true)
+              ListTile(
+                leading: const Icon(Icons.schedule_rounded),
+                title: const Text('作息与偏好'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: editRoutine,
+              ),
             if (CompanionReminders.supported)
               ListTile(
                 leading: const Icon(Icons.notifications_none_rounded),
                 title: const Text('提醒设置'),
                 trailing: const Icon(Icons.chevron_right),
-                onTap: () => run(() => reminders(h)),
+                subtitle: h['paused'] == true
+                    ? const Text('日常计划暂停期间不发送提醒')
+                    : null,
+                onTap: h['paused'] == true
+                    ? null
+                    : () => run(() => reminders(h)),
               ),
           ],
         ),
@@ -844,6 +890,7 @@ class _PersonalState extends ConsumerState<_PersonalBody>
             onTap: () => context.push('/personal/privacy'),
           ),
           ExpansionTile(
+            key: const PageStorageKey('personal-data-management'),
             title: const Text('数据管理'),
             leading: const Icon(Icons.folder_outlined),
             tilePadding: const EdgeInsets.symmetric(horizontal: 14),
@@ -852,30 +899,38 @@ class _PersonalState extends ConsumerState<_PersonalBody>
                 title: const Text('删除个人空间'),
                 subtitle: const Text('清除个人伙伴和手记，保留家庭与会员资格'),
                 trailing: const Icon(Icons.chevron_right),
-                onTap: () => run(() async {
-                  if (!await confirm(
-                    context,
-                    '删除整个个人空间？',
-                    '个人伙伴、星星、装扮、发现和心情都将清除。家庭数据和账号会员资格保留。',
-                  )) {
-                    return;
-                  }
-                  if (!mounted || !currentOwner) return;
-                  final owner = uid;
-                  final proof = await verifyOwner(context, ref);
-                  if (proof != null && currentOwner) {
-                    final companionId = h['adopted'] == true
-                        ? h['companion_id'] as String?
-                        : 'unadopted';
-                    if (companionId != null) {
-                      await api.eraseCompanion(companionId, proof);
-                    } else {
-                      await api.erase('', proof);
+                onTap: () => run(
+                  () async {
+                    if (!await confirm(
+                      context,
+                      '删除整个个人空间？',
+                      '个人伙伴、星星、装扮、发现和心情都将清除。家庭数据和账号会员资格保留。',
+                    )) {
+                      return;
                     }
-                    await CompanionReminders.forget(owner);
-                    if (mounted) setState(() => tab = 0);
-                  }
-                }),
+                    if (!mounted || !currentOwner) return;
+                    final owner = uid;
+                    final proof = await verifyOwner(context, ref);
+                    if (proof != null && currentOwner && mounted) {
+                      final scope = ProviderScope.containerOf(
+                        context,
+                        listen: false,
+                      );
+                      final service = api;
+                      final companionId = h['adopted'] == true
+                          ? h['companion_id'] as String?
+                          : 'unadopted';
+                      if (companionId != null) {
+                        await service.eraseCompanion(companionId, proof);
+                      } else {
+                        await service.erase('', proof);
+                      }
+                      await _finishRemoval(scope, service, owner, companionId);
+                    }
+                  },
+                  refreshOnSuccess: false,
+                  refreshOnError: true,
+                ),
               ),
               ListTile(
                 title: const Text('注销整个账号'),
@@ -896,6 +951,55 @@ class _PersonalState extends ConsumerState<_PersonalBody>
       ),
     ],
   );
+  static Future<void> _finishRemoval(
+    ProviderContainer scope,
+    PersonalService service,
+    int owner,
+    String? removed,
+  ) async {
+    // The initiating route may be gone. Only the same signed-in session may
+    // reset its replacement and the Android widget.
+    bool sameSession() =>
+        scope.exists(authProvider) &&
+        scope.read(authProvider).user?.id == owner &&
+        identical(service, scope.read(personalServiceProvider));
+
+    if (sameSession()) {
+      final provider = personalHomeProvider(owner);
+      final latest = scope.exists(provider)
+          ? scope.read(provider).valueOrNull
+          : null;
+      if (latest?['adopted'] == true && latest?['companion_id'] != removed) {
+        return;
+      }
+      unawaited(CompanionWidget.clear());
+      scope.invalidate(provider);
+      scope.read(_personalGeneration(owner).notifier).state++;
+    } else if (scope.exists(authProvider) &&
+        scope.read(authProvider).user?.id == owner) {
+      // A new sign-in may have already adopted a different companion.
+      return;
+    }
+    await CompanionReminders.forget(owner);
+    if (sameSession()) scope.invalidate(companionRoutineProvider(owner));
+  }
+
+  Future<void> editRoutine() async {
+    final account = widget.account;
+    if (account == null || !currentOwner) return;
+    final provider = companionRoutineProvider(account);
+    final initial = await ref.read(provider.future);
+    if (!currentOwner || !mounted) return;
+    final updated = await Navigator.of(context).push<CompanionRoutine>(
+      MaterialPageRoute(builder: (_) => RoutineSettings(initial: initial)),
+    );
+    if (updated == null || !currentOwner) return;
+    final saved = await updated.save(account);
+    if (!currentOwner) return;
+    ref.invalidate(provider);
+    if (!saved) message('偏好没有保存成功，请再试一次。');
+  }
+
   Future<void> reminders(Json home) async {
     final id = uid;
     bool stillOwner() => mounted && ref.read(authProvider).user?.id == id;
@@ -999,28 +1103,291 @@ class _PersonalState extends ConsumerState<_PersonalBody>
     if (stillOwner()) message(saved ? '提醒设置已更新' : '请在系统设置中允许提醒');
   }
 
-  Widget adoption(Json home) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      const CompanionScene(name: '星芽', message: '我叫星芽，可以和你一起生活吗？'),
-      const SizedBox(height: 24),
-      const Text(
-        '遇见你的星芽',
-        style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+  void selectTab(PersonalTab target, {bool egg = false}) {
+    if (!mounted || busy || target == tab) return;
+    setState(() {
+      tab = target;
+      openEgg = egg;
+    });
+  }
+
+  Future<void> push(Widget child) => Navigator.of(
+    context,
+  ).push<void>(MaterialPageRoute(builder: (_) => child));
+
+  void profile(CompanionDay day) {
+    showDialog<void>(
+      useRootNavigator: false,
+      barrierDismissible: false,
+      context: context,
+      builder: (_) => CompanionProfile(
+        name: day.name,
+        growth: growthProgress(day.experience),
+        adoptedOn: day.birthday,
+        onRename: day.id == null ? null : (name) => rename(day, name),
+        portrait: Piglet(
+          coat: day.coat,
+          head: day.slot('head'),
+          neck: day.slot('neck'),
+          experience: day.experience,
+        ),
       ),
-      const Padding(
-        padding: EdgeInsets.symmetric(vertical: 12),
-        child: Text('给它取个名字，再为自己做一件小事，就能读到它带回的第一个故事。'),
+    );
+  }
+
+  void openStories() {
+    push(
+      Scaffold(
+        appBar: AppBar(title: const Text('旅行手记'), centerTitle: true),
+        body: SafeArea(
+          child: Consumer(
+            builder: (context, ref, _) {
+              final snapshot = ref.watch(personalHomeProvider(widget.account));
+              final h = snapshot.valueOrNull;
+              if (snapshot.hasError || h == null || h['adopted'] != true) {
+                return Center(
+                  child: TextButton(
+                    onPressed: () => refreshHome(),
+                    child: const Text('重新加载'),
+                  ),
+                );
+              }
+              return page('stories', journal(h));
+            },
+          ),
+        ),
       ),
-      FilledButton(
-        onPressed: () => run(
+    );
+  }
+
+  void practices(CompanionDay day) {
+    push(
+      PracticeLibrary(
+        day: day,
+        onRefresh: () => refreshHome(afterAction: true),
+      ),
+    );
+  }
+
+  void history(CompanionDay day, {bool areas = false}) {
+    push(
+      GoalHistory(
+        day: day,
+        areasOnly: areas,
+        onRefresh: () => refreshHome(afterAction: true),
+        onStory: story,
+      ),
+    );
+  }
+
+  Future<void> tools(CompanionDay day) async {
+    final streak = visitStreak ?? day.home['visit_streak'] as int? ?? 0;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 16),
+                child: Row(
+                  children: [
+                    Piglet(
+                      size: 60,
+                      faceOnly: true,
+                      animate: false,
+                      coat: day.coat,
+                      head: day.slot('head'),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '照顾自己',
+                            style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          if (routine.showStreak && streak > 0)
+                            Text(
+                              day.paused ? '连续到访已暂停' : '连续到访 $streak 天',
+                              style: const TextStyle(
+                                color: PersonalPalette.muted,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              for (final (heading, entries) in [
+                (
+                  '今天想做点什么',
+                  [
+                    ('practice', '放松练习', Icons.spa_rounded),
+                    ('goals', '全部目标', Icons.checklist_rounded),
+                    if (day.supportsProgress) ...[
+                      ('areas', '照顾领域', Icons.local_florist_rounded),
+                      ('history', '历史与回顾', Icons.calendar_month_rounded),
+                    ],
+                  ],
+                ),
+                (
+                  '按自己的节奏',
+                  [
+                    if (day.canRelax)
+                      ('relax', '今天轻松一点', Icons.wb_sunny_outlined),
+                    if (day.supportsProgress)
+                      (
+                        'pause',
+                        day.paused ? '结束暂停' : '暂停日常计划',
+                        Icons.pause_circle_outline_rounded,
+                      ),
+                    if (widget.account != null)
+                      ('routine', '作息与偏好', Icons.schedule_rounded),
+                    if (CompanionReminders.supported && !day.paused)
+                      ('reminder', '提醒设置', Icons.notifications_none_rounded),
+                    ('me', '账号与偏好', Icons.settings_rounded),
+                  ],
+                ),
+              ])
+                PersonalSettingsSection(
+                  title: heading,
+                  children: [
+                    for (final (id, title, icon) in entries)
+                      ListTile(
+                        title: Text(title),
+                        leading: Icon(icon),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: () => Navigator.of(ctx).pop(id),
+                      ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (choice == null || !currentOwner) return;
+    switch (choice) {
+      case 'practice':
+        practices(day);
+      case 'areas':
+        history(day, areas: true);
+      case 'history':
+        history(day);
+      case 'relax':
+        relax(day);
+      case 'pause':
+        pause(day, !day.paused);
+      case 'routine':
+        await editRoutine();
+      case 'reminder':
+        run(() => reminders(day.home));
+      case 'goals':
+        allGoals(day);
+      case 'me':
+        selectTab(PersonalTab.me);
+    }
+  }
+
+  void allGoals(CompanionDay day) {
+    push(
+      Scaffold(
+        appBar: AppBar(
+          title: const Text('全部目标'),
+          actions: [
+            IconButton(
+              tooltip: '添加目标',
+              icon: const Icon(Icons.add_rounded),
+              onPressed: () => run(() => goal(day.home)),
+            ),
+          ],
+        ),
+        body: SafeArea(
+          child: Consumer(
+            builder: (_, ref, _) {
+              final snapshot = ref.watch(personalHomeProvider(widget.account));
+              final value = snapshot.valueOrNull;
+              if (snapshot.hasError ||
+                  value == null ||
+                  value['companion_id'] != day.id ||
+                  value['adopted'] != true) {
+                return Center(
+                  child: TextButton(
+                    onPressed: () => refreshHome(),
+                    child: const Text('重新加载'),
+                  ),
+                );
+              }
+              final stored = CompanionDay(value);
+              return page(
+                'goals',
+                PersonalSettingsSection(
+                  title: '进行中和已暂停',
+                  children: [
+                    if (stored.goals
+                        .where((g) => g['finished'] != true)
+                        .isEmpty)
+                      const ListTile(title: Text('还没有进行中的目标')),
+                    for (final g in stored.goals.where(
+                      (g) => g['finished'] != true,
+                    ))
+                      ListTile(
+                        title: Text(g['title']),
+                        subtitle: Text(goalSchedule(g, stored.date)),
+                        trailing: g['paused'] == true
+                            ? TextButton(
+                                onPressed: () => run(() async {
+                                  await stored.post(
+                                    api,
+                                    '/goals/${g["id"]}/resume',
+                                  );
+                                }),
+                                child: const Text('恢复'),
+                              )
+                            : const Icon(Icons.chevron_right_rounded),
+                        onTap: () => run(() => adjust(stored, g, null)),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget adoption(Json home) {
+    final coat = ref.watch(pigChoiceProvider);
+    return RefreshIndicator(
+      onRefresh: refreshHome,
+      child: CompanionWelcome(
+        available: home['enrollment_open'] != false,
+        coat: coat ?? 'rose',
+        onColor: (value) => ref.read(pigChoiceProvider.notifier).state = value,
+        onSkip: () => selectTab(PersonalTab.me),
+        onAdopt: () => run(
           () => chooseAdoption(
             context,
             (home['starter_goals'] as List? ?? []).whereType<String>().toList(),
+            coat: coat ?? 'rose',
             onAdopt: (choice) async {
               if (!currentOwner) return;
               await api.post('/adopt', {
                 'name': choice.name,
+                'coat': ?coat,
                 if (choice.goal != null)
                   'first_goal': {
                     'title': choice.goal,
@@ -1031,205 +1398,292 @@ class _PersonalState extends ConsumerState<_PersonalBody>
           ),
           refreshOnError: true,
         ),
-        child: const Text('领养伙伴'),
       ),
-    ],
+    );
+  }
+
+  Widget page(String name, Widget child, {Object? space}) => RefreshIndicator(
+    onRefresh: refreshHome,
+    child: SingleChildScrollView(
+      key: PageStorageKey((widget.account, space, name)),
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 24),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 600),
+          child: SizedBox(width: double.infinity, child: child),
+        ),
+      ),
+    ),
   );
+
+  Widget unavailable(Object error, Json? h, PersonalTab active) {
+    final showPet =
+        h?['adopted'] == true &&
+        active == PersonalTab.today &&
+        isPersonalConnectionFailure(error);
+    final at = syncedAt;
+    return SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          if (showPet) scene(h!, offline: true),
+          const SizedBox(height: 26),
+          Text(
+            showPet ? '这里是上次见到的伙伴。重新连接后就能查看今天的小事。' : personalError(error),
+            textAlign: TextAlign.center,
+          ),
+          if (isPersonalConnectionFailure(error) && at != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 9),
+              child: Text(
+                '上次同步  ${at.month} 月 ${at.day} 日  ${TimeOfDay.fromDateTime(at).format(context)}',
+                textAlign: TextAlign.center,
+              ),
+            ),
+          const SizedBox(height: 12),
+          Center(
+            child: OutlinedButton.icon(
+              icon: const Icon(Icons.refresh),
+              label: const Text('重新加载'),
+              onPressed: () =>
+                  ref.invalidate(personalHomeProvider(widget.account)),
+            ),
+          ),
+          if (showPet)
+            TextButton(
+              onPressed: () => practices(CompanionDay(h!)),
+              child: const Text('先做个放松练习'),
+            ),
+          if (active == PersonalTab.me) ...[
+            if (ref.watch(authProvider).user?.familyId != null)
+              ListTile(
+                leading: const Icon(Icons.cottage_rounded),
+                tileColor: widget.familyPanel != null
+                    ? PersonalPalette.sage
+                    : null,
+                title: const Text('家庭'),
+                onTap: () => run(
+                  () =>
+                      openFamilySpace(context, ref, panel: widget.familyPanel),
+                  refreshOnSuccess: false,
+                ),
+              ),
+            ListTile(
+              title: const Text('退出登录'),
+              leading: const Icon(Icons.logout_rounded),
+              onTap: () => run(
+                () => ref.read(authProvider.notifier).logout(),
+                refreshOnSuccess: false,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget content(Json home, PersonalTab currentTab) {
+    final day = CompanionDay(home);
+    if (currentTab == PersonalTab.today) {
+      return day.adopted ? today(day) : adoption(home);
+    }
+    return SafeArea(
+      bottom: false,
+      child: page(
+        currentTab.name,
+        switch (currentTab) {
+          PersonalTab.me => settings(home),
+          PersonalTab.shop || PersonalTab.bag => wardrobe(day),
+          PersonalTab.friends => PersonalFriends(
+            day: day,
+            onRefresh: () => refreshHome(afterAction: true),
+          ),
+          PersonalTab.rewards => PersonalRewards(
+            day: day,
+            onRefresh: () => refreshHome(afterAction: true),
+            onAction: (action) {
+              switch (action) {
+                case 'practice':
+                  practices(day);
+                case 'premium':
+                  run(pay);
+                case 'weekly':
+                  history(day, areas: true);
+                case 'egg':
+                  selectTab(PersonalTab.bag, egg: true);
+                case 'pet':
+                  selectTab(PersonalTab.today);
+                  message('轻轻摸一摸${day.name}吧。');
+                default:
+                  selectTab(PersonalTab.today);
+              }
+            },
+          ),
+          PersonalTab.today => throw StateError('今天的场景单独布局'),
+        },
+        space: (day.id, openEgg),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(personalHomeProvider(widget.account));
-    final disconnected = isPersonalConnectionFailure(state.error);
-    final h = state.hasError && !disconnected ? null : state.valueOrNull;
+    final provider = personalHomeProvider(widget.account);
+    final state = ref.watch(provider);
+    ref.listen(provider, (previous, next) {
+      if (next.hasError &&
+          !isPersonalConnectionFailure(next.error) &&
+          currentOwner) {
+        needsFreshHome = true;
+        unawaited(CompanionWidget.clear());
+      }
+      if (!next.hasValue || next.hasError || next.isLoading) return;
+      needsFreshHome = false;
+      syncedAt = DateTime.now();
+      final home = next.requireValue;
+      if (currentOwner) {
+        final day = CompanionDay(home);
+        if (!day.adopted) {
+          unawaited(CompanionWidget.clear());
+        } else {
+          final state = switch (day.trip) {
+            {'ready': false} => 'away',
+            {'answer': null} => 'story',
+            null => day.paused ? 'rest' : 'home',
+            _ => 'rest',
+          };
+          unawaited(
+            CompanionWidget.update(
+              coat: day.coat,
+              state: state,
+              returnsAt: state == 'away'
+                  ? DateTime.tryParse(day.trip?['returns_at'] as String? ?? '')
+                  : null,
+            ),
+          );
+        }
+      }
+      if (previous?.valueOrNull?['companion_id'] != home['companion_id']) {
+        pendingTaps.clear();
+        lastPet = null;
+        visitStreak = null;
+        reaction = '';
+        openEgg = false;
+      } else if (pendingTaps.isNotEmpty) {
+        final day = CompanionDay(home);
+        final counts = {
+          for (final g in day.goals) g['id']: (g['count'] ?? 0, g['revision']),
+        };
+        pendingTaps.removeWhere(
+          (key, _) =>
+              day.id != key.$1 ||
+              day.date != key.$2 ||
+              counts[key.$3] != (key.$4, key.$5),
+        );
+      }
+      if (home['visit_streak'] case final int latest) {
+        visitStreak = latest;
+      }
+      if (home['adopted'] == true && ref.read(pigChoiceProvider) != null) {
+        ref.invalidate(pigChoiceProvider);
+      }
+      if (home.containsKey('paused') &&
+          widget.account != null &&
+          currentOwner) {
+        unawaited(
+          CompanionReminders.setPaused(
+            uid,
+            home['paused'] == true,
+            () => currentOwner,
+          ),
+        );
+      }
+      if (widget.account != null && currentOwner) {
+        unawaited(CompanionReminders.syncGoals(uid, home, () => currentOwner));
+      }
+    });
+    // A different personal route can share the old provider's cached error.
+    // An offline preview requires a successful read in THIS mounted screen.
+    final previewAllowed =
+        syncedAt != null && isPersonalConnectionFailure(state.error);
+    final h =
+        needsFreshHome ||
+            (state.hasError && !previewAllowed) ||
+            (state.isLoading && syncedAt == null)
+        ? null
+        : state.valueOrNull;
     final account = widget.account;
     if (h != null && account != null && !state.hasError) {
       WidgetsBinding.instance.addPostFrameCallback((_) => recordVisit(account));
     }
-    final adopted = h?['adopted'] == true;
-    final visibleTabs = adopted ? const [0, 1, 2, 3] : const [0, 3];
-    final currentTab = visibleTabs.contains(tab) ? tab : 0;
-    const titles = ['今天', '旅行手记', '装扮与房间', '我的'];
-    const destinations = [
-      NavigationDestination(
-        icon: Icon(Icons.wb_sunny_outlined),
-        selectedIcon: Icon(Icons.wb_sunny),
-        label: '今天',
-      ),
-      NavigationDestination(
-        icon: Icon(Icons.auto_stories_outlined),
-        selectedIcon: Icon(Icons.auto_stories),
-        label: '手记',
-      ),
-      NavigationDestination(
-        icon: Icon(Icons.checkroom_outlined),
-        selectedIcon: Icon(Icons.checkroom),
-        label: '装扮',
-      ),
-      NavigationDestination(
-        icon: Icon(Icons.person_outline),
-        selectedIcon: Icon(Icons.person),
-        label: '我的',
-      ),
-    ];
-    final theme = Theme.of(context);
+    final day = CompanionDay(h ?? const {});
+    final active = day.adopted || tab == PersonalTab.me
+        ? tab
+        : PersonalTab.today;
     return Scaffold(
-      appBar: AppBar(
-        centerTitle: false,
-        automaticallyImplyLeading: false,
-        titleSpacing: 18,
-        title: Text(
-          currentTab == 0 && adopted ? '${h!["name"]}的今天' : titles[currentTab],
-          overflow: TextOverflow.ellipsis,
-          style: theme.textTheme.headlineSmall?.copyWith(
-            fontWeight: FontWeight.bold,
-            color: PersonalPalette.ink,
-          ),
-        ),
-        actions: [
-          if (adopted && !state.hasError)
-            Padding(
-              padding: const EdgeInsets.only(right: 16),
-              child: Semantics(
-                label: '星星余额，${h!["stars"]}颗',
-                excludeSemantics: true,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: PersonalPalette.honey,
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 5,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(
-                          Icons.star_rounded,
-                          size: 20,
-                          color: PersonalPalette.amber,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          '${h["stars"]}',
-                          style: theme.textTheme.labelLarge?.copyWith(
-                            color: PersonalPalette.amber,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+      appBar: active == PersonalTab.today
+          ? null
+          : AppBar(
+              automaticallyImplyLeading: false,
+              title: Text(
+                active.label,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 24,
                 ),
+              ),
+              centerTitle: false,
+              titleSpacing: 20,
+              actions: [
+                if (day.adopted && !state.hasError)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 16),
+                    child: StarBalance(
+                      stars: day.stars,
+                      onTap: active == PersonalTab.shop
+                          ? null
+                          : () => selectTab(PersonalTab.shop),
+                    ),
+                  ),
+              ],
+            ),
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: AbsorbPointer(
+              absorbing: busy,
+              child: state.when(
+                loading: () => const Center(child: CircularProgressIndicator()),
+                error: (e, _) => unavailable(e, h, active),
+                data: (home) => h == null
+                    ? const Center(child: CircularProgressIndicator())
+                    : content(home, active),
+              ),
+            ),
+          ),
+          if (busy)
+            Positioned(
+              top: MediaQuery.paddingOf(context).top,
+              left: 0,
+              right: 0,
+              child: const IgnorePointer(
+                child: LinearProgressIndicator(minHeight: 2),
               ),
             ),
         ],
       ),
-      body: SafeArea(
-        bottom: false,
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: AbsorbPointer(
-                absorbing: busy,
-                child: state.when(
-                  loading: () =>
-                      const Center(child: CircularProgressIndicator()),
-                  error: (e, _) {
-                    final showPet = disconnected && adopted && currentTab == 0;
-                    return ListView(
-                      padding: const EdgeInsets.all(16),
-                      children: [
-                        Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 600),
-                            child: Column(
-                              children: [
-                                if (showPet) scene(h!, offline: true),
-                                const SizedBox(height: 16),
-                                Text(
-                                  showPet
-                                      ? '这里是上次见到的伙伴。重新连接后就能查看今天的小事。'
-                                      : personalError(e),
-                                  textAlign: TextAlign.center,
-                                ),
-                                const SizedBox(height: 12),
-                                OutlinedButton.icon(
-                                  icon: const Icon(Icons.refresh),
-                                  label: const Text('重新加载'),
-                                  onPressed: () => ref.invalidate(
-                                    personalHomeProvider(widget.account),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
-                  data: (home) => RefreshIndicator(
-                    onRefresh: refreshHome,
-                    child: ListView(
-                      key: PageStorageKey(
-                        'personal-$account-$currentTab-$adopted',
-                      ),
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                      children: [
-                        Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 600),
-                            child: currentTab == 3
-                                ? settings(home)
-                                : !adopted
-                                ? (home['enrollment_open'] == false
-                                      ? Column(
-                                          children: [
-                                            const SizedBox(height: 24),
-                                            const Text('个人伙伴暂缓开放领养。'),
-                                            TextButton(
-                                              onPressed: () =>
-                                                  setState(() => tab = 3),
-                                              child: const Text('查看家庭空间'),
-                                            ),
-                                          ],
-                                        )
-                                      : adoption(home))
-                                : switch (currentTab) {
-                                    0 => today(home),
-                                    1 => journal(home),
-                                    _ => wardrobe(),
-                                  },
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            if (busy)
-              const Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: LinearProgressIndicator(minHeight: 2),
-              ),
-          ],
-        ),
-      ),
-      bottomNavigationBar: DecoratedBox(
-        decoration: const BoxDecoration(
-          border: Border(top: BorderSide(color: PersonalPalette.line)),
-        ),
-        child: NavigationBar(
-          height: 66,
-          selectedIndex: visibleTabs.indexOf(currentTab),
-          onDestinationSelected: busy
-              ? null
-              : (index) => setState(() => tab = visibleTabs[index]),
-          destinations: [for (final index in visibleTabs) destinations[index]],
+      bottomNavigationBar: PersonalNavigation(
+        active: active,
+        adopted: day.adopted,
+        onChanged: busy ? null : selectTab,
+        avatar: Piglet(
+          size: 30,
+          faceOnly: true,
+          animate: false,
+          experience: day.experience,
+          coat: day.coat,
+          head: day.slot('head'),
         ),
       ),
     );

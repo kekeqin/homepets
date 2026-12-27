@@ -1,15 +1,19 @@
 import 'package:flutter/material.dart';
 
 abstract final class PersonalPalette {
-  static const paper = Color(0xfffaf7ee);
-  static const surface = Color(0xfffffcf5);
-  static const ink = Color(0xff2c3d35);
-  static const muted = Color(0xff506457);
-  static const pine = Color(0xff315d4c);
-  static const sage = Color(0xffdeebdf);
-  static const amber = Color(0xff84540d);
-  static const honey = Color(0xfffae8bc);
-  static const line = Color(0xffd9ded1);
+  static const paper = Color(0xfff3f9f5);
+  static const surface = Color(0xffffffff);
+  static const ink = Color(0xff183c48);
+  static const muted = Color(0xff496568);
+  static const pine = Color(0xff14745b);
+  static const sage = Color(0xffd9f3e6);
+  static const amber = Color(0xff8b540d);
+  static const honey = Color(0xffffeec1);
+  static const line = Color(0xffdbe9e5);
+  static const energy = Color(0xffffb136);
+  static const meadow = Color(0xffa4df90);
+  static const sky = Color(0xffade3fa);
+  static const blush = Color(0xffffe5df);
 }
 
 InputDecoration personalFieldDecoration({String? labelText, String? hintText}) {
@@ -45,20 +49,26 @@ ThemeData personalTheme(ThemeData base) {
     onSurfaceVariant: PersonalPalette.muted,
     outlineVariant: PersonalPalette.line,
   );
-  return base.copyWith(
+  // The family game's decorative font is unsuitable for long goal names.
+  final material = ThemeData(
+    useMaterial3: true,
+    platform: base.platform,
+    colorScheme: colors,
+  );
+  return material.copyWith(
     colorScheme: colors,
     scaffoldBackgroundColor: PersonalPalette.paper,
-    textTheme: base.textTheme.apply(
+    textTheme: material.textTheme.apply(
       bodyColor: PersonalPalette.ink,
       displayColor: PersonalPalette.ink,
     ),
-    appBarTheme: base.appBarTheme.copyWith(
+    appBarTheme: material.appBarTheme.copyWith(
       elevation: 0,
       scrolledUnderElevation: 0,
       backgroundColor: PersonalPalette.paper,
       foregroundColor: PersonalPalette.ink,
     ),
-    cardTheme: base.cardTheme.copyWith(
+    cardTheme: material.cardTheme.copyWith(
       margin: EdgeInsets.zero,
       elevation: 0,
       color: PersonalPalette.surface,
@@ -80,7 +90,7 @@ ThemeData personalTheme(ThemeData base) {
         ),
       ),
       labelTextStyle: WidgetStateProperty.resolveWith(
-        (states) => base.textTheme.labelMedium?.copyWith(
+        (states) => material.textTheme.labelMedium?.copyWith(
           fontWeight: states.contains(WidgetState.selected)
               ? FontWeight.bold
               : FontWeight.normal,
@@ -90,9 +100,33 @@ ThemeData personalTheme(ThemeData base) {
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
-        minimumSize: const Size(48, 48),
+        minimumSize: const Size(48, 52),
+        textStyle: material.textTheme.labelLarge?.copyWith(
+          fontSize: 16,
+          fontWeight: FontWeight.w700,
+        ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        textStyle: material.textTheme.labelLarge?.copyWith(
+          fontWeight: FontWeight.w700,
+          fontSize: 15,
+        ),
+      ),
+    ),
+    bottomSheetTheme: const BottomSheetThemeData(
+      backgroundColor: PersonalPalette.paper,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+    ),
+    snackBarTheme: const SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: PersonalPalette.ink,
+      actionTextColor: PersonalPalette.sage,
     ),
     dividerColor: PersonalPalette.line,
   );

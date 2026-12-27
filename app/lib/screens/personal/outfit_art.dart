@@ -3,7 +3,12 @@ import 'package:flutter/material.dart';
 /// Draws accessories in the companion's local coordinates so catalog art and
 /// the actual outfit have the same silhouette and fabric.
 void paintCompanionOutfit(Canvas canvas, {String head = '', String neck = ''}) {
-  const ink = Color(0xff52443e);
+  final ink = switch ((head.isEmpty ? neck : head).split('_').first) {
+    'sea' => const Color(0xff396583),
+    'night' => const Color(0xff684c79),
+    'rain' => const Color(0xff44735c),
+    _ => const Color(0xff9e513d),
+  };
   void piece(Path path, Color color) {
     canvas.drawPath(path, Paint()..color = color);
     canvas.drawPath(
@@ -11,16 +16,16 @@ void paintCompanionOutfit(Canvas canvas, {String head = '', String neck = ''}) {
       Paint()
         ..color = ink
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.7
+        ..strokeWidth = 2.1
         ..strokeJoin = StrokeJoin.round,
     );
   }
 
   Color fabric(String id) => switch (id.split('_').first) {
-    'sea' => const Color(0xff5c9caa),
-    'night' => const Color(0xff8986b4),
-    'rain' => const Color(0xff789868),
-    _ => const Color(0xffda9864),
+    'sea' => const Color(0xff4b9dd0),
+    'night' => const Color(0xff937acc),
+    'rain' => const Color(0xff69b582),
+    _ => const Color(0xffffac56),
   };
 
   if (neck == 'rain_neck') {
@@ -41,7 +46,7 @@ void paintCompanionOutfit(Canvas canvas, {String head = '', String neck = ''}) {
       const Offset(-3, -29),
       const Offset(14, -20),
       Paint()
-        ..color = const Color(0xffc2d29e)
+        ..color = const Color(0xffd4ef9b)
         ..strokeWidth = 2,
     );
   } else if (neck == 'sea_neck') {
@@ -87,29 +92,47 @@ void paintCompanionOutfit(Canvas canvas, {String head = '', String neck = ''}) {
     piece(
       Path()
         ..moveTo(0, -35)
-        ..lineTo(2, -31)
-        ..lineTo(6, -29)
-        ..lineTo(2, -27)
-        ..lineTo(0, -23)
-        ..lineTo(-2, -27)
-        ..lineTo(-6, -29)
-        ..lineTo(-2, -31)
+        ..lineTo(2, -29)
+        ..lineTo(8, -27)
+        ..lineTo(2, -24)
+        ..lineTo(0, -18)
+        ..lineTo(-2, -24)
+        ..lineTo(-8, -27)
+        ..lineTo(-2, -29)
         ..close(),
       const Color(0xffffd377),
     );
   } else if (neck.isNotEmpty) {
     piece(
       Path()
-        ..moveTo(-30, -37)
-        ..quadraticBezierTo(0, -27, 32, -38)
-        ..lineTo(32, -30)
-        ..lineTo(17, -25)
-        ..lineTo(24, -12)
-        ..lineTo(11, -16)
-        ..lineTo(6, -26)
-        ..quadraticBezierTo(-16, -24, -30, -30)
+        ..moveTo(-30, -40)
+        ..quadraticBezierTo(0, -31, 32, -41)
+        ..quadraticBezierTo(38, -30, 30, -26)
+        ..lineTo(18, -23)
+        ..lineTo(25, -9)
+        ..lineTo(11, -11)
+        ..lineTo(5, -23)
+        ..quadraticBezierTo(-16, -22, -30, -26)
+        ..quadraticBezierTo(-37, -32, -30, -40)
         ..close(),
       fabric(neck),
+    );
+    canvas.drawPath(
+      Path()
+        ..moveTo(10, -15)
+        ..lineTo(21, -14)
+        ..moveTo(-19, -35)
+        ..lineTo(-21, -26)
+        ..moveTo(-12, -34)
+        ..lineTo(-14, -25),
+      Paint()
+        ..color = const Color(0xffffe8b8)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3,
+    );
+    piece(
+      Path()..addOval(const Rect.fromLTWH(2, -34, 16, 13)),
+      const Color(0xffffd280),
     );
   }
   if (head == 'night_head') {
@@ -159,7 +182,7 @@ void paintCompanionOutfit(Canvas canvas, {String head = '', String neck = ''}) {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = 3
-        ..color = const Color(0xffc2d29e),
+        ..color = const Color(0xffd4ef9b),
     );
   } else if (head.isNotEmpty) {
     piece(
@@ -171,6 +194,24 @@ void paintCompanionOutfit(Canvas canvas, {String head = '', String neck = ''}) {
         ..quadraticBezierTo(17, -76, -27, -82)
         ..close(),
       fabric(head),
+    );
+    canvas.drawPath(
+      Path()
+        ..moveTo(-26, -83)
+        ..quadraticBezierTo(-12, -90, 26, -88),
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2
+        ..color = ink,
+    );
+    piece(
+      Path()..addOval(const Rect.fromLTWH(-6, -110, 11, 6)),
+      const Color(0xffffd280),
+    );
+    canvas.drawCircle(
+      const Offset(-11, -95),
+      4,
+      Paint()..color = const Color(0xffffe8b8),
     );
   }
 }

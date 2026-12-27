@@ -114,7 +114,7 @@ class _PersonalApi extends Fake implements PersonalService {
           'premium': false,
         },
       ],
-      'equipped': [],
+      'equipped': [if (displayedKeepsake != null) 'find_0'],
       'owned': answered ? ['find_0'] : [],
       'premium': false,
       'places': ['雨后庭院', '潮汐书屋'],
@@ -272,6 +272,93 @@ class _GoalReceiptApi extends _PersonalApi {
   }
 }
 
+class _DeletedOffline extends _PersonalApi {
+  Completer<void>? delay;
+  bool removed = false;
+  bool offline = true;
+
+  @override
+  Future<Json> home() async {
+    if (removed && offline) {
+      throw DioException(
+        requestOptions: RequestOptions(path: '/api/personal'),
+        type: DioExceptionType.connectionTimeout,
+      );
+    }
+    return {
+      ...await super.home(),
+      if (!removed) 'companion_id': 'deleted-space',
+      if (!removed) 'coat': 'rose',
+    };
+  }
+
+  @override
+  Future<void> eraseCompanion(String companionId, String proof) async {
+    expect(companionId, 'deleted-space');
+    expect(proof, 'delete-proof');
+    await delay?.future;
+    removed = true;
+    adopted = false;
+  }
+}
+
+class _CountingApi extends _PersonalApi {
+  int? revision;
+  final receipts = <String>[];
+  int count = 0;
+
+  @override
+  Future<Json> home() async => {
+    ...await super.home(),
+    'companion_id': 'my-pig',
+    'coat': 'rose',
+    'goals': [
+      {
+        'id': 1,
+        'title': '浇花',
+        if (revision != null) 'revision': revision,
+        'weekdays': '1234567',
+        'visible': true,
+        'done': false,
+        'count': count,
+        'target': 3,
+      },
+    ],
+    'egg': {'count': 1, 'target': 7},
+  };
+
+  @override
+  Future<Json> readInSpace(
+    String companionId,
+    String path, {
+    required String day,
+    Json? query,
+  }) async {
+    expect(path, '/rewards');
+    return {'daily': [], 'weekly': [], 'months': [], 'enabled': true};
+  }
+
+  @override
+  Future<Json> postInSpace(
+    String companionId,
+    String path, {
+    String? day,
+    Json? data,
+  }) async {
+    expect(path, '/goals/1/complete');
+    receipts.add(data!['submission_id'] as String);
+    if (revision != null) {
+      expect(data['expected_revision'], revision);
+      // Another device undid the original tap before we could read home.
+      revision = revision! + 2;
+      return {'credited': false};
+    }
+    // The first projection still shows count 0 after a successful response.
+    if (receipts.length >= 2) count = receipts.toSet().length;
+    return {'credited': false};
+  }
+}
+
 class _ProfileApi extends _PersonalApi {
   String name = '团栗';
   int attempts = 0;
@@ -394,6 +481,198 @@ Future<void> nextFrame(WidgetTester tester) async {
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
+  for (final navigating in [false, true]) {
+    testWidgets('删除个人空间成功后遇上网络超时，不再显示旧伙伴或练习目标（切换路由 $navigating）', (
+      tester,
+    ) async {
+      const channel = MethodChannel('pickstarpet/reminders');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (method) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final api = _DeletedOffline()..adopted = true;
+      if (navigating) api.delay = Completer<void>();
+      api.verification.complete('delete-proof');
+      final container = ProviderContainer(
+        overrides: [
+          personalServiceProvider.overrideWithValue(api),
+          authServiceProvider.overrideWithValue(_Account()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container
+          .read(authProvider.notifier)
+          .login('13800000001', '123456');
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: PersonalScreen()),
+        ),
+      );
+      await nextFrame(tester);
+      expect(find.bySemanticsLabel('摸摸星芽'), findsOneWidget);
+      Future<void> select(String label) async {
+        final button = find.text(label).last;
+        await tester.ensureVisible(button);
+        await nextFrame(tester);
+        await tester.tap(button);
+        await nextFrame(tester);
+      }
+
+      await select('我的');
+      await select('数据管理');
+      await select('删除个人空间');
+      await select('确定');
+      await select('确定');
+      await tester.enterText(find.byType(TextFormField), '123456');
+      await select('确定');
+      if (navigating) {
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              home: PersonalScreen(key: ValueKey('from-widget')),
+            ),
+          ),
+        );
+        await nextFrame(tester);
+        api.delay!.complete();
+        await nextFrame(tester);
+      }
+      expect(api.removed, isTrue);
+      expect(find.text('重新加载'), findsOneWidget);
+      expect(find.bySemanticsLabel('摸摸星芽'), findsNothing);
+      expect(find.text('先做个放松练习'), findsNothing);
+      expect(find.text('喝几口水'), findsNothing);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            home: PersonalScreen(key: ValueKey('back-from-family')),
+          ),
+        ),
+      );
+      await nextFrame(tester);
+      expect(find.bySemanticsLabel('摸摸星芽'), findsNothing);
+      expect(find.text('先做个放松练习'), findsNothing);
+      api.offline = false;
+      await select('重新加载');
+      expect(find.text('领养伙伴'), findsOneWidget);
+    });
+  }
+
+  testWidgets('另一台设备刚刚撤销时，同一计数可以重新打卡', (tester) async {
+    final api = _CountingApi()
+      ..adopted = true
+      ..revision = 0;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen()),
+      ),
+    );
+    await nextFrame(tester);
+    for (var i = 0; i < 2; i++) {
+      final button = find.byKey(const ValueKey('check-1'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await nextFrame(tester);
+    }
+    expect(api.receipts.toSet(), hasLength(2));
+    expect(api.revision, 4);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('相同旧快照的重复点击复用收据，计数改变后才提交下一次', (tester) async {
+    final api = _CountingApi()..adopted = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen()),
+      ),
+    );
+    await nextFrame(tester);
+    expect(find.text('今天轻松一点'), findsNothing);
+    for (var i = 0; i < 3; i++) {
+      final check = find.byKey(const ValueKey('check-1'));
+      await tester.ensureVisible(check);
+      await tester.tap(check);
+      await nextFrame(tester);
+    }
+    expect(api.receipts, hasLength(3));
+    expect(api.receipts[1], api.receipts[0]);
+    expect(api.receipts[2], isNot(api.receipts[1]));
+    expect(api.count, 2);
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('奖励中的伙伴蛋直达背包孵化页，再从底栏进入时打开衣橱', (tester) async {
+    final api = _CountingApi()..adopted = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen()),
+      ),
+    );
+    await nextFrame(tester);
+    await tester.tap(find.byKey(const ValueKey('tab-rewards')));
+    await nextFrame(tester);
+    await tester.ensureVisible(find.text('照顾一枚蛋'));
+    await tester.tap(find.text('照顾一枚蛋'));
+    await nextFrame(tester);
+    expect(find.text('小伙伴的蛋'), findsOneWidget);
+    expect(find.text('浇花'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('tab-today')));
+    await nextFrame(tester);
+    await tester.tap(find.byKey(const ValueKey('tab-bag')));
+    await nextFrame(tester);
+    expect(find.text('小伙伴的蛋'), findsNothing);
+    expect(find.text('逛逛商店'), findsOneWidget);
+  });
+
+  testWidgets('原有伙伴打开今天，六项导航里只有我的可以进家庭', (tester) async {
+    final api = _PersonalApi()..adopted = true;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen()),
+      ),
+    );
+    await nextFrame(tester);
+    for (final label in ['今天', '奖励', '商店', '好友', '背包', '我的']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.text('家庭'), findsNothing);
+    expect(find.text('今天的小事'), findsOneWidget);
+    expect(
+      tester.widget<CompanionScene>(find.byType(CompanionScene)).edgeToEdge,
+      isTrue,
+    );
+    await tester.tap(find.text('我的'));
+    await nextFrame(tester);
+    expect(find.text('家庭'), findsOneWidget);
+    expect(find.text('旅行手记'), findsOneWidget);
+    expect(find.text('私密心情'), findsOneWidget);
+    expect(api.calls, isNot(contains('/family')));
+  });
+
+  testWidgets('旧家庭链接在未领养时只高亮家庭按钮，不能自己创建家庭', (tester) async {
+    final api = _PersonalApi();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: PersonalScreen(familyPanel: 'tasks')),
+      ),
+    );
+    await nextFrame(tester);
+    expect(find.text('家庭'), findsOneWidget);
+    expect(find.text('领养伙伴'), findsNothing);
+    expect(api.calls, isNot(contains('/family')));
+    await tester.tap(find.text('今天').last);
+    await nextFrame(tester);
+    expect(find.text('家庭'), findsNothing);
+    expect(find.text('领养伙伴'), findsOneWidget);
+  });
+
   testWidgets('下拉刷新、定时同步和切回前台共用进行中的首页请求', (tester) async {
     final api = _PersonalApi()..adopted = true;
     await tester.pumpWidget(
@@ -421,7 +700,7 @@ void main() {
     await Future.wait([first, second]);
     await nextFrame(tester);
     expect(api.homeLoads - loads, 1);
-    expect(find.text('团团的今天'), findsOneWidget);
+    expect(find.bySemanticsLabel('摸摸团团'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -444,15 +723,15 @@ void main() {
     await nextFrame(tester);
     final loads = api.homeLoads;
     api.pendingHome = null;
-    final goal = find.text('喝几口水');
+    final goal = find.byKey(const ValueKey('check-1'));
     await tester.ensureVisible(goal);
     await tester.tap(goal);
     await nextFrame(tester);
     expect(api.homeLoads - loads, 1);
-    expect(find.text('准备好了，出发'), findsOneWidget);
+    expect(find.text('一起出发'), findsOneWidget);
     pending.complete(outdated);
     await nextFrame(tester);
-    expect(find.text('准备好了，出发'), findsOneWidget);
+    expect(find.text('一起出发'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -465,7 +744,7 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    for (final label in ['装扮', '主题商店', '水手帽']) {
+    for (final label in ['商店', '水手帽']) {
       final target = find.text(label).last;
       await tester.ensureVisible(target);
       await tester.tap(target);
@@ -494,6 +773,7 @@ void main() {
       ..answered = true
       ..older = true
       ..displayedKeepsake = {
+        ..._PersonalApi().trip,
         'title': '风的铃声',
         'answers': ['记住节拍', '跟着哼唱'],
         'answer': 1,
@@ -505,7 +785,12 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    expect(find.text('看到「风的铃声」，我就想起你说的那句「跟着哼唱」。'), findsOneWidget);
+    expect(find.textContaining('跟着哼唱'), findsNothing);
+    await tester.tap(find.bySemanticsLabel('透明的叶子'));
+    await nextFrame(tester);
+    expect(find.text('风的铃声'), findsOneWidget);
+    expect(find.text('你说：跟着哼唱'), findsOneWidget);
+    expect(api.calls, contains('/journeys/7/read'));
     await tester.pumpWidget(const SizedBox());
   });
   testWidgets('从成长入口查看相遇日期，改名失败保留草稿，成功后首页更新', (tester) async {
@@ -517,7 +802,9 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    await tester.tap(find.byTooltip('查看伙伴资料与成长'));
+    await tester.tap(find.text('我的'));
+    await nextFrame(tester);
+    await tester.tap(find.text('团栗'));
     await nextFrame(tester);
     expect(find.text('我们相遇在 2026年11月2日'), findsOneWidget);
     await tester.tap(find.text('修改名字'));
@@ -531,7 +818,10 @@ void main() {
     expect(find.text('连接未成功，请检查网络后重试。'), findsOneWidget);
     await tester.tap(find.text('保存名字'));
     await nextFrame(tester);
-    expect(find.text('晚栗的今天'), findsOneWidget);
+    expect(find.text('晚栗'), findsOneWidget);
+    await tester.tap(find.text('今天'));
+    await nextFrame(tester);
+    expect(find.bySemanticsLabel('摸摸晚栗'), findsOneWidget);
     expect(find.byType(CompanionProfile), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
@@ -548,12 +838,16 @@ void main() {
         ),
       );
       await nextFrame(tester);
-      final goal = find.text('喝几口水');
-      await tester.ensureVisible(goal);
+      final goal = find.byKey(const ValueKey('check-1'));
       await tester.tap(goal);
       await nextFrame(tester);
+      final scene = tester.widget<CompanionScene>(find.byType(CompanionScene));
+      expect(scene.message, credited ? '我又长大一点啦！' : '这件小事记下啦！');
+      expect(scene.celebrating, isTrue);
       expect(
-        find.text(credited ? '看，我长出新芽了！' : '这件小事今天已经记下了。'),
+        find.byWidgetPredicate(
+          (w) => w is Text && w.semanticsLabel == scene.message,
+        ),
         findsOneWidget,
       );
     });
@@ -614,7 +908,7 @@ void main() {
     );
     await nextFrame(tester);
     expect(find.byType(CompanionScene), findsNothing);
-    expect(find.text('星芽的今天'), findsNothing);
+    expect(find.bySemanticsLabel('摸摸星芽'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -630,7 +924,7 @@ void main() {
     expect(find.text('喝几口水'), findsNothing);
     expect(find.text('站起来伸个懒腰'), findsNothing);
     expect(find.text('看看天空'), findsOneWidget);
-    final add = find.text('添加目标');
+    final add = find.byKey(const Key('add-goal'));
     await tester.ensureVisible(add);
     await tester.tap(add);
     await nextFrame(tester);
@@ -696,7 +990,7 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    final add = find.text('添加目标');
+    final add = find.byKey(const Key('add-goal'));
     await tester.ensureVisible(add);
     await tester.tap(add);
     await nextFrame(tester);
@@ -707,7 +1001,7 @@ void main() {
     await auth.login('13800000002', '123456');
     await nextFrame(tester);
     expect(find.text('只属于第一个账号的目标'), findsNothing);
-    expect(find.text('星芽的今天'), findsNothing);
+    expect(find.bySemanticsLabel('摸摸星芽'), findsNothing);
     expect(find.text('喝几口水'), findsNothing);
     next.complete({'adopted': false});
     await nextFrame(tester);
@@ -754,13 +1048,13 @@ void main() {
       await nextFrame(tester);
     }
 
-    await press('准备好了，出发');
+    await press('一起出发');
     expect(find.text('雨后庭院'), findsOneWidget);
     expect(find.text('潮汐书屋'), findsOneWidget);
     expect(find.text('主题会员'), findsOneWidget);
     await press('取消');
     expect(find.text('今天去哪里？'), findsNothing);
-    await press('准备好了，出发');
+    await press('一起出发');
     accounts.id = 2;
     await auth.login('13800000002', '123456');
     await nextFrame(tester);
@@ -833,12 +1127,12 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    final target = find.text('喝几口水');
+    final target = find.byKey(const ValueKey('check-1'));
     await tester.ensureVisible(target);
     await tester.tap(target);
     await nextFrame(tester);
     expect(find.text('目标已由另一台设备完成'), findsOneWidget);
-    expect(find.text('准备好了，出发'), findsOneWidget);
+    expect(find.text('一起出发'), findsOneWidget);
     expect(api.calls.where((p) => p == '/goals/1/complete'), hasLength(1));
   });
 
@@ -858,8 +1152,7 @@ void main() {
       await nextFrame(tester);
     }
 
-    await tapLabel('装扮');
-    await tapLabel('主题商店');
+    await tapLabel('商店');
     await tapLabel('水手帽');
     await tapLabel('用 12 颗星星兑换');
     expect(find.text('这件装扮需要主题会员'), findsOneWidget);
@@ -889,8 +1182,8 @@ void main() {
       await nextFrame(tester);
     }
 
-    await tap('装扮');
-    await tap('免费小铺');
+    await tap('商店');
+    await tap('家具');
     await tap('陶土茶杯');
     await tap('用 6 颗星星兑换并摆放');
     expect(api.calls, contains('first-companion/redeem/cup?wear=true'));
@@ -918,7 +1211,7 @@ void main() {
     await nextFrame(tester);
     final pending = Completer<Json>();
     api.pendingHome = pending.future;
-    final goal = find.text('喝几口水');
+    final goal = find.byKey(const ValueKey('check-1'));
     await tester.tap(goal);
     await nextFrame(tester);
     await tester.tap(goal, warnIfMissed: false);
@@ -927,7 +1220,7 @@ void main() {
     api.pendingHome = null;
     pending.complete(await api.home());
     await nextFrame(tester);
-    expect(find.text('准备好了，出发'), findsOneWidget);
+    expect(find.text('一起出发'), findsOneWidget);
   });
 
   testWidgets('减少动态效果时角色静止，放大对白留在场景下方', (tester) async {
@@ -1044,7 +1337,7 @@ void main() {
     await tester.tap(find.text('返回首页'));
     await nextFrame(tester);
     expect(api.submitted, hasLength(1));
-    expect(find.text('星芽的今天'), findsOneWidget);
+    expect(find.bySemanticsLabel('摸摸星芽'), findsOneWidget);
   });
 
   testWidgets('领养前今天和我的各有独立入口', (tester) async {
@@ -1056,13 +1349,17 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    expect(find.byType(NavigationDestination), findsNWidgets(2));
+    expect(find.byKey(const ValueKey('tab-today')), findsOneWidget);
+    expect(find.byKey(const ValueKey('tab-me')), findsOneWidget);
+    for (final key in ['shop', 'friends', 'bag', 'rewards']) {
+      expect(find.byKey(ValueKey('tab-$key')), findsNothing);
+    }
     expect(find.text('领养伙伴'), findsOneWidget);
     await tester.tap(find.text('我的').last);
     await nextFrame(tester);
     expect(find.text('领养伙伴'), findsNothing);
     final loads = api.homeLoads;
-    await tester.tap(find.text('家庭空间'));
+    await tester.tap(find.text('家庭'));
     await nextFrame(tester);
     await tester.tap(find.text('取消'));
     await nextFrame(tester);
@@ -1094,12 +1391,12 @@ void main() {
     await tester.ensureVisible(find.text('0 / 1'));
     await nextFrame(tester);
     expect(find.bySemanticsLabel('出发能量，已完成 0 件，需要 1 件'), findsOneWidget);
-    final goal = find.text('喝几口水');
+    final goal = find.byKey(const ValueKey('check-1'));
     await tester.ensureVisible(goal);
     await tester.tap(goal);
     await nextFrame(tester);
     expect(api.calls, contains('/goals/1/complete'));
-    expect(find.text('准备好了，出发'), findsOneWidget);
+    expect(find.text('一起出发'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -1155,7 +1452,9 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    await tester.tap(find.text('手记'));
+    await tester.tap(find.text('我的'));
+    await nextFrame(tester);
+    await tester.tap(find.text('旅行手记'));
     await nextFrame(tester);
     await tester.tap(find.text('我的心情'));
     await nextFrame(tester);
@@ -1226,11 +1525,14 @@ void main() {
     await nextFrame(tester);
     final gentle = find.text('今天轻松一点');
     await tester.ensureVisible(gentle);
+    await nextFrame(tester);
     await tester.tap(gentle);
     await nextFrame(tester);
+    await tester.tap(find.text('确定'));
+    await nextFrame(tester);
     expect(api.calls, contains('/gentle'));
-    expect(find.text('准备好了，出发'), findsNothing);
-    await tester.tap(find.text('装扮').last);
+    expect(find.text('一起出发'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('tab-bag')));
     await nextFrame(tester);
     expect(
       tester.widget<CompanionScene>(find.byType(CompanionScene)).away,
@@ -1249,7 +1551,9 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    await tester.tap(find.text('手记'));
+    await tester.tap(find.text('我的'));
+    await nextFrame(tester);
+    await tester.tap(find.text('旅行手记'));
     await nextFrame(tester);
     await tester.tap(find.text('更早的旅行'));
     await nextFrame(tester);
@@ -1272,7 +1576,9 @@ void main() {
       ),
     );
     await nextFrame(tester);
-    await tester.tap(find.text('手记'));
+    await tester.tap(find.text('我的'));
+    await nextFrame(tester);
+    await tester.tap(find.text('旅行手记'));
     await nextFrame(tester);
     await tester.tap(find.text('透明的叶子'));
     await nextFrame(tester);
@@ -1356,8 +1662,9 @@ void main() {
         img.dispose();
       });
     }
-    await press('喝几口水');
-    await press('准备好了，出发');
+    await tester.tap(find.byKey(const ValueKey('check-1')));
+    await frame();
+    await press('一起出发');
     await press('雨后庭院');
     await press('夹进书里');
     expect(find.text('我把它夹在那一页了。'), findsOneWidget);
@@ -1372,16 +1679,25 @@ void main() {
         '/journeys/7/respond',
       ]),
     );
-    await press('手记');
+    await press('我的');
+    await press('旅行手记');
     expect(find.text('透明的叶子'), findsOneWidget);
     expect(find.text('验证身份后打开'), findsOneWidget);
-    await press('装扮');
+    await tester.tap(find.byType(BackButton));
+    await frame();
+    await frame();
+    expect(find.text('验证身份后打开'), findsNothing);
+    await press('背包');
+    await press('纪念品');
     await press('透明的叶子');
     await press('重温发现它的故事');
     expect(find.textContaining('你说：夹进书里'), findsOneWidget);
     expect(find.text('我把它夹在那一页了。'), findsOneWidget);
     await press('合上手记');
-    await press('我的');
+    await frame();
+    await tester.tap(find.byKey(const ValueKey('tab-me')));
+    await frame();
+    expect(find.text('旅行手记'), findsOneWidget);
     await press('管理目标');
     expect(find.text('每天'), findsOneWidget);
     await tester.ensureVisible(find.byTooltip('管理喝几口水'));

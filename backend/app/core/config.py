@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     DEBUG: bool = True
 
     PERSONAL_ENROLLMENT_OPEN: bool = True
+    PERSONAL_SOCIAL_OPEN: bool = False
     PERSONAL_TESTFLIGHT: bool = False
     DATABASE_URL: str | None = None
     TEST_DATABASE_URL: str = "sqlite:///./test.db"

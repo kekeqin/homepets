@@ -225,7 +225,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   bool _taskPanelExpanded = false;
   bool _taskPanelClosing = false;
   bool _taskPanelBackdropInteractive = false;
-  bool _clearTaskRouteAfterClose = false;
   int _taskPanelPageIndex = 0;
   double _taskPanelHorizontalDragOffset = 0;
   Rect? _taskPanelOriginRect;
@@ -354,9 +353,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
       _syncGameTasksFromServer();
       _syncGamePetsFromServer();
-      _didRequestInitialTaskPanel = false;
-      _didRequestInitialFamilyPanel = false;
-      _didRequestInitialShopPanel = false;
     }
 
     if (!oldWidget.openTasksPanelOnStart && widget.openTasksPanelOnStart) {
@@ -433,7 +429,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       if (!mounted) {
         return;
       }
-      _handleTaskStickerTap(clearRouteAfterClose: true);
+      _handleTaskStickerTap();
     });
   }
 
@@ -442,7 +438,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    _showFamilyPanel(clearRouteAfterClose: false);
+    _showFamilyPanel();
   }
 
   void _maybeOpenInitialFamilyPanel() {
@@ -455,11 +451,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       if (!mounted) {
         return;
       }
-      _showFamilyPanel(clearRouteAfterClose: true);
+      _showFamilyPanel();
     });
   }
 
-  Future<void> _showFamilyPanel({required bool clearRouteAfterClose}) async {
+  Future<void> _showFamilyPanel() async {
     if (_familyPanelVisible) {
       return;
     }
@@ -478,16 +474,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
 
     _game.shufflePetLayout();
-
-    if (!mounted || !clearRouteAfterClose) {
-      return;
-    }
-
-    final routerState = GoRouterState.of(context);
-    if (routerState.matchedLocation == '/home' &&
-        routerState.uri.queryParameters['panel'] == 'family') {
-      context.go('/home');
-    }
   }
 
   HomeGuideSnapshot get _homeGuideSnapshot {
@@ -672,7 +658,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         await _handleTaskStickerTap(advanceHomeGuideAfterClose: true);
         break;
       case HomeGuideStep.familyFrame:
-        await _showFamilyPanel(clearRouteAfterClose: false);
+        await _showFamilyPanel();
         await _advanceHomeGuide(step);
         break;
       case HomeGuideStep.petArea:
@@ -695,7 +681,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    _showShopComingSoonDialog(clearRouteAfterClose: false);
+    _showShopComingSoonDialog();
   }
 
   void _openPaywall() {
@@ -990,13 +976,11 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       if (!mounted) {
         return;
       }
-      _showShopComingSoonDialog(clearRouteAfterClose: true);
+      _showShopComingSoonDialog();
     });
   }
 
-  Future<void> _showShopComingSoonDialog({
-    required bool clearRouteAfterClose,
-  }) async {
+  Future<void> _showShopComingSoonDialog() async {
     if (_shopPanelVisible) {
       return;
     }
@@ -1057,16 +1041,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
     if (mounted) {
       _game.shufflePetLayout();
-    }
-
-    if (!mounted || !clearRouteAfterClose) {
-      return;
-    }
-
-    final routerState = GoRouterState.of(context);
-    if (routerState.matchedLocation == '/home' &&
-        routerState.uri.queryParameters['panel'] == 'shop') {
-      context.go('/home');
     }
   }
 
@@ -1136,7 +1110,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   }
 
   Future<void> _handleTaskStickerTap({
-    bool clearRouteAfterClose = false,
     bool advanceHomeGuideAfterClose = false,
   }) async {
     if (!mounted || _taskPanelVisible) {
@@ -1169,7 +1142,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       _taskPanelExpanded = true;
       _taskPanelClosing = false;
       _taskPanelBackdropInteractive = false;
-      _clearTaskRouteAfterClose = clearRouteAfterClose;
       _taskPanelPressedInteractionKey = null;
       _taskPanelPageIndex = _taskPanelPageIndex.clamp(
         0,
@@ -1191,7 +1163,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    final shouldClearRoute = _clearTaskRouteAfterClose;
     final shouldAdvanceHomeGuide = _advanceHomeGuideAfterTaskPanelClose;
     setState(() {
       _taskPanelClosing = true;
@@ -1211,7 +1182,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       _taskPanelVisible = false;
       _taskPanelClosing = false;
       _taskPanelBackdropInteractive = false;
-      _clearTaskRouteAfterClose = false;
       _advanceHomeGuideAfterTaskPanelClose = false;
       _taskPanelOriginRect = null;
       _taskPanelPressedInteractionKey = null;
@@ -1222,16 +1192,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       if (!mounted) {
         return;
       }
-    }
-
-    if (!shouldClearRoute) {
-      return;
-    }
-
-    final routerState = GoRouterState.of(context);
-    if (routerState.matchedLocation == '/home' &&
-        routerState.uri.queryParameters['panel'] == 'tasks') {
-      context.go('/home');
     }
   }
 
@@ -3151,7 +3111,14 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
               ),
               if (!shouldShowGuideOverlay && !_taskPanelVisible)
                 _FamilySpaceHeader(sceneHeight: size.height),
-              if (_taskPanelVisible) _buildAnimatedTaskPanelOverlay(size),
+              if (_taskPanelVisible)
+                PopScope(
+                  canPop: false,
+                  onPopInvokedWithResult: (didPop, _) {
+                    if (!didPop) unawaited(_hideTaskPanel());
+                  },
+                  child: _buildAnimatedTaskPanelOverlay(size),
+                ),
               if (shouldShowGuideOverlay)
                 Builder(
                   builder: (context) {

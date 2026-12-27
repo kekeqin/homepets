@@ -3,7 +3,6 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pickstarpet/screens/personal/companion_scene.dart';
 import 'package:pickstarpet/screens/personal/outfit_art.dart';
 import 'package:pickstarpet/screens/personal/personal_wardrobe.dart';
 import 'package:pickstarpet/screens/personal/room_object_art.dart';
@@ -52,6 +51,7 @@ void main() {
     List<String> equipped = const [],
     String? companionId,
     double scale = 1,
+    bool? shop,
   }) async {
     tester.view.physicalSize = const Size(320, 570);
     tester.view.devicePixelRatio = 1;
@@ -61,6 +61,16 @@ void main() {
     var shelf = WardrobeShelf.owned;
     final home = <String, dynamic>{
       'shop': items,
+      'coat': 'rose',
+      'name': '桃桃',
+      'day': '2026-12-28',
+      'egg': {'count': 0, 'target': 7},
+      'goals': [
+        {'id': 1, 'title': '喝水', 'weekdays': '1234567'},
+        {'id': 2, 'title': '做一次', 'weekdays': ''},
+        {'id': 3, 'title': '暂停的目标', 'weekdays': '12', 'paused': true},
+        {'id': 4, 'title': '散步', 'weekdays': '12'},
+      ],
       'owned': owned,
       'equipped': equipped,
       'premium': member,
@@ -91,6 +101,13 @@ void main() {
                 builder: (context, update) => PersonalWardrobe(
                   homeProvider: provider,
                   shelf: shelf,
+                  shop: shop,
+                  onCoat: (h, coat) async =>
+                      actions.add('${h['companion_id']}/$coat'),
+                  onEgg: (h, selection) async =>
+                      actions.add('${h['companion_id']}/$selection'),
+                  onTravel: () => actions.add('travel'),
+                  onShop: () => actions.add('shop'),
                   onShelf: (next) => update(() => shelf = next),
                   scene: (_, _) => const SizedBox(height: 250),
                   onEquip: (item, wear, space) async {
@@ -238,48 +255,82 @@ void main() {
     }
   });
 
-  testWidgets('戴帽时能看到幼芽长出的叶子和星花', (tester) async {
-    for (final head in ['cap', 'rain_head', 'sea_head']) {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: CompanionScene(name: '点点', experience: 24, head: head),
-        ),
-      );
-      final paints = tester.widgetList<CustomPaint>(
-        find.descendant(
-          of: find.descendant(
-            of: find.byType(CompanionScene),
-            matching: find.byType(Flow),
-          ),
-          matching: find.byType(CustomPaint),
-        ),
-      );
-      final painter = paints
-          .map((widget) => widget.painter)
-          .whereType<CustomPainter>()
-          .single;
-      await tester.runAsync(() async {
-        const size = Size(300, 180);
-        final recorder = ui.PictureRecorder();
-        painter.paint(Canvas(recorder), size);
-        final picture = recorder.endRecording();
-        final img = await picture.toImage(300, 180);
-        final bytes = (await img.toByteData(
-          format: ui.ImageByteFormat.rawRgba,
-        ))!;
-        final colors = <int>{};
-        // Only the crown area counts. The tail also carries a golden star.
-        for (var y = 12; y < 70; y++) {
-          for (var x = 128; x < 172; x++) {
-            colors.add(bytes.getUint32((300 * y + x) * 4));
-          }
-        }
-        img.dispose();
-        picture.dispose();
-        expect(colors, contains(0x91af80ff), reason: '新芽 / $head');
-        expect(colors, contains(0xffd377ff), reason: '星花 / $head');
-      });
-    }
+  testWidgets('商店可免费预览配色、查看会员旅程，未确认前不消耗星星', (tester) async {
+    await render(tester, shop: true, scale: 2, companionId: 'one', stars: 12);
+    expect(find.text('今日推荐'), findsOneWidget);
+    expect(find.text('旅行软帽'), findsOneWidget);
+    expect(find.text('水手帽'), findsOneWidget);
+    expect(find.text('透明的叶子'), findsNothing);
+    await tapLabel(tester, '家具');
+    expect(find.text('陶土茶杯'), findsOneWidget);
+    expect(find.text('旅行软帽'), findsNothing);
+    await tapLabel(tester, '配色');
+    await tapLabel(tester, '奶油白');
+    expect(actions, isEmpty);
+    await tapLabel(tester, '使用奶油白');
+    expect(actions, ['one/cream']);
+    await tapLabel(tester, '旅行');
+    await tapLabel(tester, '潮汐书屋');
+    await tapLabel(tester, '查看会员');
+    expect(actions.last, 'member');
+    await tapLabel(tester, '雨后庭院');
+    await tapLabel(tester, '去今天攒能量');
+    expect(actions.last, 'travel');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('背包只显示已拥有物品，保留换绑进度，孵出后可随行或休息', (tester) async {
+    await render(
+      tester,
+      shop: false,
+      scale: 2,
+      owned: ['cap', 'find_0'],
+      companionId: 'first',
+    );
+    expect(find.text('水手帽'), findsNothing);
+    expect(find.text('旅行软帽'), findsOneWidget);
+    await tapLabel(tester, '纪念品');
+    expect(find.text('透明的叶子'), findsOneWidget);
+    await tapLabel(tester, '小伙伴');
+    expect(find.text('喝水'), findsOneWidget);
+    expect(find.text('做一次'), findsNothing);
+    expect(find.text('暂停的目标'), findsNothing);
+    await tapLabel(tester, '喝水');
+    expect(actions, ['first/{goal_id: 1}']);
+    refreshHome({
+      'egg': {'goal_id': 1, 'count': 3, 'target': 7},
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('3 / 7'), findsOneWidget);
+    await tapLabel(tester, '散步');
+    expect(actions.last, 'first/{goal_id: 4}');
+    refreshHome({
+      'egg': {'pet': '团子猫', 'following': false, 'count': 7, 'target': 7},
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('团子猫'), findsOneWidget);
+    expect(find.text('喝水'), findsNothing);
+    await tapLabel(tester, '一起出发');
+    expect(actions.last, 'first/{following: true}');
+    refreshHome({
+      'egg': {'pet': '团子猫', 'following': true, 'count': 7, 'target': 7},
+    });
+    await tester.pumpAndSettle();
+    await tapLabel(tester, '收起');
+    expect(actions.last, 'first/{following: false}');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('换号后重置配色预览，不将旧选择保存给新伙伴', (tester) async {
+    await render(tester, shop: false, companionId: 'first');
+    await tapLabel(tester, '配色');
+    await tapLabel(tester, '蜜桃橘');
+    expect(find.text('使用蜜桃橘'), findsOneWidget);
+    refreshHome({'companion_id': 'second'});
+    await tester.pumpAndSettle();
+    expect(find.text('使用蜜桃橘'), findsNothing);
+    await tapLabel(tester, '逛逛商店');
+    expect(actions, ['shop']);
   });
 
   testWidgets('预览打开期间兑换到账、星星和会员变更时更新操作', (tester) async {

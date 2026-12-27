@@ -14,13 +14,14 @@ from app.core.dependencies import get_current_user, get_db
 from app.core.security import decode_access_token
 from app.models.identity_sequence import reserve_existing_ids
 from app.models.personal import (
+    CareEvent,
     CheckIn,
     Companion,
     DailyGoal,
+    GoalProgress,
     Journey,
     MoodEntry,
     MoodSubmission,
-    PersonalVisit,
     PetDay,
     Possession,
     StarEntry,
@@ -28,7 +29,10 @@ from app.models.personal import (
 from app.models.user import User
 from app.schemas.common import DatabaseId, DatabaseText, NonBlankText
 from app.services import personal_catalog as catalog
+from app.services import personal_progress as progress
+from app.services import personal_rewards
 from app.services import personal_service as service
+from app.services import personal_social as social
 from app.services.subscription_service import require_subscription_access
 from app.services.user_lock import lock_user
 
@@ -53,19 +57,68 @@ class GoalInput(BaseModel):
     title: NonBlankText = Field(max_length=100)
     weekdays: str = Field(default="", pattern=r"^[1-7]{0,7}$")
 
+    area: NonBlankText = Field(default="日常", max_length=20)
+    period: Literal["anytime", "morning", "afternoon", "evening"] = "anytime"
+    sort_order: int = Field(default=0, ge=-2147483648, le=2147483647)
+    target: int = Field(default=1, ge=1, le=20)
+    focus: bool = False
+
     @field_validator("weekdays")
     @classmethod
     def normalize_days(cls, days: str) -> str:
         return "".join(sorted(set(days)))
 
-    def matches(self, goal: DailyGoal) -> bool:
-        return (goal.title, goal.weekdays) == (self.title, self.weekdays)
+    def matches(self, db: Session, goal: DailyGoal, day: date) -> bool:
+        if (goal.title, goal.weekdays) != (self.title, self.weekdays):
+            return False
+        plan = progress.plan_at(db, goal, day)
+        return all(
+            getattr(plan, k) == getattr(self, k)
+            for k in progress.PLAN_FIELDS
+            if k in self.model_fields_set
+        )
+
+    def save(self, db: Session, goal: DailyGoal, day: date) -> None:
+        db.add(goal)
+        db.flush()
+        progress.save_plan(db, goal, day, self.model_dump(exclude_unset=True))
 
     def for_day(self, uid: int, day: date) -> DailyGoal:
         return DailyGoal(user_id=uid, title=self.title, weekdays=self.weekdays, start_day=day)
 
 
+Coat = Literal["rose", "cream", "peach"]
+
+
+class CoatChange(BaseModel):
+    coat: Coat
+
+
+class Pause(BaseModel):
+    paused: bool
+
+
+class Event(BaseModel):
+    submission_id: SpaceKey | None = None
+    expected_revision: int | None = Field(default=None, ge=0, le=2_147_483_647)
+
+
+class Backfill(BaseModel):
+    day: date
+
+
+class GoalOrder(BaseModel):
+    ids: list[DatabaseId] = Field(min_length=1)
+
+
+class Practice(BaseModel, extra="forbid"):
+    kind: Literal["pet", "breathing", "focus", "note", "gratitude", "stretch"]
+    goal_id: DatabaseId | None = None
+    submission_id: SpaceKey
+
+
 class Adoption(BaseModel):
+    coat: Coat = "rose"
     name: NonBlankText = Field(max_length=24)
     first_goal: GoalInput | None = None
 
@@ -142,6 +195,22 @@ def private_owner(
 Private = Annotated[User, Depends(private_owner)]
 
 
+def current_pet(
+    db: Database,
+    user: Writer,
+    day: ActionDay,
+    companion_id: CompanionId = None,
+    expected: Annotated[date | None, Header(alias="X-Personal-Day")] = None,
+) -> Companion:
+    """New mutations require explicit identity and day. Legacy endpoints allow old clients."""
+    if companion_id is None or expected is None:
+        raise HTTPException(422, "请带上当前伙伴和日期")
+    return service.companion(db, user.account_id)
+
+
+CurrentPet = Annotated[Companion, Depends(current_pet)]
+
+
 @router.get("")
 def home(
     db: Database,
@@ -156,13 +225,14 @@ def home(
 
 
 @router.post("/visits")
-def visit(db: Database, user: Writer, offset: Offset = 480) -> dict[str, bool]:
+def visit(
+    db: Database, user: Writer, day: ActionDay, offset: Offset = 480
+) -> dict[str, bool | int]:
     """Count a visible personal space once on the user's local calendar day."""
-    day = service.local_day(offset)
-    if db.get(PersonalVisit, (user.account_id, day)) is None:
-        db.add(PersonalVisit(user_id=user.account_id, day=day))
-        db.commit()
-    return {"ok": True}
+    streak = progress.visit(db, user.account_id, day)
+    social.update_clock(db, user.account_id, offset)
+    db.commit()
+    return {"ok": True, "visit_streak": streak}
 
 
 @router.post("/family")
@@ -176,20 +246,22 @@ def create_family(db: Database, user: Writer) -> dict[str, int]:
 
 
 @router.post("/adopt")
-def adopt(body: Adoption, db: Database, user: Writer, offset: Offset = 480) -> dict[str, bool]:
+def adopt(body: Adoption, db: Database, user: Writer, day: ActionDay) -> dict[str, bool]:
     pet = db.get(Companion, user.account_id)
     if pet is None:
         if not settings.PERSONAL_ENROLLMENT_OPEN:
             raise HTTPException(503, "个人空间暂缓开放领养，请稍后再来")
-        day = service.local_day(offset)
-        if db.get(PersonalVisit, (user.account_id, day)) is None:
-            db.add(PersonalVisit(user_id=user.account_id, day=day))
         db.add(Companion(user_id=user.account_id, name=body.name, adopted_on=day))
+        db.flush()
+        progress.visit(db, user.account_id, day)
+        progress.profile(db, user.account_id).coat = body.coat
         if body.first_goal is not None:
-            db.flush()
-            db.add(body.first_goal.for_day(user.account_id, day))
+            body.first_goal.save(db, body.first_goal.for_day(user.account_id, day), day)
         db.commit()
-    elif pet.name != body.name:
+    elif pet.name != body.name or (
+        "coat" in body.model_fields_set
+        and progress.profile(db, user.account_id, save=False).coat != body.coat
+    ):
         raise HTTPException(409, "已领养其他伙伴，请回到首页刷新")
     elif body.first_goal is not None:
         first = db.exec(
@@ -198,8 +270,27 @@ def adopt(body: Adoption, db: Database, user: Writer, offset: Offset = 480) -> d
             .order_by(col(DailyGoal.id))
             .limit(1)
         ).first()
-        if first is None or not body.first_goal.matches(first):
+        if first is None or not body.first_goal.matches(db, first, pet.adopted_on):
             raise HTTPException(409, "已经领养伙伴，请回到首页核对首个目标")
+    return {"ok": True}
+
+
+@router.put("/companion/coat")
+def change_coat(body: CoatChange, db: Database, pet: CurrentPet) -> dict[str, bool]:
+    progress.profile(db, pet.user_id).coat = body.coat
+    db.commit()
+    return {"ok": True}
+
+
+@router.put("/pause")
+def pause_space(body: Pause, db: Database, pet: CurrentPet, day: ActionDay) -> dict[str, bool]:
+    row = progress.profile(db, pet.user_id)
+    if body.paused and not row.paused:
+        row.streak = progress.streak(row, day)
+        row.paused = True
+    elif not body.paused and row.paused:
+        progress.visit(db, pet.user_id, day, resume=True)
+    db.commit()
     return {"ok": True}
 
 
@@ -221,7 +312,7 @@ def add_goal(
     body: NewGoal,
     db: Database,
     user: Writer,
-    offset: Offset = 480,
+    day: ActionDay,
     companion_id: CompanionId = None,
 ) -> DailyGoal:
     service.companion(db, user.account_id)
@@ -234,11 +325,12 @@ def add_goal(
             )
         ).first()
         if previous is not None:
-            if not body.matches(previous):
+            if not body.matches(db, previous, previous.start_day):
                 raise HTTPException(409, "这份目标草稿已经保存过，请回到首页核对")
             return previous
-    goal = body.for_day(user.account_id, service.local_day(offset))
+    goal = body.for_day(user.account_id, day)
     goal.submission_id = body.submission_id
+    body.save(db, goal, day)
     return commit_snapshot(db, goal)
 
 
@@ -249,19 +341,43 @@ def owned_goal(db: Session, uid: int, goal_id: int) -> DailyGoal:
     return goal
 
 
+@router.put("/goal-order")
+def order_goals(body: GoalOrder, db: Database, pet: CurrentPet, day: ActionDay) -> dict[str, bool]:
+    progress.order_goals(db, pet, day, body.ids)
+    db.commit()
+    return {"ok": True}
+
+
 @router.put("/goals/{goal_id}")
 def edit_goal(
-    goal_id: DatabaseId, body: GoalInput, db: Database, user: Writer, offset: Offset = 480
+    goal_id: DatabaseId, body: GoalInput, db: Database, user: Writer, day: ActionDay
 ) -> dict[str, bool]:
     goal = owned_goal(db, user.account_id, goal_id)
     if goal.finished:
-        if body.matches(goal):
+        if body.matches(db, goal, day):
             return {"ok": True}
         raise HTTPException(409, "这个目标已经结束")
+    if "target" in body.model_fields_set:
+        record = db.get(GoalProgress, (goal_id, day))
+        if record and record.count and record.target != body.target:
+            raise HTTPException(409, "今天已有打卡，明天可以调整次数")
+    progress.preserve_legacy_plan(db, goal, day)
+    if goal.title != body.title or goal.weekdays != body.weekdays:
+        social.revoke_for_goal(db, goal_id)
     goal.title = body.title
     goal.weekdays = body.weekdays
-    if not goal.weekdays and db.get(CheckIn, (goal_id, service.local_day(offset))) is not None:
+    if not goal.weekdays and db.get(CheckIn, (goal_id, day)) is not None:
         goal.finished = True
+    body.save(db, goal, day)
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/goals/{goal_id}/backfill")
+def backfill_goal(
+    goal_id: DatabaseId, body: Backfill, db: Database, pet: CurrentPet, day: ActionDay
+) -> dict[str, bool]:
+    progress.backfill(db, owned_goal(db, pet.user_id, goal_id), body.day, day)
     db.commit()
     return {"ok": True}
 
@@ -269,44 +385,185 @@ def edit_goal(
 @router.post("/goals/{goal_id}/{action}")
 def change_goal(
     goal_id: DatabaseId,
-    action: Literal["complete", "snooze", "pause", "resume", "retire"],
+    action: Literal["complete", "undo", "skip", "snooze", "pause", "resume", "retire"],
     db: Database,
     user: Writer,
     day: ActionDay,
+    body: Event | None = None,
+    offset: Offset = 480,
+    companion_id: CompanionId = None,
+    expected: Annotated[date | None, Header(alias="X-Personal-Day")] = None,
 ) -> dict[str, bool | int]:
     goal = owned_goal(db, user.account_id, goal_id)
     result: dict[str, bool | int] = {"ok": True}
-    if action == "complete":
+    if action not in ("complete", "undo"):
+        progress.preserve_legacy_plan(db, goal, day)
+    if action in ("complete", "undo"):
         pet = service.companion(db, user.account_id)
-        if db.get(CheckIn, (goal_id, day)):
-            return {"ok": True, "credited": False, "experience": pet.experience}
-        if not service.scheduled_today(db, goal, day):
-            raise HTTPException(409, "这个目标今天未安排")
-        pet.experience += 1
-        result.update(credited=True, experience=pet.experience)
-        db.add(CheckIn(goal_id=goal_id, day=day))
-        goal.finished = not bool(goal.weekdays)
+        event_id = body.submission_id if body else None
+        if event_id or action == "undo" or (body and body.expected_revision is not None):
+            if not event_id or companion_id is None or expected is None:
+                raise HTTPException(422, "请带上当前伙伴、日期和打卡编号")
+            if not progress.record_event(
+                db,
+                user.account_id,
+                day,
+                event_id,
+                action,
+                goal_id,
+                expected_revision=body.expected_revision if body else None,
+            ):
+                return {"ok": True, "credited": False, "experience": pet.experience}
+        if action == "undo":
+            progress.undo(db, pet, goal, day)
+            credited = False
+        else:
+            credited = progress.check_in(db, pet, goal, day, has_event=bool(event_id))
+        social.update_clock(db, user.account_id, offset)
+        result.update(credited=credited, experience=pet.experience)
     elif action == "retire":
         goal.finished = True
+        record = db.get(GoalProgress, (goal_id, day))
+        if record:
+            record.undo_until = None
     elif goal.finished:
         raise HTTPException(409, "这个目标已经结束")
-    elif action == "snooze":
+    elif action in ("skip", "snooze"):
+        defer = day + timedelta(days=1) if action == "snooze" else None
         if db.get(CheckIn, (goal_id, day)):
             raise HTTPException(409, "今天已经完成这个目标")
-        if (
-            not goal.paused
-            and goal.skipped_day == day
-            and goal.deferred_until == day + timedelta(days=1)
-        ):
+        if not goal.paused and goal.skipped_day == day and goal.deferred_until == defer:
             return {"ok": True}
-        if not service.scheduled_today(db, goal, day):
+        if not progress.scheduled_today(db, goal, day):
             raise HTTPException(409, "这个目标今天未安排")
         goal.skipped_day = day
-        goal.deferred_until = day + timedelta(days=1)
+        goal.deferred_until = defer
     else:
         goal.paused = action == "pause"
+    if action in ("pause", "retire"):
+        social.revoke_for_goal(db, goal_id)
+    if action not in ("complete", "undo"):
+        progress.save_plan(db, goal, day)
     db.commit()
     return result
+
+
+@router.post("/practices")
+def practice(
+    body: Practice, db: Database, pet: CurrentPet, day: ActionDay, offset: Offset = 480
+) -> dict[str, bool]:
+    goal = owned_goal(db, pet.user_id, body.goal_id) if body.goal_id is not None else None
+    if (
+        progress.record_event(db, pet.user_id, day, body.submission_id, body.kind, body.goal_id)
+        and goal
+    ):
+        try:
+            if db.get(CheckIn, (goal.id, day)):
+                raise HTTPException(409, "这件小事已经完成")
+            progress.check_in(db, pet, goal, day, has_event=True)
+        except HTTPException as conflict:
+            if conflict.status_code != 409:
+                raise
+            # This is a new receipt and the entire transaction rolls back. The
+            # exercise may safely be retried without linking the unavailable goal.
+            raise HTTPException(
+                409,
+                "关联的小事已更新，请重新选择",
+                headers={"X-Practice-Conflict": "goal-unavailable"},
+            ) from conflict
+        social.update_clock(db, pet.user_id, offset)
+    db.commit()
+    return {"ok": True}
+
+
+@router.get("/history")
+def history(
+    db: Database,
+    user: Owner,
+    day: date,
+    today: ActionDay,
+    response: Response,
+    companion_id: CompanionId = None,
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    check_companion(db, user.account_id, companion_id)
+    pet = service.companion(db, user.account_id)
+    if day > today or day == date.min:
+        raise HTTPException(422, "请选择今天或过去的日期")
+    goals, _ = progress.goal_views(db, pet, day, history=True)
+    kinds = db.exec(
+        select(CareEvent.kind).where(
+            CareEvent.user_id == pet.user_id,
+            CareEvent.day == day,
+            col(CareEvent.kind).not_in(("complete", "undo")),
+        )
+    ).all()
+    journeys = db.exec(select(Journey).where(Journey.user_id == pet.user_id, Journey.day == day))
+    return {
+        "day": day,
+        "goals": goals,
+        "practices": kinds,
+        "journeys": [service.travel_view(trip, datetime.now(UTC)) for trip in journeys],
+    }
+
+
+class Claim(BaseModel, extra="forbid"):
+    id: NonBlankText = Field(max_length=100)
+
+
+class RewardsSetting(BaseModel):
+    enabled: bool
+
+
+class EggBinding(BaseModel, extra="forbid"):
+    goal_id: DatabaseId
+
+
+class Following(BaseModel, extra="forbid"):
+    following: bool
+
+
+@router.get("/rewards")
+def rewards(
+    db: Database, user: Owner, day: ActionDay, response: Response, companion_id: CompanionId = None
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    check_companion(db, user.account_id, companion_id)
+    return personal_rewards.rewards(db, user, day)
+
+
+@router.put("/rewards")
+def rewards_settings(body: RewardsSetting, db: Database, pet: CurrentPet) -> dict[str, bool]:
+    progress.profile(db, pet.user_id).monthly_enabled = body.enabled
+    db.commit()
+    return {"ok": True}
+
+
+@router.post("/rewards/claim")
+def claim(
+    body: Claim, db: Database, user: Writer, pet: CurrentPet, day: ActionDay
+) -> dict[str, bool]:
+    credited = personal_rewards.claim(db, user, day, body.id)
+    db.commit()
+    return {"ok": True, "credited": credited}
+
+
+@router.put("/egg")
+def update_egg(body: EggBinding | Following, db: Database, pet: CurrentPet) -> dict[str, bool]:
+    row = progress.profile(db, pet.user_id)
+    if isinstance(body, EggBinding):
+        goal = owned_goal(db, pet.user_id, body.goal_id)
+        if row.hatchling:
+            raise HTTPException(409, "小伙伴已经孵化")
+        if not goal.weekdays or goal.paused or goal.finished:
+            raise HTTPException(409, "请选择正在进行的重复目标")
+        row.egg_goal = goal.id
+    else:
+        if not row.hatchling:
+            raise HTTPException(409, "小伙伴还没孵化")
+        row.following = body.following
+    db.commit()
+    return {"ok": True}
 
 
 @router.post("/gentle")
@@ -321,6 +578,7 @@ def gentle(db: Database, user: Writer, day: ActionDay) -> dict[str, bool]:
     if departed is not None:
         raise HTTPException(409, "今天已经出发，明天可以再选轻松日")
     db.merge(PetDay(user_id=user.account_id, day=day, gentle=True))
+    progress.update_energy(db, user.account_id, day)
     db.commit()
     return {"ok": True}
 
@@ -427,11 +685,13 @@ def moods(
 
 
 @router.post("/moods")
-def add_mood(body: Mood, db: Database, user: Private, offset: Offset = 480) -> dict[str, bool]:
+def add_mood(
+    body: Mood, db: Database, user: Private, day: ActionDay, key: JournalKey = None
+) -> dict[str, bool]:
     uid = user.account_id
     lock_user(db, uid)
     pet = service.companion(db, uid)
-    if body.journal_key is not None and body.journal_key != pet.journal_key:
+    if any(value is not None and value != pet.journal_key for value in (body.journal_key, key)):
         raise HTTPException(403, "个人空间已更换，请重新验证身份")
     if body.submission_id is not None:
         if body.journal_key is None:
@@ -444,7 +704,7 @@ def add_mood(body: Mood, db: Database, user: Private, offset: Offset = 480) -> d
             if (existing.mood, existing.note) != (body.mood, body.note):
                 raise HTTPException(409, "此前的心情已经保存，请重新查看手记")
             return {"ok": True}
-    entry = MoodEntry(user_id=uid, day=service.local_day(offset), mood=body.mood, note=body.note)
+    entry = MoodEntry(user_id=uid, day=day, mood=body.mood, note=body.note)
     db.add(entry)
     if body.submission_id is not None:
         db.flush()

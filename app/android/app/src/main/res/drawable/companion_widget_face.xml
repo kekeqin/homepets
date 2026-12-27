@@ -1,0 +1,72 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="52dp"
+    android:height="42dp"
+    android:viewportWidth="188"
+    android:viewportHeight="152">
+
+    <!-- A translucent wash lets the coat underneath show through. -->
+    <path
+        android:pathData="M94,22 C138,22 162,42 168,76 C187,118 139,134 94,134 C49,134 1,118 20,76 C26,42 50,22 94,22Z"
+        android:strokeColor="#A4524F"
+        android:strokeWidth="4">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="75"
+                android:centerY="52"
+                android:gradientRadius="98"
+                android:startColor="#B3FFF7EB"
+                android:centerColor="#00FFFFFF"
+                android:endColor="#66EF645C" />
+        </aapt:attr>
+    </path>
+
+    <!-- Folded ears -->
+    <path
+        android:fillColor="#FF998E"
+        android:strokeColor="#A4524F"
+        android:strokeWidth="3"
+        android:pathData="M64,27 C51,13 27,6 16,18 C6,28 7,62 19,62 C30,60 45,35 64,27Z M124,27 C137,13 161,6 172,18 C182,28 181,62 169,62 C158,60 143,35 124,27Z" />
+    <path
+        android:fillColor="#E77171"
+        android:pathData="M50,26 C36,19 15,16 17,48 Q34,30 50,26 M138,26 C152,19 173,16 171,48 Q154,30 138,26" />
+    <path
+        android:fillColor="#FFB6AA"
+        android:strokeColor="#A4524F"
+        android:strokeWidth="3"
+        android:strokeLineJoin="round"
+        android:pathData="M64,26 C52,10 21,10 16,18 C30,14 39,45 51,49 C57,51 57,33 64,26Z M124,26 C136,10 167,10 172,18 C158,14 149,45 137,49 C131,51 131,33 124,26Z" />
+    <path
+        android:fillColor="#A6FFF9E9"
+        android:pathData="M62,42 Q55,35 76,31 Q87,35 62,42Z" />
+
+    <!-- Cheeks, eyes and catchlights -->
+    <path
+        android:fillColor="#99FF8083"
+        android:pathData="M26,97 a16,10 0,1 0,32 0 a16,10 0,1 0,-32 0 M130,97 a16,10 0,1 0,32 0 a16,10 0,1 0,-32 0" />
+    <path
+        android:fillColor="#482629"
+        android:pathData="M50,79 a9,11.5 0,1 0,18 0 a9,11.5 0,1 0,-18 0 M120,79 a9,11.5 0,1 0,18 0 a9,11.5 0,1 0,-18 0" />
+    <path
+        android:fillColor="#FFFBED"
+        android:pathData="M53,75 a3.5,3.5 0,1 0,7 0 a3.5,3.5 0,1 0,-7 0 M123,75 a3.5,3.5 0,1 0,7 0 a3.5,3.5 0,1 0,-7 0" />
+
+    <!-- Smile and snout -->
+    <path
+        android:strokeColor="#7F3935"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M86,115 Q94,124 102,115" />
+    <path
+        android:fillColor="#FF958C"
+        android:strokeColor="#B75452"
+        android:strokeWidth="3"
+        android:pathData="M94,79 C112,79 122,88 122,98 C122,116 66,116 66,98 C66,88 76,79 94,79Z" />
+    <path
+        android:fillColor="#8A3B40"
+        android:pathData="M79,95 a5,6.5 0,1 0,10 0 a5,6.5 0,1 0,-10 0 M99,95 a5,6.5 0,1 0,10 0 a5,6.5 0,1 0,-10 0" />
+    <path
+        android:fillColor="#FFF4DF"
+        android:pathData="M84,85 Q88,81 96,84 Q94,89 84,85Z" />
+</vector>

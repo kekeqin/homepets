@@ -1,24 +1,25 @@
 import 'dart:async';
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+
 import 'companion_backdrop.dart';
 import 'companion_profile.dart';
-import 'outfit_art.dart';
 import 'personal_theme.dart';
+import 'piglet.dart';
 import 'room_object_art.dart';
 
-const sproutExperience = 8;
-const bloomExperience = 24;
+export 'piglet.dart' show sproutExperience, bloomExperience, growthStage;
 
 String growthProgress(int experience) {
-  if (experience >= bloomExperience) return '星花期 · 已积累 $experience 点经验';
-  final sprouted = experience >= sproutExperience;
+  final stage = growthStage(experience);
+  if (experience >= bloomExperience) return '$stage · 已积累 $experience 点经验';
   final remaining =
-      (sprouted ? bloomExperience : sproutExperience) - experience;
-  return '${sprouted ? "新芽期" : "幼芽期"} · $experience 点经验 · 再做 $remaining 件小事${sprouted ? "开花" : "发芽"}';
+      (experience >= sproutExperience ? bloomExperience : sproutExperience) -
+      experience;
+  return '$stage · $experience 点经验 · 再做 $remaining 件小事就长大啦';
 }
 
-/// The star dormouse and its wardrobe share one coordinate system.
 class CompanionScene extends StatefulWidget {
   const CompanionScene({
     super.key,
@@ -34,66 +35,71 @@ class CompanionScene extends StatefulWidget {
     this.interactive = true,
     this.adoptedOn,
     this.onRename,
+    this.edgeToEdge = false,
+    this.place = '',
+    this.night = false,
+    this.sleeping = false,
+    this.coat = 'rose',
+    this.onPet,
+    this.onKeepsake,
   });
+
+  final bool edgeToEdge, night, sleeping;
+  final String place, coat;
+  final VoidCallback? onPet, onKeepsake;
   final String name, head, neck, message;
   final int experience;
   final DateTime? adoptedOn;
   final Future<void> Function(String)? onRename;
   final Map<String, (String, String)> furniture;
   final bool away, celebrating, showGrowth, interactive;
+
   @override
   State<CompanionScene> createState() => _SceneState();
 }
 
-class _SceneState extends State<CompanionScene>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController motion = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 2400),
-  );
+class _SceneState extends State<CompanionScene> {
   Timer? feedback;
   bool touched = false;
+  bool petted = false;
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context) ||
-        !TickerMode.valuesOf(context).enabled) {
-      motion.stop();
-    } else if (!motion.isAnimating) {
-      motion.repeat(reverse: true);
+  String get speech {
+    if (touched) {
+      if (widget.sleeping) return '哼哼……晚安呀。';
+      if (widget.away) return '它在路上朝你挥了挥手。';
+      return '眯起眼睛，轻轻蹭了蹭你的手。';
     }
+    return widget.message;
   }
 
   @override
   void dispose() {
     feedback?.cancel();
-    motion.dispose();
     super.dispose();
   }
 
-  void greet() {
+  void greet({bool stroke = false}) {
     feedback?.cancel();
-    setState(() => touched = true);
+    setState(() {
+      touched = true;
+      petted = stroke;
+    });
     feedback = Timer(const Duration(seconds: 2), () {
       if (mounted) setState(() => touched = false);
     });
+    widget.onPet?.call();
   }
 
   Future<void> showGrowth() {
-    // Keep edits attached to the profile the user actually opened during a refresh.
+    // Keep edits attached to the profile that was opened during a refresh.
     final profile = CompanionProfile(
       name: widget.name,
       growth: growthProgress(widget.experience),
-      portrait: CustomPaint(
-        size: const Size(170, 138),
-        painter: const _ShadowPainter(),
-        foregroundPainter: _Painter(
-          widget.experience,
-          widget.head,
-          widget.neck,
-          false,
-        ),
+      portrait: Piglet(
+        experience: widget.experience,
+        head: widget.head,
+        neck: widget.neck,
+        coat: widget.coat,
       ),
       adoptedOn: widget.adoptedOn,
       onRename: widget.onRename,
@@ -106,37 +112,204 @@ class _SceneState extends State<CompanionScene>
     );
   }
 
-  Widget placedFurniture(String slot, (String, String) item) {
-    // In companionArtboard coordinates. The drawings have a little padding below
-    // their feet, so their boxes extend just below the cabinet top or sill.
-    final bounds = switch (slot) {
-      'desk' => const Rect.fromLTWH(316, 92, 29, 29),
-      'window' => const Rect.fromLTWH(65, 103, 37, 37),
-      _ => const Rect.fromLTWH(105, 114, 24, 24),
+  Widget placedFurniture(String slot, (String, String) item, Size scene) {
+    // Background stretches with its room. Objects stay square with their
+    // baseline (7/8 of each drawing) anchored to the sill or cabinet.
+    final (x, y, width) = switch (slot) {
+      'desk' => (330.5, 117.4, 29.0),
+      'window' => (55.0, 135.4, 37.0),
+      _ => (92.0, 135.0, 24.0),
     };
-    return Positioned.fromRect(
-      rect: bounds,
+    final scaleX = scene.width / companionArtboard.width;
+    final scaleY = scene.height / companionArtboard.height;
+    final size = width * math.min(scaleX, scaleY * 1.35);
+    final onTap = slot == 'keepsake' && widget.interactive
+        ? widget.onKeepsake
+        : null;
+    final hitSize = onTap == null ? size : math.max(size, 48.0);
+    return Positioned(
+      left: x * scaleX - hitSize * .5,
+      top: y * scaleY - size * .375 - hitSize * .5,
+      width: hitSize,
+      height: hitSize,
       child: Semantics(
+        button: onTap != null,
         label: item.$2,
+        onTap: onTap,
         child: ExcludeSemantics(
-          child: RoomObjectArt(id: item.$1, size: bounds.width),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: Center(
+              child: RoomObjectArt(id: item.$1, size: size),
+            ),
+          ),
         ),
+      ),
+    );
+  }
+
+  Widget pet(double size) {
+    final pig = Piglet(
+      size: size,
+      experience: widget.experience,
+      head: widget.head,
+      neck: widget.neck,
+      coat: widget.coat,
+      away: widget.away,
+      sleeping: widget.sleeping && !touched,
+      happy: widget.celebrating || touched,
+      petted: touched && petted,
+    );
+    if (!widget.interactive) return pig;
+    return Semantics(
+      container: true,
+      excludeSemantics: true,
+      button: true,
+      label: widget.away ? '向${widget.name}打招呼' : '摸摸${widget.name}',
+      onTap: greet,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: greet,
+        onLongPress: () => greet(stroke: true),
+        onHorizontalDragStart: (_) => greet(stroke: true),
+        child: pig,
+      ),
+    );
+  }
+
+  Widget stage(BuildContext context, BoxConstraints box) {
+    final full = widget.edgeToEdge;
+    final width = box.maxWidth;
+    final height = full && box.hasBoundedHeight
+        ? box.maxHeight
+        : (width / 1.95).clamp(144.0, 252.0);
+    final size = math.min(
+      width * (full ? .42 : .46),
+      height * (full ? .56 : .88),
+    );
+    final top = full ? height * .86 - size * .94 : height * .53 - size / 2;
+    final margin = math.min(70.0, width * .20);
+    // On a short screen the ears nearly touch the toolbar. Put a shorter
+    // reply beside the pig and preserve the full sentence for screen readers.
+    final compact =
+        top <
+        math.max(72.0, MediaQuery.paddingOf(context).top + 48) +
+            MediaQuery.textScalerOf(context).scale(14) * 1.4;
+    final reply = !compact
+        ? speech
+        : widget.sleeping
+        ? '晚安'
+        : touched
+        ? '哼哼'
+        : '好耶';
+    final room = !full && widget.place.isEmpty && widget.furniture.isNotEmpty
+        ? 'room'
+        : widget.place;
+    return SizedBox(
+      height: height,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          CompanionBackdrop(
+            away: widget.away,
+            place: room,
+            night: widget.night,
+          ),
+          Positioned(top: top, left: (width - size) / 2, child: pet(size)),
+          if (!widget.away && room == 'room')
+            for (final entry in widget.furniture.entries)
+              placedFurniture(entry.key, entry.value, Size(width, height)),
+          if (full && (touched || widget.celebrating) && speech.isNotEmpty)
+            Positioned(
+              left: compact ? (width + size) / 2 : margin,
+              right: compact ? 4 : margin,
+              bottom: compact ? height * .21 : height - top,
+              child: IgnorePointer(
+                child: Center(
+                  child: Semantics(
+                    liveRegion: true,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: PersonalPalette.surface,
+                        borderRadius: BorderRadius.circular(20),
+                        boxShadow: const [
+                          BoxShadow(
+                            color: Color(0x16000000),
+                            offset: Offset(0, 2),
+                            blurRadius: 5,
+                          ),
+                        ],
+                      ),
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: compact ? 6 : 12,
+                          vertical: 6,
+                        ),
+                        child: Text(
+                          reply,
+                          semanticsLabel: speech,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: PersonalPalette.ink,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (!full && widget.interactive)
+            Positioned(
+              bottom: 0,
+              right: 0,
+              child: IconButton(
+                onPressed: greet,
+                tooltip: '打个招呼',
+                icon: const CircleAvatar(
+                  radius: 14,
+                  backgroundColor: PersonalPalette.surface,
+                  child: Icon(
+                    Icons.touch_app_outlined,
+                    size: 16,
+                    color: PersonalPalette.pine,
+                  ),
+                ),
+              ),
+            ),
+          if (!full && widget.showGrowth)
+            Positioned(
+              top: 4,
+              left: 8,
+              child: Tooltip(
+                message: '查看伙伴资料与成长',
+                child: TextButton.icon(
+                  onPressed: showGrowth,
+                  style: TextButton.styleFrom(
+                    backgroundColor: PersonalPalette.surface,
+                    foregroundColor: PersonalPalette.pine,
+                    visualDensity: VisualDensity.compact,
+                    minimumSize: const Size(48, 32),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  icon: const Icon(Icons.pets_outlined, size: 16),
+                  label: Text(growthStage(widget.experience)),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final happy = touched || widget.celebrating;
-    final stage = widget.experience >= bloomExperience
-        ? '星花期'
-        : widget.experience >= sproutExperience
-        ? '新芽期'
-        : '幼芽期';
-    final speak = touched
-        ? (widget.away ? '它在路上朝你挥了挥手。' : '眯起眼睛，轻轻蹭了蹭你的手。')
-        : widget.message;
+    final scene = LayoutBuilder(builder: stage);
+    if (widget.edgeToEdge) return scene;
     return Material(
       color: PersonalPalette.surface,
       shape: RoundedRectangleBorder(
@@ -147,115 +320,8 @@ class _SceneState extends State<CompanionScene>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final height = (constraints.maxWidth / 1.95).clamp(144.0, 252.0);
-              return SizedBox(
-                height: height,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    CompanionBackdrop(away: widget.away),
-                    const CustomPaint(painter: _ShadowPainter()),
-                    Flow(
-                      clipBehavior: Clip.none,
-                      delegate: _CompanionMotion(motion, widget.away, happy),
-                      children: [
-                        CustomPaint(
-                          painter: _Painter(
-                            widget.experience,
-                            widget.head,
-                            widget.neck,
-                            happy,
-                          ),
-                        ),
-                      ],
-                    ),
-                    if (!widget.away && widget.furniture.isNotEmpty)
-                      FittedBox(
-                        fit: BoxFit.cover,
-                        clipBehavior: Clip.hardEdge,
-                        child: SizedBox(
-                          width: companionArtboard.width,
-                          height: companionArtboard.height,
-                          child: Stack(
-                            children: [
-                              for (final entry in widget.furniture.entries)
-                                placedFurniture(entry.key, entry.value),
-                            ],
-                          ),
-                        ),
-                      ),
-                    if (widget.interactive)
-                      Positioned.fill(
-                        child: Material(
-                          type: MaterialType.transparency,
-                          child: Semantics(
-                            container: true,
-                            excludeSemantics: true,
-                            button: true,
-                            onTap: greet,
-                            label: widget.away
-                                ? '向${widget.name}打招呼'
-                                : '摸摸${widget.name}',
-                            child: GestureDetector(
-                              excludeFromSemantics: true,
-                              onHorizontalDragStart: (_) => greet(),
-                              child: InkWell(
-                                onTap: greet,
-                                child: const Align(
-                                  alignment: Alignment.bottomRight,
-                                  child: Padding(
-                                    padding: EdgeInsets.all(10),
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        color: PersonalPalette.surface,
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: Padding(
-                                        padding: EdgeInsets.all(6),
-                                        child: Icon(
-                                          Icons.touch_app_outlined,
-                                          size: 16,
-                                          color: PersonalPalette.pine,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    if (widget.showGrowth)
-                      Positioned(
-                        top: 4,
-                        left: 8,
-                        child: Tooltip(
-                          message: '查看伙伴资料与成长',
-                          child: TextButton.icon(
-                            onPressed: showGrowth,
-                            style: TextButton.styleFrom(
-                              backgroundColor: PersonalPalette.surface,
-                              foregroundColor: PersonalPalette.pine,
-                              visualDensity: VisualDensity.compact,
-                              minimumSize: const Size(48, 32),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                              ),
-                            ),
-                            icon: const Icon(Icons.eco_outlined, size: 16),
-                            label: Text(stage),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              );
-            },
-          ),
-          if (speak.isNotEmpty)
+          scene,
+          if (speech.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 10, 14, 11),
               child: Row(
@@ -274,8 +340,8 @@ class _SceneState extends State<CompanionScene>
                     child: Semantics(
                       liveRegion: touched,
                       child: Text(
-                        speak,
-                        style: theme.textTheme.bodyMedium?.copyWith(
+                        speech,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: PersonalPalette.ink,
                           height: 1.42,
                         ),
@@ -289,215 +355,4 @@ class _SceneState extends State<CompanionScene>
       ),
     );
   }
-}
-
-// Only the position changes each frame. Flow retains the character's paint
-// layer, leaving its shadow fixed on the floor.
-class _CompanionMotion extends FlowDelegate {
-  _CompanionMotion(this.motion, this.away, this.happy) : super(repaint: motion);
-
-  final Animation<double> motion;
-  final bool away, happy;
-
-  @override
-  void paintChildren(FlowPaintingContext context) {
-    final time = motion.value;
-    context.paintChild(
-      0,
-      transform: Matrix4.translationValues(
-        away ? 8 * time : 0,
-        -(happy ? 7 : 2) * time,
-        0,
-      ),
-    );
-  }
-
-  @override
-  bool shouldRepaint(_CompanionMotion old) =>
-      motion != old.motion || away != old.away || happy != old.happy;
-}
-
-double _sceneScale(Size size) => (size.height / 193).clamp(.78, 1.19);
-
-class _ShadowPainter extends CustomPainter {
-  const _ShadowPainter();
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final scale = _sceneScale(size);
-    canvas.drawOval(
-      Rect.fromCenter(
-        center: Offset(size.width * .5, size.height * .87 + 1),
-        width: 112 * scale,
-        height: 12 * scale,
-      ),
-      Paint()..color = const Color(0x444d4834),
-    );
-  }
-
-  @override
-  bool shouldRepaint(_ShadowPainter old) => false;
-}
-
-class _Painter extends CustomPainter {
-  const _Painter(this.xp, this.head, this.neck, this.happy);
-  final int xp;
-  final String head, neck;
-  final bool happy;
-  final ink = const Color(0xff52443e);
-  void shape(Canvas c, Path path, Color fill) {
-    c.drawPath(path, Paint()..color = fill);
-    c.drawPath(
-      path,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.7
-        ..strokeJoin = StrokeJoin.round
-        ..color = ink,
-    );
-  }
-
-  Path star(double x, double y, double r) {
-    final p = Path();
-    for (int i = 0; i < 10; i++) {
-      final a = i * math.pi / 5 - math.pi / 2, d = i.isEven ? r : r * .47;
-      if (i == 0) {
-        p.moveTo(x + math.cos(a) * d, y + math.sin(a) * d);
-      } else {
-        p.lineTo(x + math.cos(a) * d, y + math.sin(a) * d);
-      }
-    }
-    return p..close();
-  }
-
-  @override
-  void paint(Canvas c, Size size) {
-    c.translate(size.width * .5, size.height * .87);
-    final scale = xp >= bloomExperience
-        ? 1.12
-        : xp >= sproutExperience
-        ? 1.02
-        : .93;
-    c.scale(scale * _sceneScale(size));
-    shape(
-      c,
-      Path()
-        ..moveTo(31, -12)
-        ..quadraticBezierTo(58, -14, 65, -42)
-        ..quadraticBezierTo(80, -48, 69, -23)
-        ..quadraticBezierTo(57, 2, 26, -1)
-        ..close(),
-      const Color(0xffdcaa75),
-    );
-    shape(c, star(68, -42, 10), const Color(0xffffd377));
-    shape(
-      c,
-      Path()
-        ..moveTo(-42, -29)
-        ..quadraticBezierTo(-49, -49, -39, -68)
-        ..quadraticBezierTo(-60, -105, -39, -109)
-        ..quadraticBezierTo(-26, -110, -20, -83)
-        ..quadraticBezierTo(0, -94, 23, -81)
-        ..quadraticBezierTo(33, -109, 49, -104)
-        ..quadraticBezierTo(60, -99, 44, -70)
-        ..quadraticBezierTo(59, -39, 43, -18)
-        ..quadraticBezierTo(48, -2, 29, -1)
-        ..quadraticBezierTo(20, 3, 14, -4)
-        ..quadraticBezierTo(-2, 2, -18, -4)
-        ..quadraticBezierTo(-40, 6, -44, -5)
-        ..close(),
-      const Color(0xffffdbaf),
-    );
-    c.drawOval(
-      Rect.fromCenter(center: const Offset(0, -30), width: 48, height: 35),
-      Paint()..color = const Color(0xffffeed8),
-    );
-    final blush = Paint()..color = const Color(0xfff3bd92);
-    c.drawPath(
-      Path()
-        ..moveTo(-39, -99)
-        ..quadraticBezierTo(-46, -101, -40, -85)
-        ..lineTo(-34, -76)
-        ..quadraticBezierTo(-32, -89, -39, -99),
-      blush,
-    );
-    c.drawPath(
-      Path()
-        ..moveTo(46, -98)
-        ..quadraticBezierTo(52, -100, 44, -82)
-        ..lineTo(37, -76)
-        ..quadraticBezierTo(38, -91, 46, -98),
-      blush,
-    );
-    final detail = Paint()
-      ..color = const Color(0xffad815f)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4
-      ..strokeCap = StrokeCap.round;
-    c.drawPath(
-      Path()
-        ..moveTo(-28, -42)
-        ..quadraticBezierTo(-20, -40, -23, -34)
-        ..moveTo(28, -42)
-        ..quadraticBezierTo(20, -40, 23, -34),
-      detail,
-    );
-    for (final x in [-18.0, 18.0]) {
-      if (happy) {
-        c.drawArc(
-          Rect.fromCenter(center: Offset(x, -54), width: 9, height: 7),
-          math.pi,
-          math.pi,
-          false,
-          Paint()
-            ..color = ink
-            ..strokeWidth = 2.5
-            ..style = PaintingStyle.stroke,
-        );
-      } else {
-        c.drawOval(
-          Rect.fromCenter(center: Offset(x, -57), width: 5, height: 7),
-          Paint()..color = ink,
-        );
-      }
-      c.drawOval(
-        Rect.fromCenter(center: Offset(x * 1.45, -48), width: 12, height: 6),
-        Paint()..color = const Color(0xffeda791),
-      );
-    }
-    c.drawCircle(const Offset(0, -50), 2.6, Paint()..color = ink);
-    c.drawPath(
-      Path()
-        ..moveTo(-.3, -48)
-        ..quadraticBezierTo(1, -44, 4, -46),
-      detail..color = ink,
-    );
-    c.drawPath(star(0, -71, 6), Paint()..color = const Color(0xffdb9a4b));
-    paintCompanionOutfit(c, head: head, neck: neck);
-    if (xp >= sproutExperience) {
-      c.save();
-      // The sprout emerges from the hat crown. A side clip leaves its base visible.
-      if (head.isNotEmpty && head != 'night_head') c.translate(0, -14);
-      shape(
-        c,
-        Path()
-          ..moveTo(-2, -86)
-          ..quadraticBezierTo(-18, -108, -1, -103)
-          ..quadraticBezierTo(6, -102, 1, -86)
-          ..close(),
-        const Color(0xff91af80),
-      );
-      if (xp >= bloomExperience) {
-        shape(c, star(6, -103, 7), const Color(0xffffd377));
-      }
-      c.restore();
-    }
-  }
-
-  @override
-  bool shouldRepaint(_Painter old) =>
-      old.xp != xp ||
-      old.head != head ||
-      old.neck != neck ||
-      old.happy != happy;
 }

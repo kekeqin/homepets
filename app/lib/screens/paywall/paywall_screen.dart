@@ -98,16 +98,10 @@ class PaywallScreen extends ConsumerWidget {
       if (mode != PaywallMode.blocking || !next.accessAllowed) {
         return;
       }
-      final target =
-          returnRoute == null ||
-              returnRoute!.isEmpty ||
-              returnRoute == '/paywall'
-          ? '/home'
-          : returnRoute!;
-      context.go(target);
+      _closePaywall(context, ref);
     });
 
-    final personal = Uri.tryParse(returnRoute ?? '')?.path == '/personal';
+    final personal = (returnRoute ?? '').startsWith('/personal');
     return Scaffold(
       backgroundColor: personal ? PersonalPalette.paper : Colors.transparent,
       body: PopScope(
@@ -144,27 +138,31 @@ class PaywallScreen extends ConsumerWidget {
 
   void _closePaywall(BuildContext context, WidgetRef ref) {
     if (mode == PaywallMode.blocking) {
-      final subscriptionState = ref.read(subscriptionProvider);
-      final target =
-          returnRoute == null ||
-              returnRoute!.isEmpty ||
-              returnRoute == '/paywall'
-          ? '/home'
-          : returnRoute!;
-      if (subscriptionState.accessAllowed) {
-        ref.read(authProvider.notifier).setViewOnly(false);
-        context.go(target);
-      } else {
-        ref.read(authProvider.notifier).setViewOnly(true);
-        context.go('/home');
-      }
-      return;
+      final allowed = ref.read(subscriptionProvider).accessAllowed;
+      ref.read(authProvider.notifier).setViewOnly(!allowed);
     }
     if (context.canPop()) {
       context.pop();
       return;
     }
-    context.go(returnRoute ?? '/start');
+    final target = Uri.tryParse(returnRoute ?? '');
+    const knownPaths = {
+      '/personal',
+      '/personal/shop',
+      '/profile',
+      '/home',
+      '/tasks',
+      '/shop',
+      '/family',
+    };
+    context.go(
+      target != null &&
+              !target.hasScheme &&
+              !target.hasAuthority &&
+              knownPaths.contains(target.path)
+          ? target.toString()
+          : '/personal',
+    );
   }
 }
 

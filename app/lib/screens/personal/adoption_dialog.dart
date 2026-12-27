@@ -1,26 +1,40 @@
 import 'package:flutter/material.dart';
 
 import '../../services/personal_service.dart';
+import 'personal_theme.dart';
+import 'piglet.dart';
 
 typedef AdoptionChoice = ({String name, String? goal, bool repeatDaily});
 
 Future<void> chooseAdoption(
   BuildContext context,
   List<String> starterGoals, {
+  String coat = 'rose',
   required Future<void> Function(AdoptionChoice) onAdopt,
 }) async {
   final failure = await showDialog<(Object, StackTrace)>(
     useRootNavigator: false,
     context: context,
-    builder: (_) =>
-        _AdoptionDialog(starterGoals: starterGoals, onAdopt: onAdopt),
+    animationStyle: MediaQuery.disableAnimationsOf(context)
+        ? AnimationStyle.noAnimation
+        : null,
+    builder: (_) => _AdoptionDialog(
+      starterGoals: starterGoals,
+      coat: coat,
+      onAdopt: onAdopt,
+    ),
   );
   if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
 }
 
 class _AdoptionDialog extends StatefulWidget {
-  const _AdoptionDialog({required this.starterGoals, required this.onAdopt});
+  const _AdoptionDialog({
+    required this.starterGoals,
+    required this.coat,
+    required this.onAdopt,
+  });
 
+  final String coat;
   final List<String> starterGoals;
   final Future<void> Function(AdoptionChoice) onAdopt;
 
@@ -31,19 +45,41 @@ class _AdoptionDialog extends StatefulWidget {
 class _AdoptionDialogState extends State<_AdoptionDialog> {
   String name = '星芽';
   String? selected;
+  bool writing = false;
+  String custom = '';
   bool repeatDaily = false;
   bool saving = false;
-  bool awaitingReceipt = false;
+  AdoptionChoice? submitted;
+  bool get editable => submitted == null;
+  bool get valid => name.isNotEmpty && (!writing || custom.trim().isNotEmpty);
+  late final suggestions = widget.starterGoals
+      .map((goal) => goal.trim())
+      .where((goal) => goal.isNotEmpty)
+      .toSet()
+      .take(3);
+
+  void choose(String? suggestion) {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      repeatDaily = false;
+      writing = suggestion == null && !writing;
+      selected = selected == suggestion ? null : suggestion;
+    });
+  }
 
   Future<void> submit() async {
-    if (saving || name.isEmpty) return;
+    if (saving || !valid) return;
+    FocusScope.of(context).unfocus();
+    // A delayed response may arrive after the server has created this pet.
+    // Retries must describe the exact same name, goal and recurrence.
+    submitted ??= (
+      name: name,
+      goal: writing ? custom.trim() : selected,
+      repeatDaily: repeatDaily,
+    );
     setState(() => saving = true);
     try {
-      await widget.onAdopt((
-        name: name,
-        goal: selected,
-        repeatDaily: repeatDaily,
-      ));
+      await widget.onAdopt(submitted!);
       if (mounted) Navigator.pop(context);
     } catch (error, stack) {
       if (!mounted) return;
@@ -51,83 +87,279 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
         Navigator.pop(context, (error, stack));
         return;
       }
-      setState(() {
-        saving = false;
-        awaitingReceipt = true;
-      });
+      setState(() => saving = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final editable = !saving && !awaitingReceipt;
+    final waiting = !editable && !saving;
     return PopScope(
       canPop: !saving,
-      child: AlertDialog(
-        scrollable: true,
-        title: const Text('给伙伴取个名字'),
-        content: Column(
+      child: Dialog(
+        backgroundColor: PersonalPalette.surface,
+        clipBehavior: Clip.antiAlias,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
+        constraints: const BoxConstraints(maxWidth: 448),
+        child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            TextFormField(
-              initialValue: '星芽',
-              readOnly: !editable,
-              maxLength: 24,
-              textInputAction: TextInputAction.done,
-              decoration: const InputDecoration(labelText: '伙伴名字'),
-              onChanged: (v) => setState(() => name = v.trim()),
-            ),
-            if (widget.starterGoals.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              const Text('第一件小事（可选）'),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                children: [
-                  for (final title in widget.starterGoals)
-                    ChoiceChip(
-                      label: Text(title),
-                      selected: selected == title,
-                      onSelected: !editable
-                          ? null
-                          : (value) => setState(() {
-                              selected = value ? title : null;
-                              if (!value) repeatDaily = false;
-                            }),
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _Welcome(coat: widget.coat),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 22, 20, 12),
+                      child: waiting ? _receipt(submitted!) : _form(),
                     ),
+                  ],
+                ),
+              ),
+            ),
+            const Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 16, 16),
+              child: Row(
+                children: [
+                  Expanded(
+                    flex: waiting ? 1 : 2,
+                    child: TextButton(
+                      onPressed: saving ? null : () => Navigator.pop(context),
+                      child: Text(
+                        waiting ? '返回首页' : '取消',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: waiting ? 1 : 3,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 10,
+                        ),
+                      ),
+                      onPressed: saving || !valid ? null : submit,
+                      child: Text(
+                        saving
+                            ? '领养中…'
+                            : waiting
+                            ? '重试领养'
+                            : '确定',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  ),
                 ],
               ),
-              if (selected != null)
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('每天重复'),
-                  value: repeatDaily,
-                  onChanged: !editable
-                      ? null
-                      : (value) => setState(() => repeatDaily = value),
-                ),
-            ],
-            if (awaitingReceipt)
-              Semantics(
-                liveRegion: true,
-                child: const Text('还没收到领养结果。可以原样重试，也可以返回首页查看。'),
-              ),
+            ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: saving ? null : () => Navigator.pop(context),
-            child: Text(awaitingReceipt ? '返回首页' : '取消'),
+      ),
+    );
+  }
+
+  Widget _receipt(AdoptionChoice choice) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Semantics(
+        liveRegion: true,
+        child: const Text('还没收到领养结果。可以原样重试，也可以返回首页查看。'),
+      ),
+      const SizedBox(height: 14),
+      Text(choice.name, style: Theme.of(context).textTheme.titleLarge),
+      if (choice.goal case final goal?)
+        Text('$goal · ${choice.repeatDaily ? '每天重复' : '只做一次'}'),
+    ],
+  );
+
+  Widget _form() {
+    final text = Theme.of(context).textTheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextFormField(
+          initialValue: name,
+          readOnly: !editable,
+          maxLength: 24,
+          textInputAction: TextInputAction.done,
+          decoration: personalFieldDecoration(labelText: '伙伴名字').copyWith(
+            counterText: '',
+            errorText: name.isEmpty ? '先给小猪起个名字吧' : null,
+            floatingLabelBehavior: FloatingLabelBehavior.always,
           ),
-          FilledButton(
-            onPressed: saving || name.isEmpty ? null : submit,
-            child: Text(
-              saving
-                  ? '领养中…'
-                  : awaitingReceipt
-                  ? '重试领养'
-                  : '确定',
+          onChanged: (value) => setState(() => name = value.trim()),
+        ),
+        const SizedBox(height: 20),
+        Text(
+          '第一件小事（可选）',
+          style: text.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          '选一件今天想做的，也可以稍后再选。',
+          style: TextStyle(color: PersonalPalette.muted),
+        ),
+        const SizedBox(height: 10),
+        for (final goal in suggestions) _option(goal),
+        _option(null),
+        if (writing)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: TextFormField(
+              autofocus: editable,
+              readOnly: !editable,
+              initialValue: custom,
+              maxLength: 100,
+              minLines: 1,
+              maxLines: 3,
+              textInputAction: TextInputAction.done,
+              decoration: personalFieldDecoration(
+                labelText: '我的小事',
+              ).copyWith(floatingLabelBehavior: FloatingLabelBehavior.always),
+              onChanged: (value) => setState(() => custom = value),
+            ),
+          ),
+        if (selected != null || writing)
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('每天重复'),
+            subtitle: repeatDaily ? null : const Text('只做一次'),
+            value: repeatDaily,
+            onChanged: editable
+                ? (value) => setState(() => repeatDaily = value)
+                : null,
+          ),
+      ],
+    );
+  }
+
+  Widget _option(String? goal) {
+    final active = goal == null ? writing : goal == selected;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Semantics(
+        selected: active,
+        button: true,
+        child: Material(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: BorderSide(
+              color: active ? PersonalPalette.pine : PersonalPalette.line,
+            ),
+          ),
+          color: active ? PersonalPalette.sage : PersonalPalette.surface,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: editable ? () => choose(goal) : null,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 50),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      active
+                          ? Icons.check_circle_rounded
+                          : goal == null
+                          ? Icons.add_rounded
+                          : Icons.circle_outlined,
+                      color: active || goal == null
+                          ? PersonalPalette.pine
+                          : const Color(0xff93b2a9),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        goal ?? '自己写一件',
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: active || goal == null
+                              ? PersonalPalette.pine
+                              : PersonalPalette.ink,
+                          fontWeight: active || goal == null
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Welcome extends StatelessWidget {
+  const _Welcome({required this.coat});
+
+  final String coat;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xffc7efff), Color(0xffecfbde)],
+        ),
+      ),
+      child: Stack(
+        children: [
+          const Positioned(
+            left: 8,
+            top: 10,
+            child: Icon(
+              Icons.auto_awesome_rounded,
+              color: Colors.white,
+              size: 29,
+            ),
+          ),
+          const Positioned(
+            right: 18,
+            bottom: 10,
+            child: Icon(
+              Icons.auto_awesome_rounded,
+              color: Colors.white,
+              size: 24,
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 14, 20, 14),
+            child: Row(
+              children: [
+                Piglet(size: 100, coat: coat, happy: true, animate: false),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Semantics(
+                    header: true,
+                    namesRoute: true,
+                    child: const Text(
+                      '给小猪取个名字',
+                      style: TextStyle(
+                        fontSize: 23,
+                        height: 1.3,
+                        fontWeight: FontWeight.w800,
+                        color: PersonalPalette.ink,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ],

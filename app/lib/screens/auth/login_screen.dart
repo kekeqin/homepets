@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,8 +8,18 @@ import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
 import '../../core/support_links.dart';
 import '../../providers/auth_provider.dart';
-import '../personal/companion_scene.dart';
+import '../personal/companion_backdrop.dart';
 import '../personal/personal_theme.dart';
+import '../personal/pig_choice.dart';
+import '../personal/piglet.dart';
+
+enum _Step { welcome, preview, verify }
+
+const _coats = {
+  'rose': ('奶莓粉', Color(0xffffc1bc)),
+  'cream': ('奶油白', Color(0xffffebcb)),
+  'peach': ('蜜桃橘', Color(0xffffba8b)),
+};
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -22,6 +33,9 @@ class LoginScreen extends ConsumerStatefulWidget {
 }
 
 class _LoginScreenState extends ConsumerState<LoginScreen> {
+  _Step _step = _Step.welcome;
+  String _coat = 'rose';
+  bool _fromPreview = false;
   final _phoneController = TextEditingController();
   final _codeController = TextEditingController();
   Timer? _resendTimer;
@@ -113,6 +127,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       return;
     }
 
+    if (_step != _Step.verify || _phoneController.text.trim() != sentTo) {
+      setState(() => _isSendingCode = false);
+      return;
+    }
     final devCode = sendResult?.devCode;
     if (devCode != null) {
       _codeController.text = devCode;
@@ -201,14 +219,37 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     });
   }
 
+  void _verify({required bool preview}) {
+    ref.read(pigChoiceProvider.notifier).state = preview ? _coat : null;
+    setState(() {
+      _fromPreview = preview;
+      _step = _Step.verify;
+    });
+  }
+
+  void _back() {
+    if (_step == _Step.welcome || ref.read(authProvider).isLoading) return;
+    FocusScope.of(context).unfocus();
+    ref.invalidate(pigChoiceProvider);
+    _phoneController.clear();
+    _codeController.clear();
+    setState(() {
+      _step = _step == _Step.verify && _fromPreview
+          ? _Step.preview
+          : _Step.welcome;
+      _localNotice = null;
+      _localError = null;
+      _hideAuthErrorAfterEdit = true;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authProvider);
-    final theme = Theme.of(context);
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final loginTheme = personalTheme(theme);
+    final loginTheme = personalTheme(Theme.of(context));
     final border = OutlineInputBorder(
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(16),
       borderSide: const BorderSide(color: PersonalPalette.line),
     );
     return Theme(
@@ -227,59 +268,54 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           ),
         ),
       ),
-      child: Scaffold(
-        backgroundColor: PersonalPalette.paper,
-        body: SafeArea(
-          child: LayoutBuilder(
+      child: PopScope(
+        canPop: _step == _Step.welcome,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _back();
+        },
+        child: Scaffold(
+          backgroundColor: PersonalPalette.surface,
+          body: LayoutBuilder(
             builder: (context, viewport) {
-              final showRoom = !keyboardOpen && viewport.maxHeight > 440;
+              final top = MediaQuery.paddingOf(context).top;
+              final room =
+                  viewport.maxHeight - MediaQuery.paddingOf(context).vertical;
+              // Leave the controls close to the bottom on tall Android phones.
+              // Cap the landscape on tablets, where the artwork is much wider.
+              final sky = math.max(
+                620.0,
+                math.min(940.0, viewport.maxWidth * 1.5),
+              );
+              final height = switch (_step) {
+                _Step.welcome => (room - 324).clamp(212.0, sky),
+                _Step.preview => (room - 414).clamp(200.0, sky * .92),
+                _Step.verify when keyboardOpen => 64.0,
+                _Step.verify =>
+                  (room - (_appleSignInAvailable ? 514 : 450)).clamp(
+                    144.0,
+                    sky * .8,
+                  ),
+              };
               return SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: 432,
-                      minHeight: viewport.maxHeight,
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (showRoom) ...[
-                            const ExcludeSemantics(
-                              child: TickerMode(
-                                enabled: false,
-                                child: CompanionScene(
-                                  name: '星芽',
-                                  interactive: false,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(height: 18),
-                          ],
-                          _loginPanel(auth),
-                          const SizedBox(height: 6),
-                          Wrap(
-                            alignment: WrapAlignment.center,
-                            children: [
-                              TextButton(
-                                onPressed: () =>
-                                    SupportLinks.openTerms(context),
-                                child: const Text('用户协议'),
-                              ),
-                              TextButton(
-                                onPressed: () =>
-                                    SupportLinks.openPrivacy(context),
-                                child: const Text('隐私政策'),
-                              ),
-                            ],
-                          ),
-                        ],
+                key: ValueKey(_step),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _hero(height, top, keyboardOpen, auth),
+                    SafeArea(
+                      top: false,
+                      minimum: const EdgeInsets.symmetric(
+                        horizontal: 22,
+                        vertical: 12,
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 432),
+                          child: _actions(context, auth),
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ),
               );
             },
@@ -289,10 +325,231 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     );
   }
 
+  Widget _hero(double height, double top, bool keyboardOpen, AuthState auth) {
+    final size = math.min(
+      height * .73,
+      math.min(MediaQuery.sizeOf(context).width * .68, 364.0),
+    );
+    final preview =
+        _step == _Step.preview || _step == _Step.verify && _fromPreview;
+    return SizedBox(
+      height: height + top,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (!keyboardOpen) ...[
+            const CompanionBackdrop(away: false, place: 'courtyard'),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: height * .09,
+              child: Center(
+                child: TweenAnimationBuilder<double>(
+                  key: ValueKey(preview ? _coat : 'welcome'),
+                  tween: Tween(begin: .90, end: 1),
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 440),
+                  curve: Curves.easeOutBack,
+                  builder: (_, value, child) => Transform.scale(
+                    scale: value,
+                    alignment: Alignment.bottomCenter,
+                    child: child,
+                  ),
+                  child: Piglet(
+                    size: size,
+                    coat: preview ? _coat : 'rose',
+                    animate: false,
+                  ),
+                ),
+              ),
+            ),
+            const Positioned(
+              bottom: -1,
+              left: 0,
+              right: 0,
+              height: 24,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: PersonalPalette.surface,
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+                ),
+              ),
+            ),
+          ],
+          if (_step != _Step.welcome)
+            Positioned(
+              top: top + 8,
+              left: 16,
+              child: IconButton.filledTonal(
+                tooltip: '返回',
+                style: IconButton.styleFrom(
+                  minimumSize: const Size.square(48),
+                  backgroundColor: PersonalPalette.surface,
+                  foregroundColor: PersonalPalette.ink,
+                ),
+                onPressed: auth.isLoading ? null : _back,
+                icon: const Icon(Icons.arrow_back_rounded),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _actions(BuildContext context, AuthState auth) {
+    final (title, subtitle) = switch (_step) {
+      _Step.welcome => ('拾星小宠', '做一件小事，陪它去看世界。'),
+      _Step.preview => ('喜欢哪种颜色？', '先看一眼，以后还能换。'),
+      _Step.verify when _fromPreview => ('和小猪见面吧', '验证后再领养，已有小猪会自动回来。'),
+      _Step.verify => ('欢迎回来', '用原来的账号登录，找回小猪和进度。'),
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          header: true,
+          child: Text(
+            title,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              height: 1.25,
+              fontSize: _step == _Step.welcome ? 34 : 26,
+              fontWeight: FontWeight.w900,
+              color: PersonalPalette.ink,
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          subtitle,
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+            fontSize: 16,
+            height: 1.5,
+            color: PersonalPalette.muted,
+          ),
+        ),
+        const SizedBox(height: 24),
+        if (_step == _Step.verify)
+          _loginPanel(auth)
+        else ...[
+          if (_step == _Step.preview) ...[
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                for (final entry in _coats.entries) _swatch(entry.key),
+              ],
+            ),
+            const SizedBox(height: 20),
+          ],
+          FilledButton(
+            onPressed: _step == _Step.preview
+                ? () => _verify(preview: true)
+                : () => setState(() => _step = _Step.preview),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(48, 56),
+              backgroundColor: PersonalPalette.pine,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+              ),
+              textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
+                fontWeight: FontWeight.w700,
+                fontSize: 18,
+              ),
+            ),
+            child: Text(
+              _step == _Step.preview ? '选${_coats[_coat]!.$1}，继续' : '认识我的小猪',
+              textAlign: TextAlign.center,
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextButton(
+            onPressed: () => _verify(preview: false),
+            child: Text(
+              _step == _Step.welcome ? '已有账号，登录' : '我已有小猪',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+        Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            TextButton(
+              onPressed: () => SupportLinks.openTerms(context),
+              child: const Text(
+                '用户协议',
+                style: TextStyle(color: PersonalPalette.muted),
+              ),
+            ),
+            TextButton(
+              onPressed: () => SupportLinks.openPrivacy(context),
+              child: const Text(
+                '隐私政策',
+                style: TextStyle(color: PersonalPalette.muted),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _swatch(String coat) {
+    final (label, color) = _coats[coat]!;
+    final selected = coat == _coat;
+    return Semantics(
+      selected: selected,
+      child: TextButton(
+        style: TextButton.styleFrom(
+          foregroundColor: selected
+              ? PersonalPalette.pine
+              : PersonalPalette.ink,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+        ),
+        onPressed: () => setState(() => _coat = coat),
+        child: Column(
+          children: [
+            Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: selected ? PersonalPalette.pine : PersonalPalette.line,
+                  width: selected ? 3 : 1,
+                ),
+              ),
+              padding: const EdgeInsets.all(3),
+              child: DecoratedBox(
+                decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                child: selected
+                    ? const Icon(
+                        Icons.check_rounded,
+                        color: PersonalPalette.ink,
+                      )
+                    : null,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              label,
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _loginPanel(AuthState auth) {
     final error = _localError ?? (_hideAuthErrorAfterEdit ? null : auth.error);
     final notice = error ?? _localNotice;
-    final theme = Theme.of(context);
     final codeField = TextFormField(
       controller: _codeController,
       enabled: !auth.isLoading,
@@ -321,37 +578,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           : null,
       child: Text(_sendCodeLabel),
     );
-    return DecoratedBox(
+    return KeyedSubtree(
       key: LoginScreen.panelKey,
-      decoration: BoxDecoration(
-        color: PersonalPalette.surface,
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: PersonalPalette.line),
-      ),
       child: Padding(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.only(bottom: 6),
         child: AutofillGroup(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Semantics(
-                header: true,
-                child: Text(
-                  '登录拾星小宠',
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    color: PersonalPalette.ink,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '用已有账号继续，首次登录后可领养星芽。',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: PersonalPalette.muted,
-                ),
-              ),
-              const SizedBox(height: 20),
               TextFormField(
                 controller: _phoneController,
                 enabled: !auth.isLoading,
@@ -430,7 +664,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     ),
                     textStyle: const TextStyle(
                       fontFamily: '.SF Pro Text',
-                      fontFamilyFallback: ['PingFang SC', 'PickStarPetFont'],
+                      fontFamilyFallback: ['PingFang SC', 'sans-serif'],
                       fontSize: 19,
                       fontWeight: FontWeight.w600,
                     ),

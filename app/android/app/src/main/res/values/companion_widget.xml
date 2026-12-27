@@ -1,0 +1,8 @@
+<resources>
+    <string name="companion_widget_name">小猪的问候</string>
+    <string name="companion_widget_welcome">来和小猪打个招呼</string>
+    <string name="companion_widget_home">和小猪做件小事</string>
+    <string name="companion_widget_away">小猪在散步</string>
+    <string name="companion_widget_story">小猪带回了故事</string>
+    <string name="companion_widget_rest">今天辛苦啦</string>
+</resources>

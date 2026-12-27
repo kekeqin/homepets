@@ -47,7 +47,9 @@ import UserNotifications
         content.sound = .default
         let trigger: UNNotificationTrigger
         if let arrival = args["arrival"] as? NSNumber {
-          content.body = "伙伴回来啦，带回了一段旅行故事。"
+          content.body = id.hasPrefix("goal_")
+            ? "有一件小事等着你，方便时来看看吧。"
+            : "伙伴回来啦，带回了一段旅行故事。"
           let delay = arrival.doubleValue / 1000 - Date().timeIntervalSince1970
           guard delay > 0 else { DispatchQueue.main.async { result(false) }; return }
           trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, delay), repeats: false)

@@ -8,6 +8,32 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('暂停后登录不会重启提醒，恢复后沿用原来的钟点', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const channel = MethodChannel('pickstarpet/reminders');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final alarms = <String>{};
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      final id = call.arguments['id'] as String;
+      if (call.method == 'cancel') alarms.remove(id);
+      if (call.method == 'schedule') alarms.add(id);
+      return true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    SharedPreferences.setMockInitialValues({'daily_4': 540});
+    await CompanionReminders.restore(4, () => true);
+    expect(alarms, {'daily_4'});
+    await CompanionReminders.setPaused(4, true, () => true);
+    await CompanionReminders.restore(4, () => true);
+    expect(alarms, isEmpty);
+    expect((await SharedPreferences.getInstance()).getInt('daily_4'), 540);
+    await CompanionReminders.setPaused(4, false, () => true);
+    expect(alarms, {'daily_4'});
+  });
   test('默认安静，恢复本账号提醒，退出并清理时隔离其他账号', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
     const channel = MethodChannel('pickstarpet/reminders');
@@ -29,6 +55,8 @@ void main() {
           .add(const Duration(minutes: 8))
           .toIso8601String(),
       'home_space_5': '/personal',
+      'companion_routine_5': 'keep until erased',
+      'companion_routine_7': 'other account',
       'daily_7': 540,
     });
     await CompanionReminders.restore(9, () => true);
@@ -44,6 +72,8 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getInt('daily_5'), isNull);
     expect(prefs.getString('home_space_5'), isNull);
+    expect(prefs.getString('companion_routine_5'), isNull);
+    expect(prefs.getString('companion_routine_7'), 'other account');
     expect(prefs.getInt('daily_7'), 540);
   });
   const channel = MethodChannel('pickstarpet/reminders');

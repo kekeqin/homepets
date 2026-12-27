@@ -4,10 +4,14 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pickstarpet/screens/personal/companion_backdrop.dart';
+import 'package:pickstarpet/screens/personal/companion_day.dart';
 import 'package:pickstarpet/screens/personal/journey_story.dart';
 import 'package:pickstarpet/screens/personal/journey_tile.dart';
 import 'package:pickstarpet/screens/personal/personal_dialogs.dart';
+import 'package:pickstarpet/screens/personal/piglet.dart';
 import 'package:pickstarpet/screens/personal/room_object_art.dart';
+import 'package:pickstarpet/screens/personal/travel_journal.dart';
 import 'package:pickstarpet/services/personal_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -313,6 +317,83 @@ void main() {
     expect(find.text('未读'), findsOneWidget);
     expect(find.text('待回应'), findsOneWidget);
     expect(find.text('已回应'), findsOneWidget);
+  });
+
+  testWidgets('故事沿用伙伴装扮，另一台设备先回应时只显示实际对话', (tester) async {
+    const day = CompanionDay({
+      'name': '圆圆',
+      'coat': 'peach',
+      'experience': 24,
+      'shop': [
+        {'slot': 'head', 'id': 'cap'},
+      ],
+      'equipped': ['cap'],
+    });
+    await tester.pumpWidget(
+      _shell(
+        Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showJourneyStory(
+              context,
+              _trip,
+              day: day,
+              onRespond: (choice) async => {
+                'answer': 1,
+                'stars': 3,
+                'companion_reply': '我把它放回海里啦。',
+              },
+            ),
+            child: const Text('故事'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('故事'));
+    await tester.pumpAndSettle();
+    final pig = tester.widget<Piglet>(find.byType(Piglet));
+    expect(
+      (pig.coat, pig.head, pig.experience, pig.animate),
+      ('peach', 'cap', 24, false),
+    );
+    expect(
+      tester.widget<CompanionBackdrop>(find.byType(CompanionBackdrop)).place,
+      'bookshop',
+    );
+    await tester.tap(find.text('听听它记住了什么'));
+    await tester.pumpAndSettle();
+    expect(find.text('你说：把海螺轻轻放回岸边'), findsOneWidget);
+    expect(find.text('圆圆说'), findsOneWidget);
+    expect(find.textContaining('3 颗星星'), findsNothing);
+    expect(find.text('合上手记'), findsOneWidget);
+  });
+
+  testWidgets('手记窄屏大字时能打开已归来的故事，旅途中不泄露标题', (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final returned = {..._trip, 'ready': true};
+    Json? selected;
+    await tester.pumpWidget(
+      _shell(
+        SingleChildScrollView(
+          child: TravelJournal(
+            journeys: [
+              returned,
+              {..._trip, 'title': '还没回来', 'ready': false},
+            ],
+            onMood: () {},
+            onStory: (trip) => selected = trip,
+          ),
+        ),
+        scale: 2,
+      ),
+    );
+    expect(find.text('还没回来'), findsNothing);
+    final tile = find.text(returned['title']);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    expect(selected, same(returned));
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('小屏大字体可滚动阅读并选择稍后回应或完整回复', (tester) async {

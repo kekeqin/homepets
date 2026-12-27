@@ -13,6 +13,7 @@ from starlette.types import Receive, Scope, Send
 from app.api.auth import router as auth_router
 from app.api.family import router as family_router
 from app.api.personal import router as personal_router
+from app.api.personal_social import router as social_router
 from app.api.pet import router as pet_router
 from app.api.subscription import router as subscription_router
 from app.api.task import router as task_router
@@ -109,9 +110,11 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Practice-Conflict"],
 )
 
 app.include_router(personal_router)
+app.include_router(social_router)
 app.include_router(auth_router)
 app.include_router(subscription_router)
 app.include_router(family_router)

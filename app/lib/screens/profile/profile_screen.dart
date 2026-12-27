@@ -41,7 +41,9 @@ class _ProfilePalette {
 }
 
 class ProfileScreen extends ConsumerStatefulWidget {
-  const ProfileScreen({super.key});
+  const ProfileScreen({super.key, this.fromFamily = false});
+
+  final bool fromFamily;
 
   @override
   ConsumerState<ProfileScreen> createState() => _ProfileScreenState();
@@ -49,6 +51,14 @@ class ProfileScreen extends ConsumerStatefulWidget {
 
 class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   bool _paywallDialogVisible = false;
+
+  void _back() {
+    if (context.canPop()) {
+      context.pop();
+    } else {
+      context.go('/personal');
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -86,7 +96,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _ProfileTopBar(onHomeTap: () => context.go('/home')),
+          _ProfileTopBar(onHomeTap: _back),
           const SizedBox(height: 22),
           _GuestProfilePanel(onLoginTap: () => context.go('/login')),
         ],
@@ -116,7 +126,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _ProfileTopBar(onHomeTap: () => context.go('/home')),
+          _ProfileTopBar(onHomeTap: _back),
           const SizedBox(height: 18),
           _ProfileHeroCard(
             nickname: user.nickname,
@@ -145,15 +155,17 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             subtitle: '修改昵称和个人展示信息',
             onTap: () => _editProfile(ref),
           ),
-          const SizedBox(height: 10),
-          _ProfileActionTile(
-            icon: Icons.cottage_rounded,
-            tone: _ProfilePalette.honey,
-            toneSoft: _ProfilePalette.honeySoft,
-            title: '成员主页',
-            subtitle: '查看家庭成员和成长记录',
-            onTap: () => _openMemberHome(context),
-          ),
+          if (widget.fromFamily && familyId != null) ...[
+            const SizedBox(height: 10),
+            _ProfileActionTile(
+              icon: Icons.cottage_rounded,
+              tone: _ProfilePalette.honey,
+              toneSoft: _ProfilePalette.honeySoft,
+              title: '成员主页',
+              subtitle: '查看家庭成员和成长记录',
+              onTap: () => _openMemberHome(context),
+            ),
+          ],
           const SizedBox(height: 24),
           const _ProfileSectionTitle('帮助与协议'),
           const SizedBox(height: 10),
@@ -235,7 +247,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     if (!mounted) {
       return;
     }
-    context.go('/home');
+    context.go('/login');
   }
 
   void _showMembershipRequiredPaywall() {
@@ -387,7 +399,7 @@ class _ProfileTopBar extends StatelessWidget {
       children: [
         _RoundIconButton(
           icon: Icons.arrow_back_rounded,
-          tooltip: '返回首页',
+          tooltip: '返回',
           onTap: onHomeTap,
         ),
         const SizedBox(width: 12),
@@ -407,7 +419,7 @@ class _ProfileTopBar extends StatelessWidget {
               ),
               SizedBox(height: 6),
               Text(
-                '资料、设置和家庭入口',
+                '资料和账号设置',
                 style: TextStyle(
                   color: _ProfilePalette.mutedInk,
                   fontSize: 14,

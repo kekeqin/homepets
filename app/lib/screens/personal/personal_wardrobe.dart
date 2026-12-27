@@ -5,6 +5,8 @@ import '../../services/personal_service.dart';
 import 'outfit_art.dart';
 import 'personal_theme.dart';
 import 'room_object_art.dart';
+import 'wardrobe_choices.dart';
+import 'wardrobe_egg.dart';
 
 enum WardrobeShelf {
   owned('已拥有'),
@@ -57,8 +59,20 @@ class PersonalWardrobe extends ConsumerWidget {
     required this.onRedeem,
     required this.onPay,
     required this.onStory,
+    this.shop,
+    this.startWithEgg = false,
+    this.onCoat,
+    this.onEgg,
+    this.onTravel,
+    this.onShop,
   });
 
+  /// Null keeps the combined wardrobe for older entry points.
+  final bool? shop;
+  final bool startWithEgg;
+  final Future<void> Function(Json home, String coat)? onCoat;
+  final Future<void> Function(Json home, Json selection)? onEgg;
+  final VoidCallback? onTravel, onShop;
   final ProviderListenable<AsyncValue<Json>> homeProvider;
   final WardrobeShelf shelf;
   final ValueChanged<WardrobeShelf> onShelf;
@@ -75,7 +89,7 @@ class PersonalWardrobe extends ConsumerWidget {
   Json? discoverStory(Json home, Json item) {
     final known = (home['discoveries'] as Json?)?[item['id']] as Json?;
     return known ??
-        (home['journeys'] as List)
+        (home['journeys'] as List? ?? const [])
             .cast<Json>()
             .reversed
             .where((j) => j['keepsake'] == item['id'] && j['answer'] != null)
@@ -99,23 +113,34 @@ class PersonalWardrobe extends ConsumerWidget {
       builder: (ctx) => Consumer(
         builder: (_, ref, _) {
           final state = ref.watch(homeProvider);
+          if (state.isLoading) {
+            return const SafeArea(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: LinearProgressIndicator(semanticsLabel: '正在核对星星和物品'),
+              ),
+            );
+          }
           // A failed refresh may carry a previous balance and membership.
           final home = state.hasError ? null : state.valueOrNull;
           final item = (home?['shop'] as List?)
               ?.cast<Json>()
               .where((item) => item['id'] == itemId)
               .firstOrNull;
-          final changed =
-              companionId != null &&
-              home != null &&
-              home['companion_id'] != companionId;
-          if (home == null || item == null || changed) {
+          final changed = home != null && home['companion_id'] != companionId;
+          final missing =
+              item == null ||
+              (shop == false &&
+                  !(home?['owned'] as List? ?? const []).contains(item['id']));
+          if (home == null || missing || changed) {
             return SafeArea(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (state.hasError) const Text('未能同步衣橱，请重新加载后再试。'),
                   if (changed) const Text('伙伴已更换，请重新选择物品。'),
+                  if (missing && !changed && !state.hasError)
+                    const Text('物品已变更，请重新选择。'),
                   TextButton(
                     onPressed: () => Navigator.pop(ctx),
                     child: const Text('返回衣橱'),
@@ -257,6 +282,18 @@ class PersonalWardrobe extends ConsumerWidget {
     if (home?['shop'] == null) return const SizedBox.shrink();
     final owned = (home!['owned'] as List).cast<String>().toSet();
     final equipped = (home['equipped'] as List).cast<String>().toSet();
+    if (shop != null) {
+      return AbsorbPointer(
+        absorbing: state.isLoading,
+        child: _Sections(
+          key: ValueKey((shop, home['companion_id'], home['day'])),
+          wardrobe: this,
+          home: home,
+          owned: owned,
+          equipped: equipped,
+        ),
+      );
+    }
     final items = (home['shop'] as List).cast<Json>().where(
       (item) => switch (shelf) {
         WardrobeShelf.owned => owned.contains(item['id']),
@@ -350,6 +387,260 @@ class PersonalWardrobe extends ConsumerWidget {
   }
 }
 
+enum _Section {
+  clothes('衣服', Icons.checkroom_rounded),
+  furniture('家具', Icons.chair_rounded),
+  closet('衣橱', Icons.checkroom_rounded),
+  room('房间', Icons.weekend_rounded),
+  keepsakes('纪念品', Icons.local_florist_rounded),
+  egg('小伙伴', Icons.egg_alt_rounded),
+  coat('配色', Icons.palette_rounded),
+  travel('旅行', Icons.landscape_rounded);
+
+  const _Section(this.title, this.icon);
+  final String title;
+  final IconData icon;
+}
+
+class _Sections extends StatefulWidget {
+  const _Sections({
+    super.key,
+    required this.wardrobe,
+    required this.home,
+    required this.owned,
+    required this.equipped,
+  });
+  final PersonalWardrobe wardrobe;
+  final Json home;
+  final Set<String> owned, equipped;
+
+  @override
+  State<_Sections> createState() => _SectionsState();
+}
+
+class _SectionsState extends State<_Sections> {
+  bool get shop => widget.wardrobe.shop!;
+  late _Section active = shop
+      ? _Section.clothes
+      : widget.wardrobe.startWithEgg
+      ? _Section.egg
+      : _Section.closet;
+  bool saving = false;
+
+  Future<void> write(Future<void> Function() action) async {
+    if (saving) return;
+    setState(() => saving = true);
+    try {
+      await action();
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  Widget categories() {
+    final tabs = shop
+        ? const [
+            _Section.clothes,
+            _Section.furniture,
+            _Section.coat,
+            _Section.travel,
+          ]
+        : const [
+            _Section.closet,
+            _Section.room,
+            _Section.keepsakes,
+            _Section.egg,
+            _Section.coat,
+          ];
+    return LayoutBuilder(
+      builder: (context, box) {
+        final columns =
+            (box.maxWidth /
+                    (MediaQuery.textScalerOf(context).scale(13) * 3 + 12))
+                .floor()
+                .clamp(1, tabs.length);
+        return Wrap(
+          runSpacing: 6,
+          spacing: 4,
+          children: [
+            for (final tab in tabs)
+              SizedBox(
+                width: (box.maxWidth + 4) / columns - 4,
+                child: Material(
+                  color: active == tab
+                      ? PersonalPalette.pine
+                      : PersonalPalette.surface,
+                  borderRadius: BorderRadius.circular(16),
+                  child: Semantics(
+                    selected: tab == active,
+                    button: true,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(16),
+                      onTap: () => setState(() => active = tab),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Column(
+                          children: [
+                            Icon(
+                              tab.icon,
+                              size: 23,
+                              color: active == tab
+                                  ? Colors.white
+                                  : PersonalPalette.pine,
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              tab.title,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: active == tab
+                                    ? Colors.white
+                                    : PersonalPalette.ink,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget items(BuildContext context) {
+    final home = widget.home;
+    final wardrobe = widget.wardrobe;
+    final kind = switch (active) {
+      _Section.clothes || _Section.closet => _ItemKind.outfit,
+      _Section.keepsakes => _ItemKind.keepsake,
+      _ => _ItemKind.furniture,
+    };
+    final list = (home['shop'] as List)
+        .cast<Json>()
+        .where(
+          (item) =>
+              item.kind == kind &&
+              (shop ? item['price'] > 0 : widget.owned.contains(item['id'])),
+        )
+        .toList();
+    if (list.isEmpty) {
+      final keepsakes = kind == _ItemKind.keepsake;
+      return Column(
+        children: [
+          const SizedBox(height: 18),
+          Icon(active.icon, size: 42, color: PersonalPalette.pine),
+          const SizedBox(height: 10),
+          Text(
+            keepsakes
+                ? '旅行中发现的小物件会留在这里。'
+                : shop
+                ? '暂未上架'
+                : '还没有收藏，去商店挑一件吧。',
+            textAlign: TextAlign.center,
+          ),
+          if (!shop)
+            TextButton(
+              onPressed: keepsakes ? wardrobe.onTravel : wardrobe.onShop,
+              child: Text(keepsakes ? '去今天' : '逛逛商店'),
+            ),
+        ],
+      );
+    }
+
+    // Rotate only the recommendation. The entire permanent catalog remains
+    // available, with prices, ownership and entitlement from the server.
+    String? featured;
+    if (shop) {
+      final date = DateTime.tryParse(home['day'] as String? ?? '');
+      final index = date == null
+          ? 0
+          : DateTime.utc(
+              date.year,
+              date.month,
+              date.day,
+            ).difference(DateTime.utc(2025)).inDays;
+      final pool = list
+          .where(
+            (item) =>
+                !widget.owned.contains(item['id']) &&
+                (item['premium'] != true || home['premium'] == true),
+          )
+          .toList();
+      if (pool.isNotEmpty) {
+        final item = pool[index % pool.length];
+        featured = item['id'] as String;
+        list.remove(item);
+        list.insert(0, item);
+      }
+    } else if (kind == _ItemKind.keepsake) {
+      String date(Json item) =>
+          wardrobe.discoverStory(home, item)?['day'] as String? ?? '';
+      list.sort((a, b) => date(b).compareTo(date(a)));
+    }
+    return _WardrobeGrid(
+      key: ValueKey(active),
+      items: list,
+      owned: widget.owned,
+      equipped: widget.equipped,
+      featured: featured,
+      shop: shop,
+      discovery: kind == _ItemKind.keepsake
+          ? (item) => wardrobe.discoverStory(home, item)
+          : null,
+      onPreview: (id) =>
+          wardrobe.preview(context, id, home['companion_id'] as String?),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final wardrobe = widget.wardrobe;
+    final home = widget.home;
+    final coat = wardrobe.onCoat;
+    final egg = wardrobe.onEgg;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        categories(),
+        const SizedBox(height: 14),
+        switch (active) {
+          _Section.coat => WardrobeCoats(
+            home: home,
+            scene: wardrobe.scene,
+            onSave: coat == null || saving
+                ? null
+                : (choice) => write(() => coat(home, choice)),
+          ),
+          _Section.egg => WardrobeEgg(
+            home: home,
+            onSave: egg == null || saving
+                ? null
+                : (choice) => write(() => egg(home, choice)),
+          ),
+          _Section.travel => WardrobeTravel(
+            home: home,
+            onTravel: wardrobe.onTravel,
+            onPay: wardrobe.onPay,
+          ),
+          _ => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              wardrobe.scene(home, null),
+              const SizedBox(height: 14),
+              items(context),
+            ],
+          ),
+        },
+      ],
+    );
+  }
+}
+
 class _WardrobeGrid extends StatefulWidget {
   const _WardrobeGrid({
     super.key,
@@ -357,7 +648,13 @@ class _WardrobeGrid extends StatefulWidget {
     required this.equipped,
     required this.owned,
     required this.onPreview,
+    this.featured,
+    this.shop = false,
+    this.discovery,
   });
+  final String? featured;
+  final bool shop;
+  final Json? Function(Json)? discovery;
 
   final List<Json> items;
   final Set<String> equipped, owned;
@@ -427,6 +724,9 @@ class _WardrobeGridState extends State<_WardrobeGrid> {
                     width: width,
                     child: _WardrobeCard(
                       item: item,
+                      featured: widget.featured == item['id'],
+                      shop: widget.shop,
+                      discovery: widget.discovery?.call(item),
                       equipped: widget.equipped.contains(item['id']),
                       owned: widget.owned.contains(item['id']),
                       onTap: () => widget.onPreview(item['id'] as String),
@@ -447,7 +747,12 @@ class _WardrobeCard extends StatelessWidget {
     required this.owned,
     required this.equipped,
     required this.onTap,
+    required this.featured,
+    required this.shop,
+    required this.discovery,
   });
+  final bool featured, shop;
+  final Json? discovery;
   final Json item;
   final bool owned, equipped;
   final VoidCallback onTap;
@@ -466,16 +771,32 @@ class _WardrobeCard extends StatelessWidget {
       'night' => const Color(0xffe9e3f0),
       _ => const Color(0xfff1e7d5),
     };
+    final badge = switch ((shop, owned, featured, item['premium'])) {
+      (false, _, _, _) => '',
+      (_, true, _, _) => '已拥有',
+      (_, _, true, _) => '今日推荐',
+      (_, _, _, true) => '会员款',
+      _ => '今日可换',
+    };
+    final memory = discovery == null
+        ? null
+        : '${discovery!['place']} · ${discovery!['day']}';
     return Semantics(
       button: true,
-      label: '预览${item['title']}，${item.location}，$state',
+      label:
+          '预览${item['title']}，${item.location}，$badge $state ${memory ?? ''}',
       excludeSemantics: true,
       onTap: onTap,
       child: Material(
         color: PersonalPalette.surface,
         shape: RoundedRectangleBorder(
           side: BorderSide(
-            color: equipped ? PersonalPalette.pine : PersonalPalette.line,
+            color: equipped
+                ? PersonalPalette.pine
+                : featured
+                ? PersonalPalette.energy
+                : PersonalPalette.line,
+            width: equipped || featured ? 2 : 1,
           ),
           borderRadius: BorderRadius.circular(16),
         ),
@@ -516,6 +837,15 @@ class _WardrobeCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: 8),
+                if (badge.isNotEmpty)
+                  Text(
+                    badge,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: PersonalPalette.amber,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
                 Text(
                   item['title'],
                   style: Theme.of(context).textTheme.titleSmall?.copyWith(
@@ -523,6 +853,14 @@ class _WardrobeCard extends StatelessWidget {
                     fontWeight: FontWeight.w700,
                   ),
                 ),
+                if (memory != null)
+                  Text(
+                    memory,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: PersonalPalette.muted,
+                    ),
+                  ),
                 const SizedBox(height: 3),
                 Row(
                   children: [

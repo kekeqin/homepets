@@ -32,6 +32,38 @@ final routerRefreshProvider = Provider<_RouterRefreshNotifier>((ref) {
 
 const appBootstrapPath = '/bootstrap';
 const appLoginPath = '/login';
+const _familyPaths = {'/home', '/tasks', '/family', '/shop'};
+
+// Match GoRouter's case-insensitive paths, including old notification URLs.
+String _path(String value) =>
+    value.toLowerCase().replaceFirst(RegExp(r'/+$'), '');
+
+String? _familyPanel(Uri uri) {
+  final path = _path(uri.path);
+  final panel = switch (path) {
+    '/home' => uri.queryParameters['panel'] ?? '',
+    '/family' || '/shop' || '/tasks' => path.substring(1),
+    '/personal' ||
+    '/start' ||
+    appBootstrapPath ||
+    appLoginPath => uri.queryParameters['family'],
+    _ => null,
+  };
+  return switch (panel) {
+    null || 'tasks' || 'family' || 'shop' => panel,
+    _ => '',
+  };
+}
+
+String _withDestination(String path, Uri uri) {
+  final panel = _familyPanel(uri);
+  if (panel != null) return '$path?family=$panel';
+  if (_path(uri.path) == '/personal/shop' ||
+      uri.queryParameters['tab'] == 'shop') {
+    return path == '/personal' ? '/personal/shop' : '$path?tab=shop';
+  }
+  return path;
+}
 
 /// Resolves the next route from auth + subscription state.
 ///
@@ -41,19 +73,39 @@ String? resolveAppRedirect({
   required SubscriptionState subscriptionState,
   required String location,
   required Uri uri,
+  Object? extra,
 }) {
+  location = _path(location);
   if (!authState.isInitialized) {
-    return location == appBootstrapPath ? null : appBootstrapPath;
+    return location == appBootstrapPath
+        ? null
+        : _withDestination(appBootstrapPath, uri);
   }
 
   if (!authState.isAuthenticated) {
-    return location == appLoginPath ? null : appLoginPath;
+    if (location == appLoginPath) return null;
+    return location == appBootstrapPath ||
+            (_familyPaths.contains(location) && extra is! FamilyVisit)
+        ? _withDestination(appLoginPath, uri)
+        : appLoginPath;
   }
 
   if (location == appBootstrapPath ||
       location == appLoginPath ||
       location == '/subscription/loading') {
-    return '/start';
+    return _withDestination(
+      authState.user == null ? '/start' : '/personal',
+      uri,
+    );
+  }
+  if (location == '/home' &&
+      extra is FamilyVisit &&
+      extra.account == authState.user?.id &&
+      extra.family == authState.user?.familyId) {
+    return null;
+  }
+  if (_familyPaths.contains(location)) {
+    return _withDestination('/personal', uri);
   }
   return null;
 }
@@ -70,6 +122,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         subscriptionState: ref.read(subscriptionProvider),
         location: state.matchedLocation,
         uri: state.uri,
+        extra: state.extra,
       );
     },
     routes: [
@@ -81,10 +134,26 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: appLoginPath,
         builder: (context, state) => const LoginScreen(),
       ),
-      GoRoute(path: '/start', builder: (context, state) => const ModeEntry()),
+      GoRoute(
+        path: '/start',
+        builder: (context, state) =>
+            ModeEntry(destination: _withDestination('/personal', state.uri)),
+      ),
+      GoRoute(
+        path: '/personal/shop',
+        builder: (context, state) => const PersonalScreen(openShop: true),
+      ),
       GoRoute(
         path: '/personal',
-        builder: (context, state) => const PersonalScreen(),
+        builder: (context, state) {
+          final panel = _familyPanel(state.uri);
+          final mine = state.uri.queryParameters['tab'] == 'me';
+          return PersonalScreen(
+            key: ValueKey((panel, mine)),
+            familyPanel: panel,
+            openMine: mine,
+          );
+        },
         routes: [
           GoRoute(
             path: 'privacy',
@@ -102,32 +171,29 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
         ],
       ),
+      // The task overlay uses PopScope, so put the family page on the same
+      // Navigator that receives Android back presses.
+      GoRoute(
+        path: '/home',
+        builder: (context, state) {
+          final visit = state.extra as FamilyVisit;
+          return MainShell(
+            child: HomeSceneScreen(
+              openTasksPanelOnStart: visit.panel == 'tasks',
+              openFamilyPanelOnStart: visit.panel == 'family',
+              openShopPanelOnStart: visit.panel == 'shop',
+            ),
+          );
+        },
+      ),
       ShellRoute(
         builder: (context, state, child) => MainShell(child: child),
         routes: [
-          GoRoute(
-            path: '/home',
-            builder: (context, state) => HomeSceneScreen(
-              openTasksPanelOnStart:
-                  state.uri.queryParameters['panel'] == 'tasks',
-              openFamilyPanelOnStart:
-                  state.uri.queryParameters['panel'] == 'family',
-              openShopPanelOnStart:
-                  state.uri.queryParameters['panel'] == 'shop',
+          for (final path in ['/tasks', '/family', '/shop'])
+            GoRoute(
+              path: path,
+              redirect: (_, state) => _withDestination('/personal', state.uri),
             ),
-          ),
-          GoRoute(
-            path: '/tasks',
-            redirect: (context, state) => '/home?panel=tasks',
-          ),
-          GoRoute(
-            path: '/family',
-            redirect: (context, state) => '/home?panel=family',
-          ),
-          GoRoute(
-            path: '/shop',
-            redirect: (context, state) => '/home?panel=shop',
-          ),
           GoRoute(
             path: '/paywall',
             builder: (context, state) {
@@ -142,7 +208,18 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/profile',
-            builder: (context, state) => const ProfileScreen(),
+            builder: (context, state) {
+              final stack = GoRouter.of(
+                context,
+              ).routerDelegate.currentConfiguration;
+              return ProfileScreen(
+                fromFamily: stack.matches.any(
+                  (match) =>
+                      match is ImperativeRouteMatch &&
+                      match.matches.extra is FamilyVisit,
+                ),
+              );
+            },
           ),
           GoRoute(
             path: '/profile/legal/privacy',
@@ -168,6 +245,11 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
     ],
   );
+  ref.listen(authProvider.select((s) => s.user?.id), (previous, next) {
+    if (previous != null && previous != next) {
+      router.go(next == null ? '/start' : '/personal');
+    }
+  });
   ref.onDispose(router.dispose);
   return router;
 });

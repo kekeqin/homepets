@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+part 'goal_reminders.dart';
+
 class CompanionReminders {
   static const _channel = MethodChannel('pickstarpet/reminders');
   static bool get supported =>
@@ -65,7 +67,7 @@ class CompanionReminders {
     bool Function() stillOwner,
   ) => _ordered(_accountQueue, () async {
     final prefs = await SharedPreferences.getInstance();
-    if (!stillOwner()) return false;
+    if (!stillOwner() || prefs.getBool('paused_$uid') == true) return false;
     final key = 'daily_$uid';
     if (minutes == null) {
       await cancel(key);
@@ -86,7 +88,7 @@ class CompanionReminders {
     required bool Function() stillOwner,
   }) => _ordered(_accountQueue, () async {
     final prefs = await SharedPreferences.getInstance();
-    if (!stillOwner()) return false;
+    if (!stillOwner() || prefs.getBool('paused_$uid') == true) return false;
     final key = 'arrival_$uid';
     final timeKey = 'return_time_$uid';
     if (enabled && arrival != null && arrival.isAfter(DateTime.now())) {
@@ -106,11 +108,31 @@ class CompanionReminders {
   static Future<void> cancelAccount(int uid) async {
     if (!supported) return;
     try {
-      await Future.wait([cancel('arrival_$uid'), cancel('daily_$uid')]);
+      final prefs = await SharedPreferences.getInstance();
+      await Future.wait([
+        cancel('arrival_$uid'),
+        cancel('daily_$uid'),
+        for (final key in _goalKeys(prefs, uid)) cancel(_alarmId(key)),
+      ]);
     } on MissingPluginException {
       debugPrint('本机提醒服务不可用');
     } on PlatformException catch (error) {
       debugPrint('无法清理本地提醒 ${error.code}');
+    }
+  }
+
+  /// A fresh home snapshot is the authority for today's goal status. Never
+  /// restart goal alarms from preferences alone on account restoration.
+  static Future<void> syncGoals(
+    int uid,
+    Map<String, dynamic> home,
+    bool Function() stillOwner,
+  ) async {
+    if (!supported) return;
+    try {
+      await _ordered(_accountQueue, () => _syncGoals(uid, home, stillOwner));
+    } catch (error) {
+      debugPrint('本机目标提醒同步失败 ${error.runtimeType}');
     }
   }
 
@@ -125,6 +147,31 @@ class CompanionReminders {
     });
   }
 
+  /// Pause is synchronized across devices. Keep the clock and consent choices
+  /// intact for when this companion resumes, including after an app restart.
+  static Future<void> setPaused(
+    int uid,
+    bool paused,
+    bool Function() stillOwner,
+  ) async {
+    if (!supported) return;
+    final resume = await _ordered(_accountQueue, () async {
+      final prefs = await SharedPreferences.getInstance();
+      final key = 'paused_$uid';
+      if (!stillOwner() || (prefs.getBool(key) ?? false) == paused) {
+        return false;
+      }
+      if (paused) {
+        await prefs.setBool(key, true);
+        await cancelAccount(uid);
+        return false;
+      }
+      await prefs.remove(key);
+      return true;
+    });
+    if (resume && stillOwner()) await restore(uid, stillOwner);
+  }
+
   static Future<void> forget(int uid, {bool account = false}) async {
     await _ordered(_accountQueue, () async {
       await cancelAccount(uid);
@@ -133,6 +180,9 @@ class CompanionReminders {
         'arrival_$uid',
         'daily_$uid',
         'return_time_$uid',
+        'paused_$uid',
+        'companion_routine_$uid',
+        ..._goalKeys(prefs, uid),
         if (account) 'home_space_$uid',
         if (account && prefs.getInt('active_reminder_uid') == uid)
           'active_reminder_uid',
@@ -159,6 +209,10 @@ class CompanionReminders {
       if (previous != null && previous != uid) await cancelAccount(previous);
       if (!stillSignedIn()) return;
       await prefs.setInt('active_reminder_uid', uid);
+      if (prefs.getBool('paused_$uid') == true) {
+        await cancelAccount(uid);
+        return;
+      }
       try {
         final minutes = prefs.getInt('daily_$uid');
         final arrivalKey = 'return_time_$uid';
@@ -182,6 +236,8 @@ class CompanionReminders {
         if (restoreArrival && stillSignedIn()) {
           await schedule('arrival_$uid', arrival: arrival);
         }
+      } on MissingPluginException {
+        debugPrint('本机提醒服务不可用');
       } on PlatformException catch (error) {
         debugPrint('无法恢复本地提醒 ${error.code}');
       } finally {

@@ -1,35 +1,98 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:shared_preferences/shared_preferences.dart';
+
 import '../../providers/auth_provider.dart';
+import '../../services/personal_service.dart';
 import 'personal_theme.dart';
 
-Future<void> switchSpace(BuildContext context, int uid, String route) async {
-  try {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('home_space_$uid', route);
-  } on Exception catch (error) {
-    debugPrint('保存空间选择失败：${error.runtimeType}');
-  }
-  if (context.mounted) context.go(route);
+/// Only a tap on the family button can create this in-memory route argument.
+class FamilyVisit {
+  const FamilyVisit._(this.account, this.family, this.panel);
+
+  final int account;
+  final int family;
+  final String? panel;
 }
 
-class PersonalModeButton extends ConsumerWidget {
+Future<void> openFamilySpace(
+  BuildContext context,
+  WidgetRef ref, {
+  String? panel,
+}) async {
+  final user = ref.read(authProvider).user;
+  bool current() =>
+      context.mounted && ref.read(authProvider).user?.id == user?.id;
+  if (user?.familyId == null) {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      useRootNavigator: false,
+      builder: (dialog) => AlertDialog(
+        scrollable: true,
+        title: const Text('和家人一起养宠物'),
+        content: const Text('创建家庭后，可以添加成员、安排任务，一起照顾家庭宠物。你的个人手记仍然只对自己可见。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('创建家庭'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || user == null || !current()) return;
+    if (ref.read(authProvider).user?.familyId == null) {
+      try {
+        await ref.read(personalServiceProvider).post('/family');
+        if (!current()) return;
+        await ref.read(authProvider.notifier).refreshUser();
+      } catch (error) {
+        debugPrint('创建家庭失败：${error.runtimeType}');
+        if (context.mounted && current()) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(personalError(error))));
+        }
+        return;
+      }
+    }
+  }
+  if (!context.mounted || !current()) return;
+  final family = ref.read(authProvider).user?.familyId;
+  if (family == null) {
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('暂时无法读取家庭信息，请稍后重试。')));
+    return;
+  }
+  await context.push<void>(
+    '/home',
+    extra: FamilyVisit._(user!.id, family, panel),
+  );
+  // Consume a notification once. A later tap opens the regular family page.
+  if (panel != null && context.mounted && current()) {
+    final uri = GoRouter.of(context).routerDelegate.currentConfiguration.uri;
+    if (uri.path == '/personal' && uri.queryParameters['family'] == panel) {
+      context.go('/personal?tab=me');
+    }
+  }
+}
+
+class PersonalModeButton extends StatelessWidget {
   const PersonalModeButton({super.key, this.compact = false});
 
   final bool compact;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final uid = ref.watch(authProvider.select((state) => state.user?.id));
-    const icon = Icon(Icons.swap_horiz_rounded, size: 20);
+  Widget build(BuildContext context) {
+    const icon = Icon(Icons.arrow_back_rounded, size: 20);
     return Tooltip(
-      message: '切换到个人空间',
+      message: '返回我的',
       child: OutlinedButton.icon(
-        onPressed: uid == null
-            ? null
-            : () => switchSpace(context, uid, '/personal'),
+        onPressed: () => context.pop(),
         style: OutlinedButton.styleFrom(
           minimumSize: const Size(48, 48),
           padding: compact ? EdgeInsets.zero : null,
@@ -38,14 +101,16 @@ class PersonalModeButton extends ConsumerWidget {
           side: const BorderSide(color: PersonalPalette.line),
         ),
         icon: compact ? null : icon,
-        label: compact ? icon : const Text('个人空间'),
+        label: compact ? icon : const Text('我的'),
       ),
     );
   }
 }
 
 class ModeEntry extends ConsumerStatefulWidget {
-  const ModeEntry({super.key});
+  const ModeEntry({super.key, this.destination = '/personal'});
+
+  final String destination;
   @override
   ConsumerState<ModeEntry> createState() => _ModeEntryState();
 }
@@ -64,18 +129,6 @@ class _ModeEntryState extends ConsumerState<ModeEntry> {
     });
   }
 
-  Future<void> open(int uid, bool family) async {
-    String? saved;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      saved = prefs.getString('home_space_$uid');
-    } on Exception catch (error) {
-      debugPrint('读取上次空间失败：${error.runtimeType}');
-    }
-    if (!mounted || ref.read(authProvider).user?.id != uid) return;
-    context.go(family && saved != '/personal' ? '/home' : '/personal');
-  }
-
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authProvider);
@@ -85,7 +138,9 @@ class _ModeEntryState extends ConsumerState<ModeEntry> {
     if (user != null && resolving != user.id) {
       resolving = user.id;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) open(user.id, user.familyId != null);
+        if (mounted && ref.read(authProvider).user?.id == user.id) {
+          context.go(widget.destination);
+        }
       });
     }
     return Scaffold(

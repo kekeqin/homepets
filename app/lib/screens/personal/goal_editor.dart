@@ -1,8 +1,11 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 
+import '../../services/companion_reminders.dart';
 import '../../services/personal_service.dart';
+import 'personal_dialogs.dart';
 import 'personal_theme.dart';
+import 'today_goals.dart' show goalPeriods;
 
 class GoalEditor extends StatefulWidget {
   const GoalEditor({
@@ -12,11 +15,21 @@ class GoalEditor extends StatefulWidget {
     required this.editing,
     required this.supportsRetry,
     required this.onSave,
+    this.reminder,
+    this.existing,
+    this.initialPeriod = 'anytime',
+    this.extended = false,
+    this.areas = const [],
   });
 
   final String title, weekdays;
   final bool editing, supportsRetry;
   final Future<void> Function(Json data) onSave;
+  final GoalReminderDraft? reminder;
+  final Json? existing;
+  final String initialPeriod;
+  final bool extended;
+  final List<String> areas;
 
   @override
   State<GoalEditor> createState() => _GoalEditorState();
@@ -35,6 +48,118 @@ class _GoalEditorState extends State<GoalEditor> {
   bool awaitingReceipt = false;
   bool needsRefresh = false;
   String? failure;
+  late String period =
+      widget.existing?['period'] as String? ?? widget.initialPeriod;
+  late String area = widget.existing?['area'] as String? ?? '日常';
+  late final areas = {'日常', '休息', '活动', '饮食', ...widget.areas, area};
+  late bool focus = widget.existing?['focus'] == true;
+  late int target = widget.existing?['target'] as int? ?? 1;
+  late final order = widget.existing?['sort_order'] as int? ?? 0;
+  bool pickingTime = false;
+  String? reminderNotice;
+  GoalReminderDraft? get reminder =>
+      CompanionReminders.supported &&
+          widget.reminder?.companionId.isNotEmpty == true
+      ? widget.reminder
+      : null;
+
+  @override
+  void initState() {
+    super.initState();
+    final draft = reminder;
+    if (draft != null && draft.existingId != null) _loadTime(draft);
+  }
+
+  Future<void> _loadTime(GoalReminderDraft draft) async {
+    try {
+      final time = await draft.load();
+      if (!mounted || time == null) return;
+      setState(() {});
+      final allowed = await CompanionReminders.authorized();
+      if (mounted && !allowed && draft.minutes == time && !pickingTime) {
+        setState(() => reminderNotice = '通知权限已关闭，请在系统设置中开启。');
+      }
+    } catch (error) {
+      debugPrint('读取本机提醒失败 ${error.runtimeType}');
+      if (mounted) setState(() => reminderNotice = '暂时无法读取提醒设置。');
+    }
+  }
+
+  Future<void> _pickTime(GoalReminderDraft draft) async {
+    if (pickingTime) return;
+    FocusScope.of(context).unfocus();
+    setState(() => pickingTime = true);
+    try {
+      final initial = draft.minutes ?? 9 * 60;
+      final value = await showTimePicker(
+        context: context,
+        useRootNavigator: false,
+        helpText: '提醒时间',
+        confirmText: '确定',
+        cancelText: '取消',
+        initialTime: TimeOfDay(hour: initial ~/ 60, minute: initial % 60),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
+          child: child!,
+        ),
+      );
+      if (value == null || !mounted) return;
+      final allowed = await CompanionReminders.authorize();
+      if (!mounted) return;
+      if (allowed) {
+        draft.minutes = value.hour * 60 + value.minute;
+        reminderNotice = null;
+      } else {
+        reminderNotice = '没有通知权限，请在系统设置中开启。';
+      }
+    } catch (error) {
+      debugPrint('设置本机提醒失败 ${error.runtimeType}');
+      reminderNotice = '暂时无法设置提醒，稍后再试。';
+    } finally {
+      if (mounted) setState(() => pickingTime = false);
+    }
+  }
+
+  Widget _alarm(GoalReminderDraft draft, bool editable) {
+    final time = draft.minutes;
+    final now = TimeOfDay.now();
+    final passed = time != null && time <= now.hour * 60 + now.minute;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('本机提醒'),
+          subtitle: const Text('每次同步清单只安排下一次，通知不显示目标名。'),
+          value: time != null,
+          onChanged: !editable
+              ? null
+              : (enabled) {
+                  if (enabled) {
+                    _pickTime(draft);
+                  } else {
+                    setState(() {
+                      draft.minutes = null;
+                      reminderNotice = null;
+                    });
+                  }
+                },
+        ),
+        if (time != null)
+          ActionChip(
+            avatar: const Icon(Icons.alarm_rounded),
+            label: Text(
+              '${(time ~/ 60).toString().padLeft(2, '0')}:${(time % 60).toString().padLeft(2, '0')}  更改时间',
+            ),
+            onPressed: editable ? () => _pickTime(draft) : null,
+          ),
+        if (reminderNotice case final message?)
+          Semantics(liveRegion: true, child: Text(message))
+        else if (passed && days.isEmpty)
+          const Text('今天这个时间已过。想今天收到提醒，请选稍后的时间。'),
+      ],
+    );
+  }
 
   Future<void> save() async {
     if (saving || needsRefresh) return;
@@ -45,6 +170,13 @@ class _GoalEditorState extends State<GoalEditor> {
         'weekdays': days == 'custom'
             ? (selected.toList()..sort()).join()
             : days,
+        if (widget.extended) ...{
+          'area': area,
+          'period': period,
+          'target': target,
+          'focus': focus,
+          'sort_order': order,
+        },
       });
       if (mounted) Navigator.pop(context);
     } catch (error) {
@@ -68,9 +200,103 @@ class _GoalEditorState extends State<GoalEditor> {
     }
   }
 
+  Future<void> _newArea() async {
+    final value = await askText(context, '自建领域', hint: '例如，阅读', max: 20);
+    if (!mounted || value == null) return;
+    setState(() {
+      areas.add(value);
+      area = value;
+    });
+  }
+
+  Widget _settings(bool editable) {
+    final hasProgress = (widget.existing?['count'] as int? ?? 0) > 0;
+    final heading = Theme.of(context).textTheme.titleSmall?.copyWith(
+      color: PersonalPalette.pine,
+      fontWeight: FontWeight.bold,
+    );
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      shape: const Border(),
+      title: const Text('更多设置'),
+      subtitle: Text(
+        '${goalPeriods[period]} · $area · $target 次${focus ? ' · 今日重点' : ''}',
+      ),
+      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('时段', style: heading),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final item in goalPeriods.entries)
+              ChoiceChip(
+                label: Text(item.value),
+                selected: item.key == period,
+                onSelected: editable
+                    ? (_) => setState(() => period = item.key)
+                    : null,
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Text('照顾领域', style: heading),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final item in areas)
+              ChoiceChip(
+                label: Text(item, maxLines: 1, overflow: TextOverflow.ellipsis),
+                selected: item == area,
+                onSelected: editable
+                    ? (_) => setState(() => area = item)
+                    : null,
+              ),
+            ActionChip(
+              avatar: const Icon(Icons.add_rounded),
+              label: const Text('自建领域'),
+              onPressed: editable ? _newArea : null,
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Text('每天做几次', style: heading),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 10,
+          children: [
+            IconButton.filledTonal(
+              tooltip: '减少次数',
+              onPressed: editable && !hasProgress && target > 1
+                  ? () => setState(() => target--)
+                  : null,
+              icon: const Icon(Icons.remove),
+            ),
+            Text('$target 次'),
+            IconButton.filledTonal(
+              tooltip: '增加次数',
+              onPressed: editable && !hasProgress && target < 20
+                  ? () => setState(() => target++)
+                  : null,
+              icon: const Icon(Icons.add),
+            ),
+          ],
+        ),
+        if (hasProgress) const Text('今天已经打卡，明天可以调整次数。'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('今日重点'),
+          subtitle: const Text('每天只选一件，会替换原来的重点。'),
+          value: focus,
+          onChanged: editable ? (value) => setState(() => focus = value) : null,
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final editable = !saving && !awaitingReceipt && !needsRefresh;
+    final editable =
+        !saving && !awaitingReceipt && !needsRefresh && !pickingTime;
     final text = Theme.of(context).textTheme;
     return PopScope(
       canPop: !saving,
@@ -170,6 +396,8 @@ class _GoalEditorState extends State<GoalEditor> {
                         ),
                     ],
                   ),
+                if (reminder case final draft?) _alarm(draft, editable),
+                if (widget.extended) _settings(editable),
                 if (failure case final message?)
                   Semantics(
                     liveRegion: true,
@@ -197,6 +425,7 @@ class _GoalEditorState extends State<GoalEditor> {
                       FilledButton(
                         onPressed:
                             saving ||
+                                pickingTime ||
                                 name.trim().isEmpty ||
                                 (days == 'custom' && selected.isEmpty)
                             ? null

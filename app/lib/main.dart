@@ -4,6 +4,7 @@ import 'core/router.dart';
 import 'providers/revenue_cat_provider.dart';
 import 'providers/auth_provider.dart';
 import 'services/companion_reminders.dart';
+import 'services/companion_widget.dart';
 import 'providers/subscription_provider.dart';
 
 void main() {
@@ -18,6 +19,10 @@ class PickStarPetApp extends ConsumerWidget {
     ref.listen<AuthState>(authProvider, (previous, next) {
       if (!next.isInitialized) return;
       final uid = next.user?.id;
+      if (uid != previous?.user?.id ||
+          (!next.isAuthenticated && previous?.isInitialized != true)) {
+        CompanionWidget.clear();
+      }
       if (next.isAuthenticated && uid != null && uid != previous?.user?.id) {
         CompanionReminders.restore(
           uid,
