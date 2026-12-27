@@ -1,5 +1,4 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import update
 from sqlmodel import Session, col, select
 
 from app.core.dependencies import (
@@ -7,10 +6,11 @@ from app.core.dependencies import (
     get_current_user,
     get_db,
 )
-from app.core.family_names import default_family_name, default_family_names_for
+from app.core.family_names import normalize_family_name
 from app.models.family import Family
 from app.models.pet import Pet
 from app.models.user import User
+from app.schemas.common import DatabaseId
 from app.schemas.family import (
     FamilyResponse,
     FamilyUpdate,
@@ -25,23 +25,10 @@ from app.services.pet_service import (
     build_pet_response,
     create_member_pet,
 )
+from app.services.user_lock import lock_user
 from app.services.user_public_id import allocate_public_id
 
 router = APIRouter(prefix="/api/families", tags=["families"])
-
-
-def _lock_family_member(db: Session, family_id: int, member_id: int) -> User:
-    """Serialize pet selection and removal for this membership in one transaction."""
-    member: User | None = db.execute(
-        update(User)
-        .where(col(User.id) == member_id, col(User.family_id) == family_id)
-        .values(points=User.points)
-        .returning(User)
-        .execution_options(populate_existing=True)
-    ).scalar_one_or_none()
-    if member is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
-    return member
 
 
 def _get_member_pet(db: Session, member: User) -> Pet | None:
@@ -86,10 +73,6 @@ def _build_member_response(member: User, pet: Pet | None) -> MemberResponse:
     )
 
 
-def _build_single_member_response(member: User, db: Session) -> MemberResponse:
-    return _build_member_response(member, _get_member_pet(db, member))
-
-
 def _build_family_response(family: Family, db: Session) -> FamilyResponse:
     if family.id is None:
         raise ValueError("Family must be persisted before serialization")
@@ -105,61 +88,52 @@ def _build_family_response(family: Family, db: Session) -> FamilyResponse:
     )
 
 
-def _normalize_default_family_name(family: Family, db: Session) -> None:
-    owner = db.get(User, family.owner_id)
-    if owner is None:
-        return
-    if family.name not in default_family_names_for(owner.nickname):
-        return
-
-    next_name = default_family_name(owner.nickname)
-    if family.name == next_name:
-        return
-
-    family.name = next_name
-    db.add(family)
-    db.commit()
-    db.refresh(family)
+def _family_for(db: Session, family_id: int, user: User, *, manage: bool = False) -> Family:
+    family = db.get(Family, family_id)
+    if not family:
+        raise HTTPException(404, "家庭不存在")
+    if manage:
+        if family.owner_id != user.id:
+            raise HTTPException(403, "无权操作此家庭")
+    elif user.family_id != family_id:
+        raise HTTPException(403, "无权查看此家庭")
+    return family
 
 
-def _validate_member_pet_selection(body: MemberCreate) -> tuple[str, str] | None:
-    pet_type = body.pet_type.strip().lower() if body.pet_type is not None else None
-    pet_name = (body.pet_name or body.name or "").strip()
-
-    if pet_type is None and not pet_name:
+def _pet_selection(body: MemberCreate | MemberPetSelection) -> tuple[str, str] | None:
+    pet_type = body.pet_type
+    name = (body.pet_name or body.name) if isinstance(body, MemberCreate) else body.name
+    if pet_type is None and name is None:
         return None
-    if pet_type is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="请选择宠物类型",
-        )
-    if pet_type not in VALID_SELECTABLE_PET_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="不支持的宠物类型，可选：cat、dog、hamster、rabbit、turtle",
-        )
-    if not pet_name:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="宠物名称不能为空",
-        )
+    if not pet_type:
+        raise HTTPException(422, "请选择宠物类型")
+    if pet_type.lower() not in VALID_SELECTABLE_PET_TYPES:
+        raise HTTPException(422, "不支持的宠物类型，可选：cat、dog、hamster、rabbit、turtle")
+    if not name:
+        raise HTTPException(422, "宠物名称不能为空")
+    return pet_type.lower(), name
 
-    return pet_type, pet_name
+
+def _save_member(db: Session, member: User, pet: Pet | None) -> MemberResponse:
+    if pet:
+        db.add(pet)
+    db.flush()
+    result = _build_member_response(member, pet)
+    db.commit()
+    return result
 
 
 # 获取家庭资料和成员概览。
 @router.get("/{family_id}", response_model=FamilyResponse)
 def get_family(
-    family_id: int,
+    family_id: DatabaseId,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> FamilyResponse:
-    family = db.get(Family, family_id)
-    if not family:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
-    if current_user.family_id != family_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看此家庭")
-    _normalize_default_family_name(family, db)
+    family = _family_for(db, family_id, current_user)
+    owner = db.get(User, family.owner_id)
+    if owner is not None:
+        normalize_family_name(db, owner, family)
     return _build_family_response(family, db)
 
 
@@ -170,18 +144,14 @@ def get_family(
     status_code=status.HTTP_201_CREATED,
 )
 def add_member(
-    family_id: int,
+    family_id: DatabaseId,
     body: MemberCreate,
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin_with_active_access),
 ) -> MemberResponse:
-    family = db.get(Family, family_id)
-    if not family:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
-    if family.owner_id != admin.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
+    _family_for(db, family_id, admin, manage=True)
 
-    pet_selection = _validate_member_pet_selection(body)
+    pet_selection = _pet_selection(body)
     if not has_family_capacity(db, family_id, "members"):
         raise HTTPException(status_code=409, detail="当前家庭最多支持 8 位成员")
     member = User(
@@ -193,73 +163,38 @@ def add_member(
     db.add(member)
     db.flush()
 
-    if pet_selection is not None:
-        pet_type, pet_name = pet_selection
-        if member.id is None:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="成员创建失败",
-            )
-        pet = Pet(**create_member_pet(family_id, member.id, pet_type, pet_name))
-        db.add(pet)
-
-    db.commit()
-    db.refresh(member)
-    return _build_single_member_response(member, db)
+    pet = create_member_pet(family_id, member.account_id, *pet_selection) if pet_selection else None
+    return _save_member(db, member, pet)
 
 
 # 为家庭成员选择宠物；宠物创建后只能通过完成任务成长。
 @router.put("/{family_id}/members/{member_id}/pet", response_model=MemberResponse)
 def set_member_pet(
-    family_id: int,
-    member_id: int,
+    family_id: DatabaseId,
+    member_id: DatabaseId,
     body: MemberPetSelection,
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin_with_active_access),
 ) -> MemberResponse:
-    family = db.get(Family, family_id)
-    if not family:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
-    if family.owner_id != admin.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
+    _family_for(db, family_id, admin, manage=True)
 
-    member = _lock_family_member(db, family_id, member_id)
+    member = lock_user(db, member_id, family_id=family_id)
 
-    pet_type = body.pet_type.strip().lower()
-    pet_name = body.name.strip()
-    if pet_type not in VALID_SELECTABLE_PET_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="不支持的宠物类型，可选：cat、dog、hamster、rabbit、turtle",
-        )
-    if not pet_name:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="宠物名称不能为空",
-        )
-
-    existing_pet = _get_member_pet(db, member)
-    if existing_pet is not None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该成员已经拥有宠物")
-
-    pet = Pet(**create_member_pet(family_id, member_id, pet_type, pet_name))
-    db.add(pet)
-    db.commit()
-    return _build_single_member_response(member, db)
+    selection = _pet_selection(body)
+    assert selection is not None  # Both fields are required by MemberPetSelection.
+    if _get_member_pet(db, member) is not None:
+        raise HTTPException(409, "该成员已经拥有宠物")
+    return _save_member(db, member, create_member_pet(family_id, member_id, *selection))
 
 
 # 列出家庭成员和每个成员的选宠状态。
 @router.get("/{family_id}/members", response_model=list[MemberResponse])
 def list_members(
-    family_id: int,
+    family_id: DatabaseId,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> list[MemberResponse]:
-    family = db.get(Family, family_id)
-    if not family:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
-    if current_user.family_id != family_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权查看此家庭")
+    _family_for(db, family_id, current_user)
     return [
         _build_member_response(member, pet) for member, pet in _members_with_pets(db, family_id)
     ]
@@ -268,17 +203,13 @@ def list_members(
 # 管理员删除家庭成员，同时删除该成员名下宠物。
 @router.delete("/{family_id}/members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_member(
-    family_id: int,
-    member_id: int,
+    family_id: DatabaseId,
+    member_id: DatabaseId,
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin_with_active_access),
 ) -> None:
-    family = db.get(Family, family_id)
-    if not family:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
-    if family.owner_id != admin.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
-    member = _lock_family_member(db, family_id, member_id)
+    _family_for(db, family_id, admin, manage=True)
+    member = lock_user(db, member_id, family_id=family_id)
     if member.id == admin.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能删除自己")
 
@@ -292,16 +223,12 @@ def delete_member(
 # 修改家庭名称或家庭宠物称呼。
 @router.put("/{family_id}", response_model=FamilyResponse)
 def update_family(
-    family_id: int,
+    family_id: DatabaseId,
     body: FamilyUpdate,
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin_with_active_access),
 ) -> FamilyResponse:
-    family = db.get(Family, family_id)
-    if not family:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="家庭不存在")
-    if family.owner_id != admin.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
+    family = _family_for(db, family_id, admin, manage=True)
 
     if body.name is not None:
         family.name = body.name

@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import Engine, event
 from sqlmodel import Session, select
 
 from app.core.config import settings
@@ -95,6 +95,9 @@ def test_journal_retry_and_stale_deletion_leave_only_the_intended_entry(
     assert save(first) == save(first) == 200
     (first_entry,) = entries()
     assert save({**first, "note": "另一件事"}) == 409
+    assert save({"mood": "期待", "note": "无效\0内容"}) == 422
+    assert client.delete(base + f"/moods/{2**70}", headers=verified).status_code == 422
+    assert entries() == [first_entry]
     old_id = first_entry["id"]
     assert old_id != 81
     if db.get_bind().dialect.name == "sqlite":
@@ -178,7 +181,7 @@ def test_home_and_departure_bound_queries_with_checkins_and_old_journeys(
         queries.clear()
         client.post(base + "/journeys", headers=headers, json={"place": 0}).raise_for_status()
         assert len(home_queries) <= 7
-        assert len(queries) <= 8
+        assert len(queries) <= 7
         assert max(home_queries) < 20  # No IN (...) containing every completed goal.
     finally:
         event.remove(engine, "before_cursor_execute", record_select)
@@ -206,6 +209,26 @@ def test_home_compression_preserves_json_and_skips_small_responses(client: TestC
         weighted = client.get(base, headers={**headers, "Accept-Encoding": encoding})
         assert weighted.headers["content-encoding"] == "gzip"
         assert weighted.json() == plain.json()
+
+
+def test_new_goal_returns_its_own_commit_when_another_device_edits_it(
+    client: TestClient, isolated_engine: Engine
+) -> None:
+    headers = login(client)
+    base = "/api/personal"
+    client.post(base + "/adopt", headers=headers, json={"name": "星芽"}).raise_for_status()
+
+    def edit_after_commit(_session: Session) -> None:
+        with isolated_engine.begin() as connection:
+            connection.exec_driver_sql("UPDATE dailygoal SET title='changed'")
+
+    event.listen(Session, "after_commit", edit_after_commit)
+    try:
+        added = client.post(base + "/goals", headers=headers, json={"title": "喝水"}).json()
+    finally:
+        event.remove(Session, "after_commit", edit_after_commit)
+    assert added["title"] == "喝水"
+    assert client.get(base, headers=headers).json()["goals"][0]["title"] == "changed"
 
 
 def test_old_goal_and_journey_ids_are_invalid_after_readoption(client: TestClient) -> None:

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/models/pet_artwork.dart';
 import 'package:pickstarpet/models/subscription_status.dart';
@@ -157,5 +158,116 @@ void main() {
       petHomeAssetPath('turtle', 0),
       'images/pets/grow/turtle/growing/crawling.webp',
     );
+  });
+
+  test('Pet poses keep their order and resolve to bundled artwork', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
+    final assets = manifest.listAssets().toSet();
+    const rest = 'lying sitting sleeping';
+    const poses = {
+      'cat': ['lying sitting stage', rest, 'sitting stage stretching'],
+      'dog': [rest, rest, 'lying sitting stage'],
+      'hamster': [rest, 'standing sitting sleeping', 'lying sleeping stage'],
+      'rabbit': ['lying sleeping stage', rest, 'lying stage stretching'],
+      'turtle': [
+        'crawling sleeping stage',
+        'crawling sitting sleeping',
+        'crawling sleeping waving',
+      ],
+    };
+    expect(selectablePetTypes, orderedEquals(poses.keys));
+    expect(selectablePetTypes.map(petTypeLabel), [
+      '小猫',
+      '小狗',
+      '仓鼠',
+      '小白兔',
+      '乌龟',
+    ]);
+    for (final type in selectablePetTypes) {
+      final paths = petPoseVariantsForType(type);
+      expect(petHomePoseVariantsForType(type), same(paths));
+      expect(() => paths[0] = 'changed', throwsUnsupportedError);
+      for (final stage in PetGrowthStage.values) {
+        final level = const [1, 2, 4][stage.index];
+        final files = poses[type]![stage.index]
+            .split(' ')
+            .map((p) => '$p.webp');
+        final variants = petGrowthPoseVariantsForType(type, stage);
+        expect(variants, orderedEquals(files), reason: '$type/${stage.name}');
+        expect(petGrowthHomePoseVariantsForType(type, level), same(variants));
+        expect(() => variants[0] = 'changed', throwsUnsupportedError);
+        for (final (index, file) in files.indexed) {
+          final relative = '$type/${stage.name}/$file';
+          final home = petGrowthHomeAssetPath(type, level, index);
+          final avatar = petGrowthAvatarAssetPath(type, level, index);
+          expect(home, 'images/pets/grow/$relative');
+          expect(avatar, 'assets/$home');
+          expect(assets, contains(avatar));
+          final named = petGrowthHomeAssetPathForPose(type, level, ' $file ');
+          expect(named, same(home));
+          if (stage == PetGrowthStage.growing) {
+            expect(paths[index], relative);
+            expect(petHomeAssetPath(type, index), same(home));
+            expect(petAvatarAssetPath(type, index), same(avatar));
+          }
+        }
+      }
+    }
+  });
+
+  test('Pet artwork handles unknown types and wraps pose indices', () {
+    expect(normalizePetType('  RABBIT '), 'rabbit');
+    expect(normalizePetType('unknown', fallback: ''), '');
+    expect(petTypeLabel('unknown'), '小狗');
+    expect(petDisplayName('  HAMSTER '), '仓鼠');
+    expect(
+      petHomeAssetPath('  CAT ', -1),
+      'images/pets/grow/cat/growing/sleeping.webp',
+    );
+    expect(
+      petAvatarAssetPath('?', 4),
+      'assets/images/pets/grow/dog/growing/sitting.webp',
+    );
+    expect(
+      petGrowthHomeAssetPath('', -1, -4),
+      'images/pets/grow/dog/baby/sleeping.webp',
+    );
+    expect(
+      petGrowthAvatarAssetPath(' TURTLE ', 99, 5),
+      'assets/images/pets/grow/turtle/companion/waving.webp',
+    );
+    expect(
+      petGrowthHomeAssetPathForPose('?', 4, ' custom.webp '),
+      'images/pets/grow/dog/companion/custom.webp',
+    );
+    expect(
+      petDetailAvatarAssetPathForHomeAssetPath('images/a'),
+      'assets/images/a',
+    );
+    expect(petDetailAvatarAssetPathForHomeAssetPath('assets/a'), 'assets/a');
+    expect(petDetailAvatarAssetPathForHomeAssetPath('other/a'), 'other/a');
+  });
+
+  test('Default pet avatars use the original type and stage in the seed', () {
+    for (final type in ['dog', ' CAT ', 'unknown']) {
+      for (final seed in [-1, 0, 42]) {
+        final mixed = (seed ^ type.hashCode) & 0x7fffffff;
+        expect(deterministicPetPoseIndex(type, seed), mixed % 3);
+        expect(deterministicHomePetPoseIndex(type, seed), mixed % 3);
+        expect(
+          defaultHomePetDetailAvatarAssetPath(type, seed),
+          petAvatarAssetPath(type, mixed % 3),
+        );
+        for (final level in [1, 2, 4]) {
+          final index = (mixed ^ petGrowthStageForLevel(level).index) % 3;
+          expect(deterministicPetGrowthPoseIndex(type, level, seed), index);
+          expect(
+            defaultGrowthPetDetailAvatarAssetPath(type, level, seed),
+            petGrowthAvatarAssetPath(type, level, index),
+          );
+        }
+      }
+    }
   });
 }

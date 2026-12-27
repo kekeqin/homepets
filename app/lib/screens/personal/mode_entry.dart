@@ -16,10 +16,14 @@ Future<void> switchSpace(BuildContext context, int uid, String route) async {
 }
 
 class PersonalModeButton extends ConsumerWidget {
-  const PersonalModeButton({super.key});
+  const PersonalModeButton({super.key, this.compact = false});
+
+  final bool compact;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final uid = ref.watch(authProvider.select((state) => state.user?.id));
+    const icon = Icon(Icons.swap_horiz_rounded, size: 20);
     return Tooltip(
       message: '切换到个人空间',
       child: OutlinedButton.icon(
@@ -28,12 +32,13 @@ class PersonalModeButton extends ConsumerWidget {
             : () => switchSpace(context, uid, '/personal'),
         style: OutlinedButton.styleFrom(
           minimumSize: const Size(48, 48),
+          padding: compact ? EdgeInsets.zero : null,
           backgroundColor: PersonalPalette.surface,
           foregroundColor: PersonalPalette.pine,
           side: const BorderSide(color: PersonalPalette.line),
         ),
-        icon: const Icon(Icons.swap_horiz_rounded, size: 20),
-        label: const Text('个人空间'),
+        icon: compact ? null : icon,
+        label: compact ? icon : const Text('个人空间'),
       ),
     );
   }

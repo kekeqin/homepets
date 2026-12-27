@@ -1,9 +1,12 @@
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Any
+from uuid import uuid4
 
-from sqlalchemy import Connection, Engine, inspect, text
-from sqlalchemy.schema import CreateIndex
-from sqlmodel import Session, SQLModel, create_engine
+from sqlalchemy import ColumnElement, Connection, Engine, MetaData, inspect, text, update
+from sqlalchemy.orm import Mapped
+from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlmodel import Session, SQLModel, create_engine, select
 
 import app.models  # noqa: F401
 from app.core.config import settings
@@ -54,11 +57,10 @@ def create_db_and_tables() -> None:
 
 
 def _ensure_query_indexes(conn: Connection) -> None:
-    """Backfill compound lookup indexes on existing tables after legacy column upgrades."""
-    for table_name in ("tasks", "task_completions", "pets", "journey"):
-        table = SQLModel.metadata.tables[table_name]
+    """Restore query and idempotency indexes after adding their legacy columns."""
+    for table in SQLModel.metadata.tables.values():
         for index in table.indexes:
-            if not index.unique and len(index.columns) > 1:
+            if len(index.columns) > 1 or index.name == "ix_completion_missing_snapshot":
                 conn.execute(CreateIndex(index, if_not_exists=True))
 
 
@@ -130,10 +132,6 @@ def _ensure_completion_snapshots(conn: Connection) -> None:
     ):
         if name not in columns:
             conn.exec_driver_sql(f"ALTER TABLE task_completions ADD COLUMN {name} {kind}")
-    conn.exec_driver_sql(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_completion_submission "
-        "ON task_completions (member_id, task_id, submission_id)"
-    )
 
 
 def _upgrade_personal_progress(conn: Connection) -> None:
@@ -153,9 +151,6 @@ def _upgrade_personal_progress(conn: Connection) -> None:
             "UPDATE dailygoal SET finished=TRUE WHERE weekdays='' "
             "AND EXISTS (SELECT 1 FROM checkin WHERE checkin.goal_id=dailygoal.id)"
         )
-    conn.exec_driver_sql(
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_dailygoal_submission ON dailygoal (user_id, submission_id)"
-    )
     companion_cols = {c["name"]: c for c in inspect(conn).get_columns("companion")}
     if "companion_id" not in companion_cols:
         if conn.dialect.name == "postgresql":
@@ -207,266 +202,103 @@ def migrate_sqlite_legacy_tables(db_engine: Engine) -> None:
 
 
 def _upgrade_sqlite(conn: Connection) -> None:
-    _migrate_sqlite_legacy_user_table(conn)
-    _migrate_sqlite_legacy_task_table(conn)
-    _migrate_sqlite_legacy_pet_table(conn)
+    """Rebuild only legacy shapes. Keep schema, constraints and indexes in the ORM."""
+    _rebuild_legacy(
+        conn,
+        "users",
+        {"password_hash"},
+        {"nickname": "'我'", "role": "'admin'", "points": "0"},
+    )
+    _rebuild_legacy(
+        conn,
+        "tasks",
+        {"description", "task_type", "time_limit_minutes", "icon"},
+        {"title": "''", "points": "10", "family_id": "0", "is_active": "1"},
+    )
+    _rebuild_legacy(
+        conn,
+        "pets",
+        {"pet_form", "image_url"},
+        {
+            "name": "'Pet'",
+            "pet_type": "'cat'",
+            "level": "1",
+            "experience": "0",
+            "owner_id": "0",
+            "family_id": "0",
+        },
+    )
 
 
-def _migrate_sqlite_legacy_user_table(connection: Connection) -> None:
-    expected_columns = set(SQLModel.metadata.tables["users"].columns.keys())
-    rows = connection.execute(text("PRAGMA table_info(users)")).mappings().all()
-    if not rows:
+def _rebuild_legacy(
+    conn: Connection, name: str, retired: set[str], defaults: dict[str, str]
+) -> None:
+    table = SQLModel.metadata.tables[name]
+    columns = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({name})")}
+    if not columns or (not retired & columns and columns.issuperset(table.columns.keys())):
         return
+    if name == "users":
+        if "public_id" not in columns:
+            conn.exec_driver_sql("ALTER TABLE users ADD COLUMN public_id VARCHAR(6)")
+            columns.add("public_id")
+        _fill_public_ids(conn)
 
-    actual_columns = {str(row["name"]) for row in rows}
-    if actual_columns == expected_columns:
-        return
+    # Use a separate metadata object to resolve references without mutating
+    # the application's live table definitions. Build indexes after the rename.
+    metadata = MetaData()
+    for fk in table.foreign_keys:
+        fk.column.table.to_metadata(metadata)
+    temporary = f"{name}_migration_{uuid4().hex}"
+    conn.execute(CreateTable(table.to_metadata(metadata, name=temporary)))
 
-    removed_columns = actual_columns - expected_columns
-    missing_columns = expected_columns - actual_columns
-    legacy_columns = {"password_hash"}
-    if not (removed_columns & legacy_columns or missing_columns):
-        return
-
-    if "public_id" not in actual_columns:
-        connection.exec_driver_sql("ALTER TABLE users ADD COLUMN public_id VARCHAR(6)")
-    _fill_public_ids(connection)
-
-    connection.exec_driver_sql("DROP TABLE IF EXISTS users_schema_migration_new")
-    connection.exec_driver_sql(
-        """
-        CREATE TABLE users_schema_migration_new (
-            id INTEGER NOT NULL,
-            public_id VARCHAR(6) NOT NULL,
-            phone VARCHAR,
-            apple_sub VARCHAR,
-            email VARCHAR,
-            nickname VARCHAR(50) NOT NULL,
-            role VARCHAR NOT NULL,
-            avatar_url VARCHAR,
-            points INTEGER NOT NULL,
-            family_id INTEGER,
-            created_at DATETIME NOT NULL,
-            PRIMARY KEY (id),
-            FOREIGN KEY(family_id) REFERENCES families (id)
-        )
-        """
+    defaults["created_at"] = "CURRENT_TIMESTAMP"
+    expressions = []
+    for column in table.columns:
+        key = column.name
+        if key not in columns:
+            expressions.append(defaults.get(key, "NULL"))
+        elif key in defaults:
+            expressions.append(f"COALESCE({key}, {defaults[key]})")
+        else:
+            expressions.append(key)
+    conn.exec_driver_sql(
+        f"INSERT INTO {temporary} ({', '.join(table.columns.keys())}) "
+        f"SELECT {', '.join(expressions)} FROM {name}"
     )
-
-    id_expr = "id" if "id" in actual_columns else "NULL"
-    phone_expr = "phone" if "phone" in actual_columns else "NULL"
-    apple_sub_expr = "apple_sub" if "apple_sub" in actual_columns else "NULL"
-    email_expr = "email" if "email" in actual_columns else "NULL"
-    nickname_expr = _sqlite_column_or_default(actual_columns, "nickname", "'我'")
-    role_expr = _sqlite_column_or_default(actual_columns, "role", "'admin'")
-    avatar_url_expr = "avatar_url" if "avatar_url" in actual_columns else "NULL"
-    points_expr = _sqlite_column_or_default(actual_columns, "points", "0")
-    family_id_expr = "family_id" if "family_id" in actual_columns else "NULL"
-    created_at_expr = _sqlite_column_or_default(
-        actual_columns,
-        "created_at",
-        "CURRENT_TIMESTAMP",
-    )
-
-    connection.exec_driver_sql(
-        f"""
-        INSERT INTO users_schema_migration_new (
-            id,
-            public_id,
-            phone,
-            apple_sub,
-            email,
-            nickname,
-            role,
-            avatar_url,
-            points,
-            family_id,
-            created_at
-        )
-        SELECT
-            {id_expr},
-            public_id,
-            {phone_expr},
-            {apple_sub_expr},
-            {email_expr},
-            {nickname_expr},
-            {role_expr},
-            {avatar_url_expr},
-            {points_expr},
-            {family_id_expr},
-            {created_at_expr}
-        FROM users
-        """
-    )
-    connection.exec_driver_sql("DROP TABLE users")
-    connection.exec_driver_sql("ALTER TABLE users_schema_migration_new RENAME TO users")
-    connection.exec_driver_sql(
-        "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_public_id ON users (public_id)"
-    )
-    connection.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_phone ON users (phone)")
-    connection.exec_driver_sql(
-        "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_apple_sub ON users (apple_sub)"
-    )
-    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_users_email ON users (email)")
-    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_users_family_id ON users (family_id)")
-
-
-def _migrate_sqlite_legacy_task_table(connection: Connection) -> None:
-    expected_columns = set(SQLModel.metadata.tables["tasks"].columns.keys())
-    rows = connection.execute(text("PRAGMA table_info(tasks)")).mappings().all()
-    if not rows:
-        return
-
-    actual_columns = {str(row["name"]) for row in rows}
-    if actual_columns == expected_columns:
-        return
-
-    removed_columns = actual_columns - expected_columns
-    missing_columns = expected_columns - actual_columns
-    legacy_columns = {"description", "task_type", "time_limit_minutes", "icon"}
-    if not (removed_columns & legacy_columns or missing_columns):
-        return
-
-    connection.exec_driver_sql("DROP TABLE IF EXISTS tasks_schema_migration_new")
-    connection.exec_driver_sql(
-        """
-        CREATE TABLE tasks_schema_migration_new (
-            id INTEGER NOT NULL,
-            title VARCHAR(200) NOT NULL,
-            points INTEGER NOT NULL,
-            family_id INTEGER NOT NULL,
-            is_active BOOLEAN NOT NULL,
-            created_at DATETIME NOT NULL,
-            PRIMARY KEY (id),
-            FOREIGN KEY(family_id) REFERENCES families (id)
-        )
-        """
-    )
-
-    title_expr = _sqlite_column_or_default(actual_columns, "title", "''")
-    points_expr = _sqlite_column_or_default(actual_columns, "points", "10")
-    family_id_expr = _sqlite_column_or_default(actual_columns, "family_id", "0")
-    is_active_expr = _sqlite_column_or_default(actual_columns, "is_active", "1")
-    created_at_expr = _sqlite_column_or_default(
-        actual_columns,
-        "created_at",
-        "CURRENT_TIMESTAMP",
-    )
-    id_expr = "id" if "id" in actual_columns else "NULL"
-
-    connection.exec_driver_sql(
-        f"""
-        INSERT INTO tasks_schema_migration_new (
-            id,
-            title,
-            points,
-            family_id,
-            is_active,
-            created_at
-        )
-        SELECT
-            {id_expr},
-            {title_expr},
-            {points_expr},
-            {family_id_expr},
-            {is_active_expr},
-            {created_at_expr}
-        FROM tasks
-        """
-    )
-    connection.exec_driver_sql("DROP TABLE tasks")
-    connection.exec_driver_sql("ALTER TABLE tasks_schema_migration_new RENAME TO tasks")
-    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_tasks_family_id ON tasks (family_id)")
-
-
-def _sqlite_column_or_default(
-    actual_columns: set[str],
-    column_name: str,
-    default_sql: str,
-) -> str:
-    if column_name not in actual_columns:
-        return default_sql
-    return f"COALESCE({column_name}, {default_sql})"
-
-
-def _migrate_sqlite_legacy_pet_table(connection: Connection) -> None:
-    expected_columns = set(SQLModel.metadata.tables["pets"].columns.keys())
-    rows = connection.execute(text("PRAGMA table_info(pets)")).mappings().all()
-    if not rows:
-        return
-
-    actual_columns = {str(row["name"]) for row in rows}
-    if actual_columns == expected_columns:
-        return
-
-    removed_columns = actual_columns - expected_columns
-    missing_columns = expected_columns - actual_columns
-    legacy_columns = {"pet_form", "image_url"}
-    if not (removed_columns & legacy_columns or missing_columns):
-        return
-
-    connection.exec_driver_sql("DROP TABLE IF EXISTS pets_schema_migration_new")
-    connection.exec_driver_sql(
-        """
-        CREATE TABLE pets_schema_migration_new (
-            id INTEGER NOT NULL,
-            name VARCHAR(50) NOT NULL,
-            pet_type VARCHAR(50) NOT NULL,
-            level INTEGER NOT NULL,
-            experience INTEGER NOT NULL,
-            owner_id INTEGER NOT NULL,
-            family_id INTEGER NOT NULL,
-            created_at DATETIME NOT NULL,
-            PRIMARY KEY (id),
-            FOREIGN KEY(owner_id) REFERENCES users (id),
-            FOREIGN KEY(family_id) REFERENCES families (id)
-        )
-        """
-    )
-
-    id_expr = "id" if "id" in actual_columns else "NULL"
-    name_expr = _sqlite_column_or_default(actual_columns, "name", "'Pet'")
-    pet_type_expr = _sqlite_column_or_default(actual_columns, "pet_type", "'cat'")
-    level_expr = _sqlite_column_or_default(actual_columns, "level", "1")
-    experience_expr = _sqlite_column_or_default(actual_columns, "experience", "0")
-    owner_id_expr = _sqlite_column_or_default(actual_columns, "owner_id", "0")
-    family_id_expr = _sqlite_column_or_default(actual_columns, "family_id", "0")
-    created_at_expr = _sqlite_column_or_default(
-        actual_columns,
-        "created_at",
-        "CURRENT_TIMESTAMP",
-    )
-
-    connection.exec_driver_sql(
-        f"""
-        INSERT INTO pets_schema_migration_new (
-            id,
-            name,
-            pet_type,
-            level,
-            experience,
-            owner_id,
-            family_id,
-            created_at
-        )
-        SELECT
-            {id_expr},
-            {name_expr},
-            {pet_type_expr},
-            {level_expr},
-            {experience_expr},
-            {owner_id_expr},
-            {family_id_expr},
-            {created_at_expr}
-        FROM pets
-        """
-    )
-    connection.exec_driver_sql("DROP TABLE pets")
-    connection.exec_driver_sql("ALTER TABLE pets_schema_migration_new RENAME TO pets")
-    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_pets_family_id ON pets (family_id)")
-    connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_pets_owner_id ON pets (owner_id)")
+    conn.exec_driver_sql(f"DROP TABLE {name}")
+    conn.exec_driver_sql(f"ALTER TABLE {temporary} RENAME TO {name}")
+    for index in table.indexes:
+        index.create(conn)
 
 
 def get_session() -> Generator[Session, None, None]:
     with Session(engine) as session:
         yield session
+
+
+def commit_snapshot[T: SQLModel](db: Session, row: T) -> T:
+    """Keep the assigned ID and result intact if another device edits it after commit."""
+    db.add(row)
+    db.flush()
+    db.expunge(row)
+    db.commit()
+    return row
+
+
+def lock_row[T: SQLModel](
+    db: Session, model: type[T], *conditions: ColumnElement[bool], sqlite_column: Mapped[Any]
+) -> T | None:
+    """Reload one row after waiting for its lock, including objects already in the session."""
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Acquire the writer lock before reading.
+        row: T | None = db.execute(
+            update(model)
+            .where(*conditions)
+            .values({sqlite_column: sqlite_column})
+            .returning(model)
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        return row
+    return db.exec(
+        select(model).where(*conditions).with_for_update().execution_options(populate_existing=True)
+    ).one_or_none()

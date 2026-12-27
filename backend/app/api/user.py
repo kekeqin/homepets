@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlmodel import Session
+from sqlmodel import Session, col
 
+from app.core.database import commit_snapshot, lock_row
 from app.core.dependencies import (
     get_current_user_with_active_access,
     get_db,
@@ -9,6 +10,7 @@ from app.core.family_names import default_family_name, default_family_names_for
 from app.models.family import Family
 from app.models.user import User
 from app.schemas.auth import UserResponse
+from app.schemas.common import DatabaseId
 from app.schemas.user import UserUpdate
 
 router = APIRouter(prefix="/api/users", tags=["users"])
@@ -17,12 +19,12 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 # 修改用户昵称或头像；管理员可以修改同家庭成员资料。
 @router.put("/{user_id}", response_model=UserResponse)
 def update_user(
-    user_id: int,
+    user_id: DatabaseId,
     body: UserUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user_with_active_access),
 ) -> User:
-    user = db.get(User, user_id)
+    user = lock_row(db, User, col(User.id) == user_id, sqlite_column=col(User.points))
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
     can_update_self = current_user.id == user_id
@@ -40,18 +42,17 @@ def update_user(
         old_nickname = user.nickname
         next_nickname = body.nickname
         if current_user.id == user.id and user.role == "admin" and user.family_id is not None:
-            family = db.get(Family, user.family_id)
-            if (
-                family is not None
-                and family.owner_id == user.id
-                and family.name in default_family_names_for(old_nickname)
-            ):
+            family = lock_row(
+                db,
+                Family,
+                col(Family.id) == user.family_id,
+                col(Family.owner_id) == user.id,
+                sqlite_column=col(Family.name),
+            )
+            if family is not None and family.name in default_family_names_for(old_nickname):
                 family.name = default_family_name(next_nickname)
                 db.add(family)
         user.nickname = next_nickname
     if body.avatar_url is not None:
         user.avatar_url = body.avatar_url
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-    return user
+    return commit_snapshot(db, user)

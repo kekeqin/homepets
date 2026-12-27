@@ -52,12 +52,20 @@ class _HomeSceneScreenState extends ConsumerState<HomeSceneScreen> {
         ? HomeSceneDevice.tablet
         : HomeSceneDevice.mobile;
 
-    return HomeSceneFlameView(
-      key: ValueKey(household),
-      device: device,
-      openTasksPanelOnStart: widget.openTasksPanelOnStart,
-      openFamilyPanelOnStart: widget.openFamilyPanelOnStart,
-      openShopPanelOnStart: widget.openShopPanelOnStart,
+    // Keep the floor and its tap targets clear of system navigation.
+    return ColoredBox(
+      color: const Color(0xFFE77F48),
+      child: SafeArea(
+        top: false,
+        maintainBottomViewPadding: true,
+        child: HomeSceneFlameView(
+          key: ValueKey(household),
+          device: device,
+          openTasksPanelOnStart: widget.openTasksPanelOnStart,
+          openFamilyPanelOnStart: widget.openFamilyPanelOnStart,
+          openShopPanelOnStart: widget.openShopPanelOnStart,
+        ),
+      ),
     );
   }
 }

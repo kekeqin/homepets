@@ -1,15 +1,15 @@
-from datetime import datetime
-
 from pydantic import BaseModel, Field
+
+from app.schemas.common import DatabaseId, NonBlankText, UtcTimestamp
 
 
 class TaskCreate(BaseModel):
-    title: str = Field(min_length=1, max_length=200)
+    title: NonBlankText = Field(max_length=200)
     points: int = Field(default=10, ge=-1000, le=1000)
 
 
 class TaskUpdate(BaseModel):
-    title: str | None = Field(default=None, min_length=1, max_length=200)
+    title: NonBlankText | None = Field(default=None, max_length=200)
     points: int | None = Field(default=None, ge=-1000, le=1000)
 
 
@@ -19,7 +19,7 @@ class TaskResponse(BaseModel):
     points: int
     family_id: int
     is_active: bool
-    created_at: datetime
+    created_at: UtcTimestamp
 
 
 class TaskListItemResponse(TaskResponse):
@@ -29,8 +29,10 @@ class TaskListItemResponse(TaskResponse):
 
 
 class CompletionSubmit(BaseModel):
-    member_id: int | None = None
-    submission_id: str | None = Field(default=None, min_length=1, max_length=64)
+    member_id: DatabaseId | None = None
+    submission_id: str | None = Field(
+        default=None, max_length=64, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$"
+    )
 
 
 class CompletionResponse(BaseModel):
@@ -38,8 +40,8 @@ class CompletionResponse(BaseModel):
     task_id: int
     member_id: int
     status: str
-    created_at: datetime
-    reviewed_at: datetime | None
+    created_at: UtcTimestamp
+    reviewed_at: UtcTimestamp | None
     task_title: str | None = None
     task_points: int = 0
     task_is_active: bool | None = None

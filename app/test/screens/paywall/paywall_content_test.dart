@@ -27,6 +27,23 @@ class _Membership extends StateNotifier<SubscriptionState>
     implements SubscriptionNotifier {
   _Membership(SubscriptionStatus? status)
     : super(SubscriptionState(isInitialized: true, status: status));
+
+  @override
+  Future<void> refresh({bool forceBlockingFallback = false}) async {
+    state = state.copyWith(isLoading: true, error: null);
+  }
+
+  void finish(String status, {String? error, bool premium = false}) =>
+      state = state.copyWith(
+        isLoading: false,
+        status: SubscriptionStatus.fromJson({
+          'status': status,
+          'is_premium_active': premium,
+          if (premium) 'subscription_expires_at': '2027-01-02T12:00:00Z',
+        }),
+        error: error,
+      );
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -105,7 +122,7 @@ Future<void> _open(
   _Store store, {
   SubscriptionStatus? status,
   double scale = 1,
-  bool statusUnavailable = false,
+  _Membership? membership,
   String? returnRoute,
 }) async {
   await tester.pumpWidget(
@@ -113,12 +130,12 @@ Future<void> _open(
       overrides: [
         revenueCatProvider.overrideWith((_) => store),
         subscriptionProvider.overrideWith(
-          (_) => _Membership(
-            statusUnavailable
-                ? null
-                : status ??
-                      SubscriptionStatus.fromJson({'status': 'trial_active'}),
-          ),
+          (_) =>
+              membership ??
+              _Membership(
+                status ??
+                    SubscriptionStatus.fromJson({'status': 'trial_active'}),
+              ),
         ),
         authProvider.overrideWith((_) => _Account()),
       ],
@@ -170,12 +187,64 @@ void main() {
     expect(store.syncs, 1);
     expect(store.restores, 0);
   });
-  testWidgets('账号会员状态未知时不会再次扣款', (tester) async {
+  testWidgets('会员状态缺失、未确认或刷新失败时只能刷新，恢复后才允许订阅', (tester) async {
+    final plan = _plan(PackageType.monthly, '¥12.00', 'P1M');
+    final store = _Store([plan]);
+    final membership = _Membership(null);
+    await _open(tester, store, membership: membership);
+    final buy = find.byKey(const ValueKey('purchase-plan'));
+    final refresh = find.widgetWithText(TextButton, '刷新会员状态');
+    Future<void> retry() async {
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(buy).onPressed, isNull);
+      expect(tester.widget<TextButton>(refresh).onPressed, isNotNull);
+      await tester.ensureVisible(refresh);
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(buy).onPressed, isNull);
+      expect(tester.widget<TextButton>(refresh).onPressed, isNull);
+    }
+
+    await retry();
+    membership.finish('offline_unverified_or_expired');
+    await retry();
+    membership.finish('future_status');
+    await retry();
+    membership.finish('trial_active', error: '网络异常');
+    await retry();
+    expect(store.purchased, isNull);
+    membership.finish('subscription_expired');
+    await tester.pumpAndSettle();
+    expect(refresh, findsNothing);
+    await tester.ensureVisible(buy);
+    final staleClick = tester.widget<FilledButton>(buy).onPressed!;
+    membership.finish('future_status');
+    staleClick();
+    await tester.pumpAndSettle();
+    expect(store.purchased, isNull);
+    membership.finish('trial_expiring');
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(buy);
+    await tester.tap(buy);
+    await tester.pumpAndSettle();
+    expect(store.purchased, plan);
+  });
+
+  testWidgets('受限账号和账单宽限期不会被当作待刷新或可再购', (tester) async {
     final store = _Store([_plan(PackageType.monthly, '¥12.00', 'P1M')]);
-    await _open(tester, store, statusUnavailable: true);
+    final membership = _Membership(
+      SubscriptionStatus.fromJson({'status': 'blocked'}),
+    );
+    await _open(tester, store, membership: membership);
     final buy = find.byKey(const ValueKey('purchase-plan'));
     expect(tester.widget<FilledButton>(buy).onPressed, isNull);
-    expect(store.purchased, isNull);
+    expect(find.text('账号访问受限，请联系客服'), findsOneWidget);
+    expect(find.text('刷新会员状态'), findsNothing);
+    membership.finish('subscription_grace_period', premium: true);
+    await tester.pumpAndSettle();
+    expect(buy, findsNothing);
+    expect(find.text('账单处于宽限期，请更新付款方式'), findsOneWidget);
+    expect(find.text('刷新会员状态'), findsNothing);
   });
 
   testWidgets('会员头图展示可兑换的实际穿搭和房间物品', (tester) async {

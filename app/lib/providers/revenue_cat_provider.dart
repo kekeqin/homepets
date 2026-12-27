@@ -9,6 +9,8 @@ import '../services/revenue_cat_service.dart';
 import 'auth_provider.dart';
 import 'subscription_provider.dart';
 
+export 'subscription_provider.dart' show revenueCatAppUserIdFor;
+
 final revenueCatServiceProvider = Provider<RevenueCatService>((ref) {
   final service = RevenueCatService();
   ref.onDispose(service.dispose);
@@ -20,13 +22,14 @@ final revenueCatProvider =
       return RevenueCatNotifier(ref.read(revenueCatServiceProvider), ref);
     });
 
-String revenueCatAppUserIdFor(User user) {
-  if (user.purchaseIdentity != null) return user.purchaseIdentity!;
-  final familyId = user.familyId;
-  if (familyId != null) {
-    return 'family_$familyId';
+Package? _selectPackage(Offering? offering, String? identifier) {
+  Package? first;
+  for (final package in offering?.availablePackages ?? const <Package>[]) {
+    if (package.packageType == PackageType.lifetime) continue;
+    if (package.identifier == identifier) return package;
+    first ??= package;
   }
-  return 'user_${user.id}';
+  return first;
 }
 
 class RevenueCatState {
@@ -72,23 +75,10 @@ class RevenueCatState {
       .where((package) => package.packageType != PackageType.lifetime)
       .toList(growable: false);
 
-  Package? get selectedPackage {
-    final candidates = purchasablePackages;
-    if (candidates.isEmpty) {
-      return null;
-    }
-    final selectedIdentifier = selectedPackageIdentifier;
-    if (selectedIdentifier != null) {
-      for (final package in candidates) {
-        if (package.identifier == selectedIdentifier) {
-          return package;
-        }
-      }
-    }
-    return candidates.first;
-  }
+  Package? get selectedPackage =>
+      _selectPackage(currentOffering, selectedPackageIdentifier);
 
-  bool get hasPackages => purchasablePackages.isNotEmpty;
+  bool get hasPackages => selectedPackage != null;
 
   bool get canPurchase =>
       isAvailable &&
@@ -160,8 +150,8 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
   String? _loggedInAppUserId;
 
   int _identityVersion = 0;
-  int _offerVersion = 0;
-  String? _requestedIdentity;
+  Future<void>? _loadingOffers;
+  ({int uid, String appUserId})? _requestedIdentity;
   Future<void> _storeQueue = Future.value();
 
   Future<T> _inStoreOrder<T>(Future<T> Function() work) {
@@ -174,10 +164,14 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
   }
 
   Future<void> _bind(User? user, {bool retry = false}) {
-    final id = user == null ? null : revenueCatAppUserIdFor(user);
-    if (!retry && _requestedIdentity == id) return _storeQueue;
-    _requestedIdentity = id;
+    final identity = user == null
+        ? null
+        : (uid: user.id, appUserId: revenueCatAppUserIdFor(user));
+    if (!retry && _requestedIdentity == identity) return _storeQueue;
+    _requestedIdentity = identity;
+    final id = identity?.appUserId;
     final version = ++_identityVersion;
+    _loadingOffers = null;
     _loggedInAppUserId = null;
     state = state.copyWith(
       offerings: null,
@@ -193,6 +187,7 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
       restoreError: null,
     );
     return _inStoreOrder(() async {
+      if (!mounted || version != _identityVersion) return;
       await initialize();
       if (!mounted || version != _identityVersion || !state.isAvailable) return;
       try {
@@ -216,15 +211,7 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
     });
   }
 
-  Future<void> initialize() {
-    final existingFuture = _initializeFuture;
-    if (existingFuture != null) {
-      return existingFuture;
-    }
-    final future = _initialize();
-    _initializeFuture = future;
-    return future;
-  }
+  Future<void> initialize() => _initializeFuture ??= _initialize();
 
   Future<void> _initialize() async {
     state = state.copyWith(
@@ -250,16 +237,7 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
     } on RevenueCatConfigurationException catch (error) {
       _markUnavailable(error.message);
     } catch (_) {
-      if (!mounted) {
-        return;
-      }
-      state = state.copyWith(
-        isInitializing: false,
-        isInitialized: true,
-        isAvailable: false,
-        isLoadingOfferings: false,
-        errorMessage: '订阅服务初始化失败，请稍后重试。',
-      );
+      _markUnavailable('订阅服务初始化失败，请稍后重试。');
     }
   }
 
@@ -272,14 +250,23 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
     final buyer = _ref.read(authProvider).user;
     if (buyer == null) return;
     if (_loggedInAppUserId != revenueCatAppUserIdFor(buyer)) {
-      await _bind(buyer, retry: true);
+      final binding = state.isLoadingOfferings
+          ? _storeQueue
+          : _bind(buyer, retry: true);
+      final version = _identityVersion;
+      await binding;
+      if (mounted && version == _identityVersion) await _loadingOffers;
       return;
     }
     await _loadOfferings(_identityVersion);
   }
 
-  Future<void> _loadOfferings(int identity) async {
-    final request = ++_offerVersion;
+  Future<void> _loadOfferings(int identity) =>
+      _loadingOffers ??= _fetchOfferings(identity).whenComplete(() {
+        if (identity == _identityVersion) _loadingOffers = null;
+      });
+
+  Future<void> _fetchOfferings(int identity) async {
     state = state.copyWith(
       isLoadingOfferings: true,
       errorMessage: null,
@@ -289,26 +276,18 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
 
     try {
       final offerings = await _service.fetchOfferings();
-      if (!mounted ||
-          identity != _identityVersion ||
-          request != _offerVersion) {
-        return;
-      }
+      if (!mounted || identity != _identityVersion) return;
       state = state.copyWith(
         isLoadingOfferings: false,
         offerings: offerings,
-        selectedPackageIdentifier: _selectedPackageIdentifierFor(
-          offerings,
+        selectedPackageIdentifier: _selectPackage(
+          offerings.current,
           state.selectedPackageIdentifier,
-        ),
+        )?.identifier,
         errorMessage: null,
       );
     } catch (_) {
-      if (!mounted ||
-          identity != _identityVersion ||
-          request != _offerVersion) {
-        return;
-      }
+      if (!mounted || identity != _identityVersion) return;
       state = state.copyWith(
         isLoadingOfferings: false,
         errorMessage: '套餐信息加载失败，请稍后再试。',
@@ -327,26 +306,23 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
   Future<bool> purchaseSelectedPackage() {
     final selected = state.selectedPackage;
     if (!state.canPurchase || selected == null) return Future.value(false);
-    return _withBoundAccount(
-      (version) => _purchase(version, selected),
-      purchase: true,
-    );
+    return _withBoundAccount(selected);
   }
 
-  Future<bool> restorePurchases() =>
-      _withBoundAccount(_restore, purchase: false);
+  Future<bool> restorePurchases() => _withBoundAccount(null);
 
-  Future<bool> _withBoundAccount(
-    Future<bool> Function(int) operation, {
-    required bool purchase,
-  }) {
+  Future<bool> _withBoundAccount(Package? package) {
     if (state.isPurchasing || state.isRestoring) return Future.value(false);
-    final version = _identityVersion;
-    if (_loggedInAppUserId == null ||
-        _loggedInAppUserId != _requestedIdentity) {
+    final buyer = _ref.read(authProvider).user;
+    if (buyer == null ||
+        !buyer.isAdmin ||
+        _loggedInAppUserId != revenueCatAppUserIdFor(buyer)) {
       state = state.copyWith(errorMessage: '请刷新套餐，连接当前购买账号。');
       return Future.value(false);
     }
+    final purchase = package != null;
+    final version = _identityVersion;
+    bool current() => mounted && version == _identityVersion;
     state = state.copyWith(
       isPurchasing: purchase,
       isRestoring: !purchase,
@@ -356,74 +332,41 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
     );
     return _inStoreOrder(() async {
       try {
-        if (!mounted || version != _identityVersion) return false;
-        return await operation(version);
+        if (!current()) return false;
+        // The queue may have waited while the account or available plans changed.
+        if (package != null &&
+            (state.selectedPackage != package ||
+                state.isPremiumActive ||
+                !_ref.read(subscriptionProvider).canStartPurchase)) {
+          return false;
+        }
+        final received = package == null
+            ? await _service.restorePurchases()
+            : await _service.purchasePackage(package);
+        if (!current()) return false;
+        final info = _latestCustomer(received);
+        final active = _service.hasActiveEntitlement(info);
+        state = state.copyWith(
+          customerInfo: info,
+          isPremiumActive: active,
+          purchaseError: purchase && !active ? '购买已完成，但会员状态还未生效，请稍后刷新。' : null,
+          restoreError: !purchase && !active ? '没有找到已开通的高级版订阅。' : null,
+        );
+        return active && await retryMembershipSync() && current();
+      } catch (error) {
+        if (!current()) return false;
+        final message = _storeError(error, purchase: purchase);
+        state = state.copyWith(
+          purchaseError: purchase ? message : null,
+          restoreError: purchase ? null : message,
+        );
+        return false;
       } finally {
-        if (mounted && version == _identityVersion) {
+        if (current()) {
           state = state.copyWith(isPurchasing: false, isRestoring: false);
         }
       }
     });
-  }
-
-  Future<bool> _purchase(int version, Package selectedPackage) async {
-    if (!state.purchasablePackages.contains(selectedPackage) ||
-        state.isPremiumActive) {
-      return false;
-    }
-    try {
-      final customerInfo = await _service.purchasePackage(selectedPackage);
-      final isPremiumActive = _service.hasActiveEntitlement(customerInfo);
-      if (!mounted || version != _identityVersion) {
-        return false;
-      }
-      state = state.copyWith(
-        customerInfo: customerInfo,
-        isPremiumActive: isPremiumActive,
-        purchaseError: isPremiumActive ? null : '购买已完成，但会员状态还未生效，请稍后刷新。',
-      );
-      return isPremiumActive && await retryMembershipSync();
-    } on PlatformException catch (error) {
-      if (!mounted || version != _identityVersion) {
-        return false;
-      }
-      state = state.copyWith(purchaseError: _purchaseErrorMessage(error));
-      return false;
-    } catch (_) {
-      if (!mounted || version != _identityVersion) {
-        return false;
-      }
-      state = state.copyWith(purchaseError: '购买失败，请稍后重试。');
-      return false;
-    }
-  }
-
-  Future<bool> _restore(int version) async {
-    try {
-      final customerInfo = await _service.restorePurchases();
-      final isPremiumActive = _service.hasActiveEntitlement(customerInfo);
-      if (!mounted || version != _identityVersion) {
-        return false;
-      }
-      state = state.copyWith(
-        customerInfo: customerInfo,
-        isPremiumActive: isPremiumActive,
-        restoreError: isPremiumActive ? null : '没有找到已开通的高级版订阅。',
-      );
-      return isPremiumActive && await retryMembershipSync();
-    } on PlatformException catch (error) {
-      if (!mounted || version != _identityVersion) {
-        return false;
-      }
-      state = state.copyWith(restoreError: _restoreErrorMessage(error));
-      return false;
-    } catch (_) {
-      if (!mounted || version != _identityVersion) {
-        return false;
-      }
-      state = state.copyWith(restoreError: '恢复购买失败，请稍后重试。');
-      return false;
-    }
   }
 
   void clearErrors() {
@@ -437,16 +380,31 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
   void _handleCustomerInfoUpdated(CustomerInfo customerInfo) {
     if (!mounted ||
         state.customerInfo?.originalAppUserId !=
-            customerInfo.originalAppUserId) {
+            customerInfo.originalAppUserId ||
+        _latestCustomer(customerInfo) == state.customerInfo) {
       return;
     }
     _applyCustomer(customerInfo);
   }
 
+  // An SDK callback can arrive after a newer purchase or restoration receipt.
+  CustomerInfo _latestCustomer(CustomerInfo next) {
+    final previous = state.customerInfo;
+    if (previous == null ||
+        previous.originalAppUserId != next.originalAppUserId) {
+      return next;
+    }
+    final last = DateTime.tryParse(previous.requestDate);
+    return last != null &&
+            DateTime.tryParse(next.requestDate)?.isBefore(last) == true
+        ? previous
+        : next;
+  }
+
   void _applyCustomer(CustomerInfo customerInfo) {
     if (!mounted ||
         _loggedInAppUserId == null ||
-        _loggedInAppUserId != _requestedIdentity) {
+        _loggedInAppUserId != _requestedIdentity?.appUserId) {
       return;
     }
     final previous =
@@ -487,45 +445,22 @@ class RevenueCatNotifier extends StateNotifier<RevenueCatState> {
     );
   }
 
-  String? _selectedPackageIdentifierFor(
-    Offerings offerings,
-    String? currentIdentifier,
-  ) {
-    final packages = (offerings.current?.availablePackages ?? const <Package>[])
-        .where((package) => package.packageType != PackageType.lifetime)
-        .toList(growable: false);
-    if (packages.isEmpty) {
-      return null;
-    }
-    if (currentIdentifier != null &&
-        packages.any((package) => package.identifier == currentIdentifier)) {
-      return currentIdentifier;
-    }
-    return packages.first.identifier;
-  }
-
-  String _purchaseErrorMessage(PlatformException error) {
-    final errorCode = PurchasesErrorHelper.getErrorCode(error);
-    return switch (errorCode) {
+  String _storeError(Object error, {required bool purchase}) {
+    final code = error is PlatformException
+        ? PurchasesErrorHelper.getErrorCode(error)
+        : null;
+    return switch (code) {
+      PurchasesErrorCode.networkError ||
+      PurchasesErrorCode.offlineConnectionError => '网络连接异常，请稍后重试。',
+      PurchasesErrorCode.storeProblemError when !purchase => '商店服务暂时不可用，请稍后重试。',
+      _ when !purchase => '恢复购买失败，请稍后重试。',
       PurchasesErrorCode.purchaseCancelledError => '已取消购买。',
       PurchasesErrorCode.productAlreadyPurchasedError => '这个会员套餐已经开通。',
       PurchasesErrorCode.paymentPendingError => '付款正在处理中，请稍后查看会员状态。',
       PurchasesErrorCode.productNotAvailableForPurchaseError =>
         '当前套餐暂时无法购买，请稍后再试。',
-      PurchasesErrorCode.networkError ||
-      PurchasesErrorCode.offlineConnectionError => '网络连接异常，请稍后重试。',
       PurchasesErrorCode.purchaseNotAllowedError => '当前设备不允许购买。',
       _ => '购买失败，请稍后重试。',
-    };
-  }
-
-  String _restoreErrorMessage(PlatformException error) {
-    final errorCode = PurchasesErrorHelper.getErrorCode(error);
-    return switch (errorCode) {
-      PurchasesErrorCode.networkError ||
-      PurchasesErrorCode.offlineConnectionError => '网络连接异常，请稍后重试。',
-      PurchasesErrorCode.storeProblemError => '商店服务暂时不可用，请稍后重试。',
-      _ => '恢复购买失败，请稍后重试。',
     };
   }
 

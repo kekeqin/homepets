@@ -9,6 +9,7 @@ import 'package:pickstarpet/screens/personal/journey_tile.dart';
 import 'package:pickstarpet/screens/personal/personal_dialogs.dart';
 import 'package:pickstarpet/screens/personal/room_object_art.dart';
 import 'package:pickstarpet/services/personal_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 final _trip = <String, dynamic>{
   'day': '2026-11-24',
@@ -106,6 +107,8 @@ Widget _shell(Widget child, {double scale = 1}) => MaterialApp(
 );
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
   testWidgets('保存回执丢失时保留草稿，手动重试确认同一条心情', (tester) async {
     final api = _JournalApi()..loseReply = true;
     await tester.pumpWidget(

@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -7,7 +8,7 @@ from sqlmodel import Session, select
 
 from app.core.config import settings
 from app.core.dependencies import get_current_user, get_db
-from app.core.family_names import default_family_name, default_family_names_for
+from app.core.family_names import default_family_name, normalize_family_name
 from app.core.security import access_token_expires_in_seconds, create_access_token
 from app.models.family import Family
 from app.models.user import User
@@ -28,8 +29,7 @@ from app.services.apple_identity import (
     get_apple_identity_verifier,
     revoke_apple_authorization,
 )
-from app.services.personal_service import lock_account
-from app.services.sms_rate_limiter import SmsRateLimiter
+from app.services.sms_rate_limiter import SmsRateLimiter, SmsRateLimitError
 from app.services.sms_verification import (
     SmsVerificationClient,
     SmsVerificationConfigurationError,
@@ -37,6 +37,7 @@ from app.services.sms_verification import (
     get_sms_verification_client,
 )
 from app.services.subscription_service import ensure_subscription_for_user
+from app.services.user_lock import lock_user
 from app.services.user_public_id import allocate_public_id, ensure_user_public_id
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -52,39 +53,23 @@ sms_rate_limiter = SmsRateLimiter(
 )
 
 
-def _normalize_default_family_name(db: Session, user: User, family: Family) -> None:
-    if family.owner_id != user.id:
-        return
-    if family.name not in default_family_names_for(user.nickname):
-        return
-
-    next_name = default_family_name(user.nickname)
-    if family.name == next_name:
-        return
-
-    family.name = next_name
-    db.add(family)
-    db.commit()
-
-
 def ensure_admin_family(db: Session, user: User) -> None:
     """Ensure each admin user owns or belongs to a family after login."""
     if user.role != "admin":
         return
 
     if user.family_id is None:
-        lock_account(db, user.account_id)
-        db.refresh(user)
+        user = lock_user(db, user.account_id)
 
     if user.family_id is not None:
         family = db.get(Family, user.family_id)
         if family is not None:
-            _normalize_default_family_name(db, user, family)
+            normalize_family_name(db, user, family)
         return
 
     existing = db.exec(select(Family).where(Family.owner_id == user.id)).first()
     if existing is not None:
-        _normalize_default_family_name(db, user, existing)
+        normalize_family_name(db, user, existing)
         user.family_id = existing.id
         db.add(user)
         db.commit()
@@ -195,84 +180,42 @@ def send_sms_code(
     request: Request,
     sms_client: SmsVerificationClient = Depends(get_sms_verification_client),
 ) -> SmsCodeResponse:
-    ip_address = _client_host(request)
-    apply_send_rate_limit = _should_apply_sms_send_rate_limit()
-    if apply_send_rate_limit:
-        retry_after = sms_rate_limiter.retry_after_send(body.phone, ip_address)
-        if retry_after > 0:
-            raise _rate_limited(
-                code="SMS_SEND_RATE_LIMITED",
-                message="验证码发送太频繁，请稍后再试",
-                retry_after_seconds=retry_after,
-            )
+    dev_code = _sms_attempt(body.phone, request, lambda: sms_client.send_code(body.phone))
+    if _sms_limits_enabled():
+        return SmsCodeResponse(cooldown_seconds=settings.ALIYUN_SMS_RESEND_INTERVAL_SECONDS)
+    return SmsCodeResponse(cooldown_seconds=0, dev_code=dev_code)
 
+
+def _sms_attempt[T](
+    phone: str, request: Request, operation: Callable[[], T], *, verify: bool = False
+) -> T:
     try:
-        dev_code = sms_client.send_code(body.phone)
+        if not _sms_limits_enabled():
+            return operation()
+        ip = request.client.host if request.client else "unknown"
+        return sms_rate_limiter.attempt(phone, ip, operation, verify=verify)
+    except SmsRateLimitError as exc:
+        raise _rate_limited(
+            code="SMS_VERIFY_RATE_LIMITED" if verify else "SMS_SEND_RATE_LIMITED",
+            message="验证码尝试过多，请稍后再试" if verify else "验证码发送太频繁，请稍后再试",
+            retry_after_seconds=exc.retry_after,
+        ) from exc
     except SmsVerificationConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="短信服务尚未配置",
-        ) from exc
+        raise HTTPException(503, "短信服务尚未配置") from exc
     except SmsVerificationError as exc:
-        logger.warning(
-            "Aliyun SMS code send failed for phone_suffix=%s: %s",
-            body.phone[-4:],
-            exc,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="验证码发送失败，请稍后再试",
-        ) from exc
-
-    if apply_send_rate_limit:
-        sms_rate_limiter.record_send(body.phone, ip_address)
-
-    cooldown_seconds = settings.ALIYUN_SMS_RESEND_INTERVAL_SECONDS if apply_send_rate_limit else 0
-    if not (settings.DEBUG or settings.SMS_VERIFICATION_MOCK_ENABLED):
-        dev_code = None
-    return SmsCodeResponse(cooldown_seconds=cooldown_seconds, dev_code=dev_code)
+        logger.warning("SMS operation failed: %s", type(exc).__name__)
+        detail = "验证码校验失败，请稍后重试" if verify else "验证码发送失败，请稍后重试"
+        raise HTTPException(502, detail) from exc
 
 
 def verify_sms_code(
     body: LoginRequest, request: Request, sms_client: SmsVerificationClient
 ) -> None:
     """Verify an SMS challenge using the same retry limits as sign-in."""
-    ip_address = _client_host(request)
-    apply_verify_rate_limit = _should_apply_sms_verify_rate_limit()
-    if apply_verify_rate_limit:
-        retry_after = sms_rate_limiter.retry_after_verify(body.phone, ip_address)
-    else:
-        retry_after = 0
-    if retry_after > 0:
-        raise _rate_limited(
-            code="SMS_VERIFY_RATE_LIMITED",
-            message="验证码尝试过多，请稍后再试",
-            retry_after_seconds=retry_after,
-        )
-
-    try:
-        verified = sms_client.check_code(body.phone, body.code)
-    except SmsVerificationConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="短信服务尚未配置",
-        ) from exc
-    except SmsVerificationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="验证码校验失败，请稍后再试",
-        ) from exc
-
-    if not verified:
-        if apply_verify_rate_limit:
-            sms_rate_limiter.record_verify_failure(body.phone, ip_address)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="验证码错误或已过期",
-        )
-
-    if apply_verify_rate_limit:
-        sms_rate_limiter.clear_verify_failures(body.phone, ip_address)
+    if not _sms_attempt(
+        body.phone, request, lambda: sms_client.check_code(body.phone, body.code), verify=True
+    ):
+        raise HTTPException(401, "验证码错误或已过期")
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -358,15 +301,7 @@ def erase_account(
     return {"apple_manual_revocation": manual_revocation}
 
 
-def _client_host(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
-
-
-def _should_apply_sms_send_rate_limit() -> bool:
-    return not (settings.DEBUG or settings.SMS_VERIFICATION_MOCK_ENABLED)
-
-
-def _should_apply_sms_verify_rate_limit() -> bool:
+def _sms_limits_enabled() -> bool:
     return not (settings.DEBUG or settings.SMS_VERIFICATION_MOCK_ENABLED)
 
 

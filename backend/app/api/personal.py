@@ -3,12 +3,13 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import and_, delete, update
 from sqlmodel import Session, col, select
 
 from app.api.auth import ensure_admin_family
 from app.core.config import settings
+from app.core.database import commit_snapshot
 from app.core.dependencies import get_current_user, get_db
 from app.core.security import decode_access_token
 from app.models.identity_sequence import reserve_existing_ids
@@ -25,15 +26,17 @@ from app.models.personal import (
     StarEntry,
 )
 from app.models.user import User
+from app.schemas.common import DatabaseId, DatabaseText, NonBlankText
 from app.services import personal_catalog as catalog
 from app.services import personal_service as service
-from app.services.subscription_service import as_utc, require_subscription_access
+from app.services.subscription_service import require_subscription_access
+from app.services.user_lock import lock_user
 
 router = APIRouter(prefix="/api/personal", tags=["personal"])
 Database = Annotated[Session, Depends(get_db)]
 Offset = Annotated[int, Header(alias="X-Utc-Offset", ge=-720, le=840)]
-JournalKey = Annotated[str | None, Header(alias="X-Journal-Space")]
-Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+JournalKey = Annotated[DatabaseText | None, Header(alias="X-Journal-Space")]
+SpaceKey = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
 
 def personal_owner(user: Annotated[User, Depends(get_current_user)]) -> User:
@@ -47,31 +50,34 @@ Owner = Annotated[User, Depends(personal_owner)]
 
 
 class GoalInput(BaseModel):
-    title: Text = Field(max_length=100)
+    title: NonBlankText = Field(max_length=100)
     weekdays: str = Field(default="", pattern=r"^[1-7]{0,7}$")
 
+    @field_validator("weekdays")
+    @classmethod
+    def normalize_days(cls, days: str) -> str:
+        return "".join(sorted(set(days)))
+
+    def matches(self, goal: DailyGoal) -> bool:
+        return (goal.title, goal.weekdays) == (self.title, self.weekdays)
+
     def for_day(self, uid: int, day: date) -> DailyGoal:
-        return DailyGoal(
-            user_id=uid,
-            title=self.title,
-            weekdays="".join(sorted(set(self.weekdays))),
-            start_day=day,
-        )
+        return DailyGoal(user_id=uid, title=self.title, weekdays=self.weekdays, start_day=day)
 
 
 class Adoption(BaseModel):
-    name: Text = Field(max_length=24)
+    name: NonBlankText = Field(max_length=24)
     first_goal: GoalInput | None = None
 
 
 class CompanionName(BaseModel):
-    name: Text = Field(max_length=24)
-    previous_name: Text = Field(max_length=24)
-    companion_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    name: NonBlankText = Field(max_length=24)
+    previous_name: NonBlankText = Field(max_length=24)
+    companion_id: SpaceKey
 
 
 class NewGoal(GoalInput):
-    submission_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    submission_id: SpaceKey | None = None
 
 
 class Departure(BaseModel):
@@ -83,10 +89,10 @@ class ResponseChoice(BaseModel):
 
 
 class Mood(BaseModel):
-    mood: Text = Field(max_length=24)
-    note: str = Field(default="", max_length=300)
-    submission_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
-    journal_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    mood: NonBlankText = Field(max_length=24)
+    note: DatabaseText = Field(default="", max_length=300)
+    submission_id: SpaceKey | None = None
+    journal_key: SpaceKey | None = None
 
 
 CompanionId = Annotated[str | None, Header(alias="X-Companion-Id")]
@@ -101,7 +107,7 @@ def check_companion(db: Session, uid: int, expected: str | None) -> None:
 
 def locked(db: Database, user: Owner, companion_id: CompanionId = None) -> User:
     require_subscription_access(db, user)
-    service.lock_account(db, user.account_id)
+    user = lock_user(db, user.account_id)
     check_companion(db, user.account_id, companion_id)
     return user
 
@@ -161,10 +167,8 @@ def visit(db: Database, user: Writer, offset: Offset = 480) -> dict[str, bool]:
 
 @router.post("/family")
 def create_family(db: Database, user: Writer) -> dict[str, int]:
-    db.refresh(user)
     if user.role != "admin" and user.family_id is None:
         user.role = "admin"
-        db.add(user)
     ensure_admin_family(db, user)
     if user.family_id is None:
         raise HTTPException(409, "家庭尚未创建")
@@ -173,7 +177,8 @@ def create_family(db: Database, user: Writer) -> dict[str, int]:
 
 @router.post("/adopt")
 def adopt(body: Adoption, db: Database, user: Writer, offset: Offset = 480) -> dict[str, bool]:
-    if not db.get(Companion, user.account_id):
+    pet = db.get(Companion, user.account_id)
+    if pet is None:
         if not settings.PERSONAL_ENROLLMENT_OPEN:
             raise HTTPException(503, "个人空间暂缓开放领养，请稍后再来")
         day = service.local_day(offset)
@@ -184,20 +189,31 @@ def adopt(body: Adoption, db: Database, user: Writer, offset: Offset = 480) -> d
             db.flush()
             db.add(body.first_goal.for_day(user.account_id, day))
         db.commit()
+    elif pet.name != body.name:
+        raise HTTPException(409, "已领养其他伙伴，请回到首页刷新")
+    elif body.first_goal is not None:
+        first = db.exec(
+            select(DailyGoal)
+            .where(DailyGoal.user_id == user.account_id, DailyGoal.start_day == pet.adopted_on)
+            .order_by(col(DailyGoal.id))
+            .limit(1)
+        ).first()
+        if first is None or not body.first_goal.matches(first):
+            raise HTTPException(409, "已经领养伙伴，请回到首页核对首个目标")
     return {"ok": True}
 
 
 @router.put("/companion/name")
 def rename_companion(body: CompanionName, db: Database, user: Writer) -> dict[str, str]:
-    check_companion(db, user.account_id, body.companion_id)
     pet = service.companion(db, user.account_id)
+    if pet.companion_id != body.companion_id:
+        raise HTTPException(409, "个人空间已更换，请回到首页刷新")
     if pet.name != body.name:
         if pet.name != body.previous_name:
             raise HTTPException(409, "伙伴名字已在另一台设备上更改，请重新打开伙伴资料")
         pet.name = body.name
-        db.add(pet)
         db.commit()
-    return {"name": pet.name}
+    return {"name": body.name}
 
 
 @router.post("/goals")
@@ -218,13 +234,12 @@ def add_goal(
             )
         ).first()
         if previous is not None:
+            if not body.matches(previous):
+                raise HTTPException(409, "这份目标草稿已经保存过，请回到首页核对")
             return previous
     goal = body.for_day(user.account_id, service.local_day(offset))
     goal.submission_id = body.submission_id
-    db.add(goal)
-    db.commit()
-    db.refresh(goal)
-    return goal
+    return commit_snapshot(db, goal)
 
 
 def owned_goal(db: Session, uid: int, goal_id: int) -> DailyGoal:
@@ -236,26 +251,24 @@ def owned_goal(db: Session, uid: int, goal_id: int) -> DailyGoal:
 
 @router.put("/goals/{goal_id}")
 def edit_goal(
-    goal_id: int, body: GoalInput, db: Database, user: Writer, offset: Offset = 480
+    goal_id: DatabaseId, body: GoalInput, db: Database, user: Writer, offset: Offset = 480
 ) -> dict[str, bool]:
     goal = owned_goal(db, user.account_id, goal_id)
-    weekdays = "".join(sorted(set(body.weekdays)))
     if goal.finished:
-        if (goal.title, goal.weekdays) == (body.title, weekdays):
+        if body.matches(goal):
             return {"ok": True}
         raise HTTPException(409, "这个目标已经结束")
     goal.title = body.title
-    goal.weekdays = weekdays
+    goal.weekdays = body.weekdays
     if not goal.weekdays and db.get(CheckIn, (goal_id, service.local_day(offset))) is not None:
         goal.finished = True
-    db.add(goal)
     db.commit()
     return {"ok": True}
 
 
 @router.post("/goals/{goal_id}/{action}")
 def change_goal(
-    goal_id: int,
+    goal_id: DatabaseId,
     action: Literal["complete", "snooze", "pause", "resume", "retire"],
     db: Database,
     user: Writer,
@@ -271,7 +284,6 @@ def change_goal(
             raise HTTPException(409, "这个目标今天未安排")
         pet.experience += 1
         result.update(credited=True, experience=pet.experience)
-        db.add(pet)
         db.add(CheckIn(goal_id=goal_id, day=day))
         goal.finished = not bool(goal.weekdays)
     elif action == "retire":
@@ -293,7 +305,6 @@ def change_goal(
         goal.deferred_until = day + timedelta(days=1)
     else:
         goal.paused = action == "pause"
-    db.add(goal)
     db.commit()
     return result
 
@@ -318,7 +329,7 @@ def gentle(db: Database, user: Writer, day: ActionDay) -> dict[str, bool]:
 def archive(
     db: Database,
     user: Owner,
-    before: Annotated[int | None, Query(gt=0)] = None,
+    before: DatabaseId | None = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 12,
 ) -> dict[str, Any]:
     return service.journey_page(db, user.account_id, limit=limit, before=before, archived=True)
@@ -332,24 +343,18 @@ def depart(body: Departure, db: Database, user: Writer, day: ActionDay) -> dict[
 
 
 @router.post("/journeys/{trip_id}/read")
-def read_story(trip_id: int, db: Database, user: Writer, offset: Offset = 480) -> dict[str, Any]:
-    journey = db.get(Journey, trip_id)
-    if not journey or journey.user_id != user.account_id:
-        raise HTTPException(404, "没有找到这段旅行")
-    if as_utc(journey.returns_at) > datetime.now(UTC):
-        raise HTTPException(409, "伙伴还在路上")
-    if journey.read_on is None:
-        journey.read_on = service.local_day(offset)
-        db.add(journey)
-        db.commit()
+def read_story(
+    trip_id: DatabaseId, db: Database, user: Writer, offset: Offset = 480
+) -> dict[str, Any]:
+    journey = service.read_story(db, user.account_id, trip_id, service.local_day(offset))
     return {"ok": True, **service.travel_view(journey, datetime.now(UTC))}
 
 
 @router.post("/journeys/{trip_id}/respond")
 def reply(
-    trip_id: int, body: ResponseChoice, db: Database, user: Writer, offset: Offset = 480
+    trip_id: DatabaseId, body: ResponseChoice, db: Database, user: Writer, offset: Offset = 480
 ) -> dict[str, Any]:
-    trip = service.respond(db, user.account_id, trip_id, body.answer, service.local_day(offset))
+    trip = service.read_story(db, user.account_id, trip_id, service.local_day(offset), body.answer)
     return {"ok": True, **service.travel_view(trip, datetime.now(UTC))}
 
 
@@ -374,7 +379,7 @@ def redeem(item: str, db: Database, user: Writer, wear: bool = False) -> dict[st
 
 
 @router.post("/equip/{item}")
-def equip(item: str, db: Database, user: Writer, wear: bool = True) -> dict[str, bool]:
+def equip(item: DatabaseText, db: Database, user: Writer, wear: bool = True) -> dict[str, bool]:
     owned = db.get(Possession, (user.account_id, item))
     if not owned or item not in catalog.SHOP:
         raise HTTPException(404, "还没有获得这件物品")
@@ -424,7 +429,7 @@ def moods(
 @router.post("/moods")
 def add_mood(body: Mood, db: Database, user: Private, offset: Offset = 480) -> dict[str, bool]:
     uid = user.account_id
-    service.lock_account(db, uid)
+    lock_user(db, uid)
     pet = service.companion(db, uid)
     if body.journal_key is not None and body.journal_key != pet.journal_key:
         raise HTTPException(403, "个人空间已更换，请重新验证身份")
@@ -434,7 +439,7 @@ def add_mood(body: Mood, db: Database, user: Private, offset: Offset = 480) -> d
         receipt = db.get(MoodSubmission, (uid, body.submission_id))
         if receipt is not None:
             existing = db.get(MoodEntry, receipt.entry_id)
-            if existing is None:
+            if existing is None or existing.user_id != uid:
                 raise HTTPException(410, "这条心情已删除")
             if (existing.mood, existing.note) != (body.mood, body.note):
                 raise HTTPException(409, "此前的心情已经保存，请重新查看手记")
@@ -452,9 +457,9 @@ def add_mood(body: Mood, db: Database, user: Private, offset: Offset = 480) -> d
 @router.delete("/moods")
 @router.delete("/moods/{entry_id}")
 def erase_moods(
-    db: Database, user: Private, entry_id: int | None = None, key: JournalKey = None
+    db: Database, user: Private, entry_id: DatabaseId | None = None, key: JournalKey = None
 ) -> dict[str, bool]:
-    service.lock_account(db, user.account_id)
+    lock_user(db, user.account_id)
     if key is not None:
         pet = db.get(Companion, user.account_id)
         if pet is None or pet.journal_key != key:
@@ -470,7 +475,7 @@ def erase_moods(
 
 @router.delete("")
 def erase_space(db: Database, user: Private, companion_id: CompanionId = None) -> dict[str, bool]:
-    service.lock_account(db, user.account_id)
+    lock_user(db, user.account_id)
     check_companion(db, user.account_id, companion_id)
     service.erase_space_rows(db, user.account_id)
     db.commit()

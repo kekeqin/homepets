@@ -6,6 +6,31 @@ import 'package:pickstarpet/widgets/pickstarpet_dialog.dart';
 import 'package:pickstarpet/widgets/pickstarpet_select_field.dart';
 
 void main() {
+  testWidgets('按钮反馈期间按返回只关闭最上面的弹窗', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    showDialog<void>(
+      context: tester.element(find.byType(Scaffold)),
+      builder: (_) => const Dialog(child: Text('家庭成员')),
+    );
+    await tester.pumpAndSettle();
+    showDialog<void>(
+      context: tester.element(find.text('家庭成员')),
+      builder: (context) => Dialog(
+        child: PickStarPetButton(
+          label: '取消',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('取消'));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('取消'), findsNothing);
+    expect(find.text('家庭成员'), findsOneWidget);
+  });
+
   testWidgets('select field changes value and dialog returns selected result', (
     tester,
   ) async {

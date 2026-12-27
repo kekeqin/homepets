@@ -28,7 +28,6 @@ const String _homeFamilyPhotoFrameAsset =
 const String _homePaywallAsset = 'images/ui/home/home_paywall.webp';
 const String _homeShopAsset = 'images/ui/home/home_shop.webp';
 const String _homeSetupAsset = 'images/ui/19.webp';
-const Size _homeSceneBackgroundSize = Size(840, 1871);
 const String _homeSceneMobileLayoutProfile = 'mobile';
 const String _homeSceneTabletLayoutProfile = 'tablet';
 const String _homeLayoutTaskSticker = 'taskSticker';
@@ -527,34 +526,6 @@ _PetAmbientMotionProfile _petAmbientMotionProfileForDepth(
   );
 }
 
-enum _PetMotionActionKind {
-  catSitBlinkTail,
-  catSitLook,
-  catSleepEarTwitch,
-  catSleepDrowse,
-  dogSitTailWag,
-  dogSitHeadTilt,
-  dogSleepDreamTwitch,
-  dogSleepKick,
-  hamsterStandLook,
-  hamsterStandTuck,
-  hamsterSitNibble,
-  hamsterSleepEarTwitch,
-  rabbitLyingEarsFlick,
-  rabbitLyingNoseTwitch,
-  rabbitSitEarSway,
-  rabbitSleepDrowse,
-  turtleLyingHeadOut,
-  turtleLyingPawShift,
-  turtleSitLift,
-  turtleSleepSink,
-  tapCat,
-  tapDog,
-  tapHamster,
-  tapRabbit,
-  tapTurtle,
-}
-
 class _PetMotionSpec {
   const _PetMotionSpec({
     required this.breathAmplitude,
@@ -563,8 +534,6 @@ class _PetMotionSpec {
     required this.floatSpeed,
     required this.idleDelayMin,
     required this.idleDelayMax,
-    required this.idleActionKinds,
-    required this.tapActionKind,
   });
 
   final double breathAmplitude;
@@ -573,8 +542,6 @@ class _PetMotionSpec {
   final double floatSpeed;
   final double idleDelayMin;
   final double idleDelayMax;
-  final List<_PetMotionActionKind> idleActionKinds;
-  final _PetMotionActionKind tapActionKind;
 }
 
 const double _homePetFramePlaybackPauseMinFactor = 1.25;
@@ -590,263 +557,214 @@ class _PetFramePlaybackTiming {
   final double pauseMax;
 }
 
-class _PetMotionTransform {
-  const _PetMotionTransform({
-    this.offsetX = 0,
-    this.offsetY = 0,
-    this.rotation = 0,
-    this.scaleX = 1,
-    this.scaleY = 1,
-  });
+// A reaction owns its paragraph layouts. Keep fading the original text and
+// shadow colors, but reuse the paragraph while only its position changes.
+class _ReactionLabel {
+  _ReactionLabel(this.text, this.color, {this.shadows = false});
 
-  final double offsetX;
-  final double offsetY;
-  final double rotation;
-  final double scaleX;
-  final double scaleY;
+  final String text;
+  final Color color;
+  final bool shadows;
+  final _painter = TextPainter(maxLines: 1, textDirection: TextDirection.ltr);
+  double? _fontSize;
+  double? _opacity;
+
+  TextPainter layout(double fontSize, double opacity, double maxWidth) {
+    if (_opacity != opacity || _fontSize != fontSize) {
+      _opacity = opacity;
+      _fontSize = fontSize;
+      _painter.text = TextSpan(
+        text: text,
+        style: TextStyle(
+          color: color.withValues(alpha: opacity),
+          fontSize: fontSize,
+          fontWeight: FontWeight.w900,
+          height: 1,
+          shadows: shadows
+              ? [
+                  Shadow(
+                    color: const Color(
+                      0xFFFFF8E8,
+                    ).withValues(alpha: opacity * 0.90),
+                    blurRadius: 5,
+                  ),
+                  Shadow(
+                    color: const Color(
+                      0xFF4B2C14,
+                    ).withValues(alpha: opacity * 0.22),
+                    blurRadius: 2,
+                    offset: Offset(0, fontSize * 0.08),
+                  ),
+                ]
+              : null,
+        ),
+      );
+    }
+    return _painter..layout(maxWidth: maxWidth);
+  }
+
+  void dispose() => _painter.dispose();
 }
 
-class _ActivePetMotionAction {
-  const _ActivePetMotionAction({
-    required this.kind,
-    required this.duration,
-    required this.isTapFeedback,
-  });
-
-  final _PetMotionActionKind kind;
-  final double duration;
-  final bool isTapFeedback;
-}
-
-class _PetSpeechBubble {
-  const _PetSpeechBubble({
-    required this.message,
-    required this.duration,
-    this.emphasized = false,
-  });
-
-  final String message;
-  final double duration;
-  final bool emphasized;
-}
-
-class _PetCompletionReward {
-  const _PetCompletionReward({
-    required this.points,
+class _PetCompletionReaction {
+  _PetCompletionReaction({
+    required String message,
+    required int points,
     required this.leveledUp,
-    required this.level,
-    required this.duration,
-  });
+    required int? level,
+  }) : bubble = _ReactionLabel(message, const Color(0xFF4D3623)),
+       pointsLabel = _ReactionLabel(
+         leveledUp && level != null ? '+$points  Lv.$level' : '+$points',
+         Color(leveledUp ? 0xFFFF8E2E : 0xFF6B8F2A),
+         shadows: true,
+       );
 
-  final int points;
   final bool leveledUp;
-  final int? level;
-  final double duration;
+  final _ReactionLabel bubble;
+  final _ReactionLabel pointsLabel;
+  double elapsed = 0;
+  double get bubbleDuration => leveledUp ? 4.80 : 4.20;
+  double get rewardDuration => leveledUp ? 4.60 : 4.00;
+
+  void dispose() {
+    bubble.dispose();
+    pointsLabel.dispose();
+  }
 }
 
-_PetMotionSpec _petMotionSpecForAssetPath(String assetPath) {
-  return switch (assetPath) {
-    'images/pets/grow/cat/growing/lying.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0068,
-      breathSpeed: 0.74,
-      floatAmplitude: 0.10,
-      floatSpeed: 0.58,
-      idleDelayMin: 5.2,
-      idleDelayMax: 8.2,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.catSleepEarTwitch,
-        _PetMotionActionKind.catSleepDrowse,
-      ],
-      tapActionKind: _PetMotionActionKind.tapCat,
-    ),
-    'images/pets/grow/cat/growing/sitting.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0092,
-      breathSpeed: 0.98,
-      floatAmplitude: 0.26,
-      floatSpeed: 0.82,
-      idleDelayMin: 3.8,
-      idleDelayMax: 6.4,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.catSitBlinkTail,
-        _PetMotionActionKind.catSitLook,
-      ],
-      tapActionKind: _PetMotionActionKind.tapCat,
-    ),
-    'images/pets/grow/cat/growing/sleeping.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0070,
-      breathSpeed: 0.72,
-      floatAmplitude: 0.08,
-      floatSpeed: 0.56,
-      idleDelayMin: 5.8,
-      idleDelayMax: 8.8,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.catSleepEarTwitch,
-        _PetMotionActionKind.catSleepDrowse,
-      ],
-      tapActionKind: _PetMotionActionKind.tapCat,
-    ),
-    'images/pets/grow/dog/growing/lying.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0066,
-      breathSpeed: 0.72,
-      floatAmplitude: 0.08,
-      floatSpeed: 0.56,
-      idleDelayMin: 5.4,
-      idleDelayMax: 8.6,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.dogSleepDreamTwitch,
-        _PetMotionActionKind.dogSleepKick,
-      ],
-      tapActionKind: _PetMotionActionKind.tapDog,
-    ),
-    'images/pets/grow/dog/growing/sitting.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0080,
-      breathSpeed: 0.90,
-      floatAmplitude: 0.18,
-      floatSpeed: 0.76,
-      idleDelayMin: 3.6,
-      idleDelayMax: 6.0,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.dogSitTailWag,
-        _PetMotionActionKind.dogSitHeadTilt,
-      ],
-      tapActionKind: _PetMotionActionKind.tapDog,
-    ),
-    'images/pets/grow/dog/growing/sleeping.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0064,
-      breathSpeed: 0.70,
-      floatAmplitude: 0.05,
-      floatSpeed: 0.54,
-      idleDelayMin: 6.0,
-      idleDelayMax: 9.2,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.dogSleepDreamTwitch,
-        _PetMotionActionKind.dogSleepKick,
-      ],
-      tapActionKind: _PetMotionActionKind.tapDog,
-    ),
-    'images/pets/grow/hamster/growing/standing.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0088,
-      breathSpeed: 1.12,
-      floatAmplitude: 0.22,
-      floatSpeed: 0.88,
-      idleDelayMin: 2.6,
-      idleDelayMax: 4.6,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.hamsterStandLook,
-        _PetMotionActionKind.hamsterStandTuck,
-      ],
-      tapActionKind: _PetMotionActionKind.tapHamster,
-    ),
-    'images/pets/grow/hamster/growing/sitting.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0072,
-      breathSpeed: 1.00,
-      floatAmplitude: 0.14,
-      floatSpeed: 0.70,
-      idleDelayMin: 3.4,
-      idleDelayMax: 5.8,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.hamsterSitNibble,
-      ],
-      tapActionKind: _PetMotionActionKind.tapHamster,
-    ),
-    'images/pets/grow/hamster/growing/sleeping.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0042,
-      breathSpeed: 0.64,
-      floatAmplitude: 0,
-      floatSpeed: 0.48,
-      idleDelayMin: 7.2,
-      idleDelayMax: 10.2,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.hamsterSleepEarTwitch,
-      ],
-      tapActionKind: _PetMotionActionKind.tapHamster,
-    ),
-    'images/pets/grow/rabbit/growing/lying.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0074,
-      breathSpeed: 0.84,
-      floatAmplitude: 0.10,
-      floatSpeed: 0.62,
-      idleDelayMin: 3.0,
-      idleDelayMax: 5.2,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.rabbitLyingEarsFlick,
-        _PetMotionActionKind.rabbitLyingNoseTwitch,
-      ],
-      tapActionKind: _PetMotionActionKind.tapRabbit,
-    ),
-    'images/pets/grow/rabbit/growing/sitting.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0082,
-      breathSpeed: 0.90,
-      floatAmplitude: 0.18,
-      floatSpeed: 0.70,
-      idleDelayMin: 3.8,
-      idleDelayMax: 6.2,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.rabbitSitEarSway,
-      ],
-      tapActionKind: _PetMotionActionKind.tapRabbit,
-    ),
-    'images/pets/grow/rabbit/growing/sleeping.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0054,
-      breathSpeed: 0.66,
-      floatAmplitude: 0.04,
-      floatSpeed: 0.46,
-      idleDelayMin: 6.6,
-      idleDelayMax: 10.6,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.rabbitSleepDrowse,
-      ],
-      tapActionKind: _PetMotionActionKind.tapRabbit,
-    ),
-    'images/pets/grow/turtle/growing/crawling.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0048,
-      breathSpeed: 0.58,
-      floatAmplitude: 0.03,
-      floatSpeed: 0.42,
-      idleDelayMin: 5.8,
-      idleDelayMax: 8.8,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.turtleLyingHeadOut,
-        _PetMotionActionKind.turtleLyingPawShift,
-      ],
-      tapActionKind: _PetMotionActionKind.tapTurtle,
-    ),
-    'images/pets/grow/turtle/growing/sitting.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0054,
-      breathSpeed: 0.62,
-      floatAmplitude: 0.04,
-      floatSpeed: 0.48,
-      idleDelayMin: 5.0,
-      idleDelayMax: 7.8,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.turtleSitLift,
-      ],
-      tapActionKind: _PetMotionActionKind.tapTurtle,
-    ),
-    'images/pets/grow/turtle/growing/sleeping.webp' => const _PetMotionSpec(
-      breathAmplitude: 0.0036,
-      breathSpeed: 0.48,
-      floatAmplitude: 0.02,
-      floatSpeed: 0.38,
-      idleDelayMin: 8.6,
-      idleDelayMax: 12.0,
-      idleActionKinds: <_PetMotionActionKind>[
-        _PetMotionActionKind.turtleSleepSink,
-      ],
-      tapActionKind: _PetMotionActionKind.tapTurtle,
-    ),
-    _ => const _PetMotionSpec(
+const _growingPetMotion = <String, _PetMotionSpec>{
+  'images/pets/grow/cat/growing/lying.webp': _PetMotionSpec(
+    breathAmplitude: 0.0068,
+    breathSpeed: 0.74,
+    floatAmplitude: 0.10,
+    floatSpeed: 0.58,
+    idleDelayMin: 5.2,
+    idleDelayMax: 8.2,
+  ),
+  'images/pets/grow/cat/growing/sitting.webp': _PetMotionSpec(
+    breathAmplitude: 0.0092,
+    breathSpeed: 0.98,
+    floatAmplitude: 0.26,
+    floatSpeed: 0.82,
+    idleDelayMin: 3.8,
+    idleDelayMax: 6.4,
+  ),
+  'images/pets/grow/cat/growing/sleeping.webp': _PetMotionSpec(
+    breathAmplitude: 0.0070,
+    breathSpeed: 0.72,
+    floatAmplitude: 0.08,
+    floatSpeed: 0.56,
+    idleDelayMin: 5.8,
+    idleDelayMax: 8.8,
+  ),
+  'images/pets/grow/dog/growing/lying.webp': _PetMotionSpec(
+    breathAmplitude: 0.0066,
+    breathSpeed: 0.72,
+    floatAmplitude: 0.08,
+    floatSpeed: 0.56,
+    idleDelayMin: 5.4,
+    idleDelayMax: 8.6,
+  ),
+  'images/pets/grow/dog/growing/sitting.webp': _PetMotionSpec(
+    breathAmplitude: 0.0080,
+    breathSpeed: 0.90,
+    floatAmplitude: 0.18,
+    floatSpeed: 0.76,
+    idleDelayMin: 3.6,
+    idleDelayMax: 6.0,
+  ),
+  'images/pets/grow/dog/growing/sleeping.webp': _PetMotionSpec(
+    breathAmplitude: 0.0064,
+    breathSpeed: 0.70,
+    floatAmplitude: 0.05,
+    floatSpeed: 0.54,
+    idleDelayMin: 6.0,
+    idleDelayMax: 9.2,
+  ),
+  'images/pets/grow/hamster/growing/standing.webp': _PetMotionSpec(
+    breathAmplitude: 0.0088,
+    breathSpeed: 1.12,
+    floatAmplitude: 0.22,
+    floatSpeed: 0.88,
+    idleDelayMin: 2.6,
+    idleDelayMax: 4.6,
+  ),
+  'images/pets/grow/hamster/growing/sitting.webp': _PetMotionSpec(
+    breathAmplitude: 0.0072,
+    breathSpeed: 1.00,
+    floatAmplitude: 0.14,
+    floatSpeed: 0.70,
+    idleDelayMin: 3.4,
+    idleDelayMax: 5.8,
+  ),
+  'images/pets/grow/hamster/growing/sleeping.webp': _PetMotionSpec(
+    breathAmplitude: 0.0042,
+    breathSpeed: 0.64,
+    floatAmplitude: 0,
+    floatSpeed: 0.48,
+    idleDelayMin: 7.2,
+    idleDelayMax: 10.2,
+  ),
+  'images/pets/grow/rabbit/growing/lying.webp': _PetMotionSpec(
+    breathAmplitude: 0.0074,
+    breathSpeed: 0.84,
+    floatAmplitude: 0.10,
+    floatSpeed: 0.62,
+    idleDelayMin: 3.0,
+    idleDelayMax: 5.2,
+  ),
+  'images/pets/grow/rabbit/growing/sitting.webp': _PetMotionSpec(
+    breathAmplitude: 0.0082,
+    breathSpeed: 0.90,
+    floatAmplitude: 0.18,
+    floatSpeed: 0.70,
+    idleDelayMin: 3.8,
+    idleDelayMax: 6.2,
+  ),
+  'images/pets/grow/rabbit/growing/sleeping.webp': _PetMotionSpec(
+    breathAmplitude: 0.0054,
+    breathSpeed: 0.66,
+    floatAmplitude: 0.04,
+    floatSpeed: 0.46,
+    idleDelayMin: 6.6,
+    idleDelayMax: 10.6,
+  ),
+  'images/pets/grow/turtle/growing/crawling.webp': _PetMotionSpec(
+    breathAmplitude: 0.0048,
+    breathSpeed: 0.58,
+    floatAmplitude: 0.03,
+    floatSpeed: 0.42,
+    idleDelayMin: 5.8,
+    idleDelayMax: 8.8,
+  ),
+  'images/pets/grow/turtle/growing/sitting.webp': _PetMotionSpec(
+    breathAmplitude: 0.0054,
+    breathSpeed: 0.62,
+    floatAmplitude: 0.04,
+    floatSpeed: 0.48,
+    idleDelayMin: 5.0,
+    idleDelayMax: 7.8,
+  ),
+  'images/pets/grow/turtle/growing/sleeping.webp': _PetMotionSpec(
+    breathAmplitude: 0.0036,
+    breathSpeed: 0.48,
+    floatAmplitude: 0.02,
+    floatSpeed: 0.38,
+    idleDelayMin: 8.6,
+    idleDelayMax: 12.0,
+  ),
+};
+
+_PetMotionSpec _petMotionSpecForAssetPath(String assetPath) =>
+    _growingPetMotion[assetPath] ??
+    const _PetMotionSpec(
       breathAmplitude: 0.0052,
       breathSpeed: 0.86,
       floatAmplitude: 0.22,
       floatSpeed: 0.60,
       idleDelayMin: 4.8,
       idleDelayMax: 7.2,
-      idleActionKinds: <_PetMotionActionKind>[],
-      tapActionKind: _PetMotionActionKind.tapRabbit,
-    ),
-  };
-}
+    );
 
 _PetFramePlaybackTiming _petFramePlaybackTimingForAssetPath(String assetPath) {
   final motionSpec = _petMotionSpecForAssetPath(assetPath);
@@ -873,250 +791,6 @@ double _holdPulse(
   }
   final normalized = (progress - begin) / (end - begin);
   return math.sin(normalized * math.pi);
-}
-
-double _holdLevel(
-  double progress, {
-  required double begin,
-  required double holdBegin,
-  required double holdEnd,
-  required double end,
-}) {
-  if (progress <= begin || progress >= end) {
-    return 0;
-  }
-  if (progress < holdBegin) {
-    return Curves.easeOut.transform((progress - begin) / (holdBegin - begin));
-  }
-  if (progress <= holdEnd) {
-    return 1;
-  }
-  return 1 - Curves.easeInOut.transform((progress - holdEnd) / (end - holdEnd));
-}
-
-_PetMotionTransform _petMotionTransformForAction({
-  required _PetMotionActionKind kind,
-  required double progress,
-  required double unit,
-  required double amplitudeScale,
-}) {
-  final clamped = progress.clamp(0, 1).toDouble();
-  final pulse = math.sin(clamped * math.pi);
-
-  switch (kind) {
-    case _PetMotionActionKind.catSitBlinkTail:
-      final sway =
-          math.sin(clamped * math.pi * 2.2) * 0.020 * pulse * amplitudeScale;
-      final blink = _holdPulse(clamped, begin: 0.46, end: 0.68);
-      return _PetMotionTransform(
-        rotation: sway,
-        scaleX: 1 + (0.014 * blink * amplitudeScale),
-        scaleY: 1 - (0.030 * blink * amplitudeScale),
-        offsetY: -(unit * 0.18 * blink * amplitudeScale),
-      );
-    case _PetMotionActionKind.catSitLook:
-      final look = _holdLevel(
-        clamped,
-        begin: 0.08,
-        holdBegin: 0.28,
-        holdEnd: 0.62,
-        end: 0.92,
-      );
-      return _PetMotionTransform(
-        offsetY: -(unit * 0.95 * look * amplitudeScale),
-        scaleY: 1 + (0.014 * look * amplitudeScale),
-        rotation: 0.006 * look * amplitudeScale,
-      );
-    case _PetMotionActionKind.catSleepEarTwitch:
-      final twitchA = _holdPulse(clamped, begin: 0.12, end: 0.28);
-      final twitchB = _holdPulse(clamped, begin: 0.34, end: 0.48);
-      return _PetMotionTransform(
-        rotation: ((0.028 * twitchA) - (0.020 * twitchB)) * amplitudeScale,
-        offsetX: unit * 0.10 * (twitchA - twitchB) * amplitudeScale,
-      );
-    case _PetMotionActionKind.catSleepDrowse:
-      final drowse = _holdPulse(clamped, begin: 0.16, end: 0.86);
-      return _PetMotionTransform(
-        scaleX: 1 + (0.018 * drowse * amplitudeScale),
-        scaleY: 1 - (0.030 * drowse * amplitudeScale),
-        offsetY: unit * 0.24 * drowse * amplitudeScale,
-      );
-    case _PetMotionActionKind.dogSitTailWag:
-      final wag = math.sin(clamped * math.pi * 4) * pulse * amplitudeScale;
-      return _PetMotionTransform(
-        rotation: wag * 0.030,
-        offsetY: -(unit * 0.24 * pulse * amplitudeScale),
-      );
-    case _PetMotionActionKind.dogSitHeadTilt:
-      final tilt = _holdLevel(
-        clamped,
-        begin: 0.10,
-        holdBegin: 0.26,
-        holdEnd: 0.66,
-        end: 0.94,
-      );
-      return _PetMotionTransform(
-        rotation: -0.080 * tilt * amplitudeScale,
-        offsetY: -(unit * 0.50 * tilt * amplitudeScale),
-        offsetX: unit * 0.18 * tilt * amplitudeScale,
-      );
-    case _PetMotionActionKind.dogSleepDreamTwitch:
-      final twitchA = _holdPulse(clamped, begin: 0.10, end: 0.26);
-      final twitchB = _holdPulse(clamped, begin: 0.34, end: 0.48);
-      return _PetMotionTransform(
-        offsetX: unit * 0.32 * (twitchA - twitchB) * amplitudeScale,
-        rotation: ((0.010 * twitchA) - (0.008 * twitchB)) * amplitudeScale,
-      );
-    case _PetMotionActionKind.dogSleepKick:
-      final twitchA = _holdPulse(clamped, begin: 0.14, end: 0.26);
-      final twitchB = _holdPulse(clamped, begin: 0.32, end: 0.44);
-      return _PetMotionTransform(
-        offsetY: -(unit * 0.26 * (twitchA + (0.7 * twitchB)) * amplitudeScale),
-        rotation: ((0.012 * twitchA) + (0.008 * twitchB)) * amplitudeScale,
-      );
-    case _PetMotionActionKind.hamsterStandLook:
-      final look = math.sin(clamped * math.pi * 2) * pulse * amplitudeScale;
-      return _PetMotionTransform(
-        offsetX: unit * 0.34 * look,
-        rotation: look * 0.060,
-      );
-    case _PetMotionActionKind.hamsterStandTuck:
-      final tuck = _holdPulse(clamped, begin: 0.10, end: 0.88);
-      return _PetMotionTransform(
-        scaleX: 1 - (0.018 * tuck * amplitudeScale),
-        scaleY: 1 + (0.022 * tuck * amplitudeScale),
-        offsetY: -(unit * 0.42 * tuck * amplitudeScale),
-      );
-    case _PetMotionActionKind.hamsterSitNibble:
-      final nibble = math.sin(clamped * math.pi * 3) * pulse * amplitudeScale;
-      return _PetMotionTransform(
-        offsetY: -(unit * 0.28 * nibble.abs()),
-        scaleX: 1 + (0.016 * nibble),
-        rotation: nibble * 0.020,
-      );
-    case _PetMotionActionKind.hamsterSleepEarTwitch:
-      final twitch = _holdPulse(clamped, begin: 0.18, end: 0.40);
-      return _PetMotionTransform(
-        rotation: 0.020 * twitch * amplitudeScale,
-        offsetY: -(unit * 0.08 * twitch * amplitudeScale),
-      );
-    case _PetMotionActionKind.rabbitLyingEarsFlick:
-      final flick = math.sin(clamped * math.pi * 2.6) * pulse * amplitudeScale;
-      return _PetMotionTransform(
-        rotation: flick * 0.026,
-        offsetY: -(unit * 0.14 * pulse * amplitudeScale),
-      );
-    case _PetMotionActionKind.rabbitLyingNoseTwitch:
-      final twitch = math.sin(clamped * math.pi * 5.2) * pulse * amplitudeScale;
-      return _PetMotionTransform(
-        scaleX: 1 + (0.010 * twitch),
-        scaleY: 1 - (0.010 * twitch.abs()),
-      );
-    case _PetMotionActionKind.rabbitSitEarSway:
-      final sway = math.sin(clamped * math.pi * 2) * pulse * amplitudeScale;
-      return _PetMotionTransform(
-        rotation: sway * 0.028,
-        offsetY: -(unit * 0.34 * pulse * amplitudeScale),
-      );
-    case _PetMotionActionKind.rabbitSleepDrowse:
-      final drowse = _holdPulse(clamped, begin: 0.18, end: 0.86);
-      return _PetMotionTransform(
-        rotation: 0.010 * drowse * amplitudeScale,
-        scaleY: 1 - (0.018 * drowse * amplitudeScale),
-      );
-    case _PetMotionActionKind.turtleLyingHeadOut:
-      final extend = _holdLevel(
-        clamped,
-        begin: 0.10,
-        holdBegin: 0.28,
-        holdEnd: 0.58,
-        end: 0.94,
-      );
-      return _PetMotionTransform(
-        offsetX: unit * 0.42 * extend * amplitudeScale,
-        offsetY: -(unit * 0.12 * extend * amplitudeScale),
-      );
-    case _PetMotionActionKind.turtleLyingPawShift:
-      final shift = _holdPulse(clamped, begin: 0.20, end: 0.82);
-      return _PetMotionTransform(
-        offsetX: unit * 0.22 * shift * amplitudeScale,
-        offsetY: unit * 0.10 * shift * amplitudeScale,
-        rotation: 0.010 * shift * amplitudeScale,
-      );
-    case _PetMotionActionKind.turtleSitLift:
-      final lift = _holdLevel(
-        clamped,
-        begin: 0.14,
-        holdBegin: 0.32,
-        holdEnd: 0.62,
-        end: 0.92,
-      );
-      return _PetMotionTransform(
-        offsetY: -(unit * 0.66 * lift * amplitudeScale),
-        scaleY: 1 + (0.010 * lift * amplitudeScale),
-      );
-    case _PetMotionActionKind.turtleSleepSink:
-      final sink = _holdPulse(clamped, begin: 0.18, end: 0.92);
-      return _PetMotionTransform(
-        offsetY: unit * 0.18 * sink * amplitudeScale,
-        scaleY: 1 - (0.010 * sink * amplitudeScale),
-      );
-    case _PetMotionActionKind.tapCat:
-      final ears = _holdPulse(clamped, begin: 0.00, end: 0.28);
-      final tail =
-          math.sin((clamped - 0.28).clamp(0, 1) * math.pi * 3.2) *
-          _holdPulse(clamped, begin: 0.28, end: 0.88) *
-          amplitudeScale;
-      return _PetMotionTransform(
-        offsetY: -(unit * 0.44 * ears * amplitudeScale),
-        scaleY: 1 + (0.020 * ears * amplitudeScale),
-        rotation: tail * 0.026,
-      );
-    case _PetMotionActionKind.tapDog:
-      final head = _holdPulse(clamped, begin: 0.00, end: 0.30);
-      final wag =
-          math.sin((clamped - 0.26).clamp(0, 1) * math.pi * 4.2) *
-          _holdPulse(clamped, begin: 0.26, end: 0.90) *
-          amplitudeScale;
-      return _PetMotionTransform(
-        offsetY: -(unit * 0.58 * head * amplitudeScale),
-        rotation: wag * 0.032,
-      );
-    case _PetMotionActionKind.tapHamster:
-      final peek = _holdPulse(clamped, begin: 0.00, end: 0.64);
-      return _PetMotionTransform(
-        offsetY: -(unit * 0.42 * peek * amplitudeScale),
-        scaleX: 1 + (0.020 * peek * amplitudeScale),
-        scaleY: 1 + (0.020 * peek * amplitudeScale),
-      );
-    case _PetMotionActionKind.tapRabbit:
-      final ears = _holdPulse(clamped, begin: 0.00, end: 0.34);
-      final lift = _holdLevel(
-        clamped,
-        begin: 0.18,
-        holdBegin: 0.34,
-        holdEnd: 0.58,
-        end: 0.92,
-      );
-      return _PetMotionTransform(
-        offsetY: -(unit * (0.26 * ears + 0.52 * lift) * amplitudeScale),
-        scaleY: 1 + (0.018 * ears * amplitudeScale),
-      );
-    case _PetMotionActionKind.tapTurtle:
-      final retract = _holdPulse(clamped, begin: 0.00, end: 0.24);
-      final extend = _holdLevel(
-        clamped,
-        begin: 0.24,
-        holdBegin: 0.46,
-        holdEnd: 0.62,
-        end: 0.96,
-      );
-      return _PetMotionTransform(
-        offsetX:
-            ((-unit * 0.34 * retract) + (unit * 0.42 * extend)) *
-            amplitudeScale,
-      );
-  }
 }
 
 class _PetFrameAnimationSpec {
@@ -1401,7 +1075,7 @@ class HomeScenePetSeed {
   final int level;
 }
 
-bool _homeScenePetSeedsEqual(
+bool _samePetArtwork(
   List<HomeScenePetSeed> left,
   List<HomeScenePetSeed> right,
 ) {
@@ -1414,7 +1088,8 @@ bool _homeScenePetSeedsEqual(
     final rightSeed = right[index];
     if (leftSeed.petId != rightSeed.petId ||
         leftSeed.petType != rightSeed.petType ||
-        leftSeed.level != rightSeed.level) {
+        petGrowthStageForLevel(leftSeed.level) !=
+            petGrowthStageForLevel(rightSeed.level)) {
       return false;
     }
   }
@@ -1476,18 +1151,22 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
       <_AnimatedSceneComponent>[];
   _SceneSpriteComponent? _taskNoteComponent;
   _SceneSpriteComponent? _familyPhotoComponent;
+  _PetSpriteComponent? _primaryPet;
+  _SceneProfile? _visibleProfile;
   _TaskPanelOverlay? _taskPanelOverlay;
   HomeGuideStep? _homeGuideStep;
   bool _homeGuidePetFrozen = false;
   bool _homeGuidePetsHidden = false;
   final List<_TaskPanelEntry> _taskEntries = <_TaskPanelEntry>[];
-  final List<HomeScenePetSeed> _petEntries = <HomeScenePetSeed>[];
+  List<HomeScenePetSeed> _petEntries = const [];
   final Map<int, _AssignedPetPlacement> _petPlacements =
       <int, _AssignedPetPlacement>{};
   final Map<int, int> _petPoseIndices = <int, int>{};
   final math.Random _petPlacementRandom = math.Random();
   final math.Random _petPoseRandom = math.Random();
   Vector2? _lastUiLayoutSize;
+  Vector2? _requestedLayoutSize;
+  bool _retryPetImages = false;
   int _uiRebuildGeneration = 0;
 
   bool _ready = false;
@@ -1497,7 +1176,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   bool _backgrounded = false;
   bool _awaitingGuideAnchors = false;
   bool _openTaskPanelWhenReady = false;
-  static const int maxTaskCount = _TaskPanelOverlay._maxTaskCount;
+  static const int maxTaskCount = 12;
 
   int get taskCount => _taskEntries.length;
 
@@ -1576,7 +1255,6 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     if (!loaded || !_ready) {
       return;
     }
-    await _preloadSceneUiAssets();
     await _rebuildUiFromProfile();
   }
 
@@ -1589,367 +1267,125 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     VoidCallback? onOpenPaywall,
     VoidCallback? onOpenSettings,
   }) {
-    return switch (device) {
-      HomeSceneDevice.mobile => _mobileProfile(
-        layout: layout,
-        onTaskTap: onTaskTap,
-        onOpenFamily: onOpenFamily,
-        onOpenShop: onOpenShop,
-        onOpenPaywall: onOpenPaywall,
-        onOpenSettings: onOpenSettings,
-      ),
-      HomeSceneDevice.tablet => _tabletProfile(
-        layout: layout,
-        onTaskTap: onTaskTap,
-        onOpenFamily: onOpenFamily,
-        onOpenShop: onOpenShop,
-        onOpenPaywall: onOpenPaywall,
-        onOpenSettings: onOpenSettings,
-      ),
-    };
-  }
+    final tablet = device == HomeSceneDevice.tablet;
+    final profile = tablet
+        ? _homeSceneTabletLayoutProfile
+        : _homeSceneMobileLayoutProfile;
 
-  static _SceneProfile _mobileProfile({
-    HomeSceneLayout? layout,
-    required VoidCallback onTaskTap,
-    VoidCallback? onOpenFamily,
-    VoidCallback? onOpenShop,
-    VoidCallback? onOpenPaywall,
-    VoidCallback? onOpenSettings,
-  }) {
+    _SceneSpriteSpec furniture(
+      String id,
+      _RectFactor fallback, {
+      _SceneSpriteClipPath? clip,
+      int priority = _homeSeatBackfillRenderPriority,
+    }) {
+      final region = _homeLayoutRegionRect(layout, id, fallback);
+      return _SceneSpriteSpec(
+        rect: region,
+        assetPath: _homeSceneBackgroundAsset,
+        behavior: _SceneSpriteBehavior.staticOverlay,
+        ambientPhase: 0,
+        cropRect: region,
+        clipPath: clip,
+        renderPriority: priority,
+        entryDelay: 0.12,
+        entryOffset: 0,
+      );
+    }
+
     return _SceneProfile(
-      backgroundAsset: _homeSceneBackgroundAsset,
-      backgroundFit: _SceneBackgroundFit.cover,
       backgroundFillColor: const Color(0xFFF4E3CF),
-      specs: <_UiSpec>[
+      specs: [
         _SceneSpriteSpec(
           rect: _homeLayoutSpriteRect(
             layout,
-            _homeSceneMobileLayoutProfile,
+            profile,
             _homeLayoutTaskSticker,
             const _RectFactor(0.205, 0.132, 0.181, 0.090),
           ),
-          referenceSpace: _UiReferenceSpace.background,
           assetPath: _homeTaskStickerAsset,
           behavior: _SceneSpriteBehavior.taskNote,
-          ambientPhase: 0.2,
-          entryDelay: 0.22,
-          entryOffset: 70,
+          ambientPhase: tablet ? 0.3 : 0.2,
+          entryDelay: tablet ? 0.18 : 0.22,
+          entryOffset: tablet ? 46 : 70,
           onTap: onTaskTap,
         ),
         _SceneSpriteSpec(
           rect: _homeLayoutSpriteRect(
             layout,
-            _homeSceneMobileLayoutProfile,
+            profile,
             _homeLayoutFamilyPhoto,
             const _RectFactor(0.820, 0.332, 0.124, 0.065),
           ),
-          referenceSpace: _UiReferenceSpace.background,
           assetPath: _homeFamilyPhotoFrameAsset,
           behavior: _SceneSpriteBehavior.familyPhoto,
-          ambientPhase: 1.6,
-          entryDelay: 0.30,
-          entryOffset: 70,
+          ambientPhase: tablet ? 1.8 : 1.6,
+          entryDelay: tablet ? 0.24 : 0.30,
+          entryOffset: tablet ? 46 : 70,
           onTap: onOpenFamily,
         ),
         _SceneSpriteSpec(
           rect: _homeLayoutSpriteRect(
             layout,
-            _homeSceneMobileLayoutProfile,
+            profile,
             _homeLayoutPaywall,
             const _RectFactor(0.498, 0.122, 0.138, 0.089),
           ),
-          referenceSpace: _UiReferenceSpace.background,
           assetPath: _homePaywallAsset,
           behavior: _SceneSpriteBehavior.wallBadge,
-          ambientPhase: 1.1,
-          entryDelay: 0.34,
-          entryOffset: 70,
+          ambientPhase: tablet ? 1.2 : 1.1,
+          entryDelay: tablet ? 0.27 : 0.34,
+          entryOffset: tablet ? 46 : 70,
           onTap: onOpenPaywall,
         ),
         _SceneSpriteSpec(
           rect: _homeLayoutSpriteRect(
             layout,
-            _homeSceneMobileLayoutProfile,
+            profile,
             _homeLayoutShop,
             const _RectFactor(0.734, 0.118, 0.162, 0.104),
           ),
-          referenceSpace: _UiReferenceSpace.background,
           assetPath: _homeShopAsset,
           behavior: _SceneSpriteBehavior.shopBasket,
-          ambientPhase: 2.4,
-          entryDelay: 0.38,
-          entryOffset: 70,
+          ambientPhase: tablet ? 2.2 : 2.4,
+          entryDelay: tablet ? 0.30 : 0.38,
+          entryOffset: tablet ? 46 : 70,
           onTap: onOpenShop,
         ),
         _SceneSpriteSpec(
           // Settings gear rests flat on the bookshelf top board.
           rect: _homeLayoutSpriteRect(
             layout,
-            _homeSceneMobileLayoutProfile,
+            profile,
             _homeLayoutSettings,
             _homeSettingsGearRect,
           ),
-          referenceSpace: _UiReferenceSpace.background,
           assetPath: _homeSetupAsset,
           behavior: _SceneSpriteBehavior.staticOverlay,
           ambientPhase: 0,
           renderPriority: _homeSceneUiRenderPriority,
-          entryDelay: 0.32,
-          entryOffset: 70,
+          entryDelay: tablet ? 0.26 : 0.32,
+          entryOffset: tablet ? 46 : 70,
           onTap: onOpenSettings,
         ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutSofaFrontOccluder,
-            _sofaFrontOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutSofaFrontOccluder,
-            _sofaFrontOccluderRect,
-          ),
-          clipPath: _sofaFrontOccluderClip,
-          renderPriority: _homeSeatBackfillRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
+        furniture(
+          _homeLayoutSofaFrontOccluder,
+          _sofaFrontOccluderRect,
+          clip: _sofaFrontOccluderClip,
         ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairNearArmOccluder,
-            _rightArmchairNearArmOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairNearArmOccluder,
-            _rightArmchairNearArmOccluderRect,
-          ),
-          clipPath: _rightArmchairNearArmOccluderClip,
-          renderPriority: _homeSeatBackfillRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
+        furniture(
+          _homeLayoutRightArmchairNearArmOccluder,
+          _rightArmchairNearArmOccluderRect,
+          clip: _rightArmchairNearArmOccluderClip,
         ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairFrontOccluder,
-            _rightArmchairFrontOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairFrontOccluder,
-            _rightArmchairFrontOccluderRect,
-          ),
-          renderPriority: _homeSeatBackfillRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
+        furniture(
+          _homeLayoutRightArmchairFrontOccluder,
+          _rightArmchairFrontOccluderRect,
         ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairSideOccluder,
-            _rightArmchairSideOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairSideOccluder,
-            _rightArmchairSideOccluderRect,
-          ),
-          clipPath: _rightArmchairSideOccluderClip,
-          renderPriority: _homeSeatOccluderRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
-        ),
-      ],
-    );
-  }
-
-  static _SceneProfile _tabletProfile({
-    HomeSceneLayout? layout,
-    required VoidCallback onTaskTap,
-    VoidCallback? onOpenFamily,
-    VoidCallback? onOpenShop,
-    VoidCallback? onOpenPaywall,
-    VoidCallback? onOpenSettings,
-  }) {
-    return _SceneProfile(
-      backgroundAsset: _homeSceneBackgroundAsset,
-      backgroundFit: _SceneBackgroundFit.cover,
-      backgroundFillColor: const Color(0xFFF4E3CF),
-      specs: <_UiSpec>[
-        _SceneSpriteSpec(
-          rect: _homeLayoutSpriteRect(
-            layout,
-            _homeSceneTabletLayoutProfile,
-            _homeLayoutTaskSticker,
-            const _RectFactor(0.205, 0.132, 0.181, 0.090),
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeTaskStickerAsset,
-          behavior: _SceneSpriteBehavior.taskNote,
-          ambientPhase: 0.3,
-          entryDelay: 0.18,
-          entryOffset: 46,
-          onTap: onTaskTap,
-        ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutSpriteRect(
-            layout,
-            _homeSceneTabletLayoutProfile,
-            _homeLayoutFamilyPhoto,
-            const _RectFactor(0.820, 0.332, 0.124, 0.065),
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeFamilyPhotoFrameAsset,
-          behavior: _SceneSpriteBehavior.familyPhoto,
-          ambientPhase: 1.8,
-          entryDelay: 0.24,
-          entryOffset: 46,
-          onTap: onOpenFamily,
-        ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutSpriteRect(
-            layout,
-            _homeSceneTabletLayoutProfile,
-            _homeLayoutPaywall,
-            const _RectFactor(0.498, 0.122, 0.138, 0.089),
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homePaywallAsset,
-          behavior: _SceneSpriteBehavior.wallBadge,
-          ambientPhase: 1.2,
-          entryDelay: 0.27,
-          entryOffset: 46,
-          onTap: onOpenPaywall,
-        ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutSpriteRect(
-            layout,
-            _homeSceneTabletLayoutProfile,
-            _homeLayoutShop,
-            const _RectFactor(0.734, 0.118, 0.162, 0.104),
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeShopAsset,
-          behavior: _SceneSpriteBehavior.shopBasket,
-          ambientPhase: 2.2,
-          entryDelay: 0.30,
-          entryOffset: 46,
-          onTap: onOpenShop,
-        ),
-        _SceneSpriteSpec(
-          // Settings gear rests flat on the bookshelf top board.
-          rect: _homeLayoutSpriteRect(
-            layout,
-            _homeSceneTabletLayoutProfile,
-            _homeLayoutSettings,
-            _homeSettingsGearRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSetupAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          renderPriority: _homeSceneUiRenderPriority,
-          entryDelay: 0.26,
-          entryOffset: 46,
-          onTap: onOpenSettings,
-        ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutSofaFrontOccluder,
-            _sofaFrontOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutSofaFrontOccluder,
-            _sofaFrontOccluderRect,
-          ),
-          clipPath: _sofaFrontOccluderClip,
-          renderPriority: _homeSeatBackfillRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
-        ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairNearArmOccluder,
-            _rightArmchairNearArmOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairNearArmOccluder,
-            _rightArmchairNearArmOccluderRect,
-          ),
-          clipPath: _rightArmchairNearArmOccluderClip,
-          renderPriority: _homeSeatBackfillRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
-        ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairFrontOccluder,
-            _rightArmchairFrontOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairFrontOccluder,
-            _rightArmchairFrontOccluderRect,
-          ),
-          renderPriority: _homeSeatBackfillRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
-        ),
-        _SceneSpriteSpec(
-          rect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairSideOccluder,
-            _rightArmchairSideOccluderRect,
-          ),
-          referenceSpace: _UiReferenceSpace.background,
-          assetPath: _homeSceneBackgroundAsset,
-          behavior: _SceneSpriteBehavior.staticOverlay,
-          ambientPhase: 0,
-          cropRect: _homeLayoutRegionRect(
-            layout,
-            _homeLayoutRightArmchairSideOccluder,
-            _rightArmchairSideOccluderRect,
-          ),
-          clipPath: _rightArmchairSideOccluderClip,
-          renderPriority: _homeSeatOccluderRenderPriority,
-          entryDelay: 0.12,
-          entryOffset: 0,
+        furniture(
+          _homeLayoutRightArmchairSideOccluder,
+          _rightArmchairSideOccluderRect,
+          clip: _rightArmchairSideOccluderClip,
+          priority: _homeSeatOccluderRenderPriority,
         ),
       ],
     );
@@ -1959,23 +1395,19 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     List<HomeScenePetSeed> pets, {
     bool forceRebuild = false,
   }) {
-    final nextPetEntries = pets
-        .where((item) => item.petId > 0)
-        .toList(growable: false);
-    if (_homeScenePetSeedsEqual(_petEntries, nextPetEntries)) {
-      if (forceRebuild && _ready) {
-        unawaited(_rebuildUiFromProfile());
-      }
-      return;
+    final seen = <int>{};
+    final next = [
+      for (final pet in pets)
+        if (pet.petId > 0 && seen.add(pet.petId)) pet,
+    ];
+    final sameArtwork = _samePetArtwork(_petEntries, next);
+    _petEntries = next;
+    if (!sameArtwork) {
+      _syncPetPlacements();
+      _syncPetPoseIndices();
     }
-
-    _petEntries
-      ..clear()
-      ..addAll(nextPetEntries);
-    _syncPetPlacements();
-    _syncPetPoseIndices();
-    if (_ready) {
-      unawaited(_rebuildUiFromProfile());
+    if (_ready && (!sameArtwork || forceRebuild || _retryPetImages)) {
+      unawaited(_rebuildUiFromProfile(forceRebuild: forceRebuild));
     }
   }
 
@@ -2056,16 +1488,13 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
 
   Rect? _debugHomeSpriteRect(Size sceneSize, _SceneSpriteBehavior behavior) {
     final backgroundSize = Vector2(sceneSize.width, sceneSize.height);
-    final backgroundRect = _homeSceneBackgroundLayoutRect(
-      sourceSize: _homeSceneBackgroundSize,
-      sceneSize: backgroundSize,
-      fit: _profile.backgroundFit,
-    );
-    for (final spec in _profile.specs.whereType<_SceneSpriteSpec>()) {
+    final art = _RoomArt.forSize(backgroundSize);
+    final backgroundRect = art.roomBounds(backgroundSize);
+    for (final spec in _profile.specs) {
       if (spec.behavior != behavior) {
         continue;
       }
-      return spec.resolveRect(backgroundSize, backgroundRect);
+      return spec.rect.resolveInRect(backgroundRect);
     }
     return null;
   }
@@ -2201,15 +1630,8 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     required HomeSceneDevice device,
     required Size sceneSize,
   }) {
-    final profile = switch (device) {
-      HomeSceneDevice.mobile => _mobileProfile(onTaskTap: () {}),
-      HomeSceneDevice.tablet => _tabletProfile(onTaskTap: () {}),
-    };
-    return _homeSceneBackgroundLayoutRect(
-      sourceSize: _homeSceneBackgroundSize,
-      sceneSize: Vector2(sceneSize.width, sceneSize.height),
-      fit: profile.backgroundFit,
-    );
+    final size = Vector2(sceneSize.width, sceneSize.height);
+    return _RoomArt.forSize(size).bounds(size);
   }
 
   static int get debugSeatOccluderRenderPriority =>
@@ -2240,11 +1662,8 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     required HomeSceneDevice device,
     required _RectFactor cropRect,
   }) {
-    final profile = switch (device) {
-      HomeSceneDevice.mobile => _mobileProfile(onTaskTap: () {}),
-      HomeSceneDevice.tablet => _tabletProfile(onTaskTap: () {}),
-    };
-    final spec = profile.specs.whereType<_SceneSpriteSpec>().singleWhere(
+    final profile = _profileFor(device, onTaskTap: () {});
+    final spec = profile.specs.singleWhere(
       (spec) => identical(spec.cropRect, cropRect),
     );
     return spec.renderPriority;
@@ -2322,7 +1741,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   }
 
   static bool debugHasIdleMotionActionsForAsset(String assetPath) {
-    return _petMotionSpecForAssetPath(assetPath).idleActionKinds.isNotEmpty;
+    return _growingPetMotion.containsKey(assetPath);
   }
 
   static List<double> debugAnimationPlaybackPauseRangeForAsset(
@@ -2526,46 +1945,70 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     );
   }
 
-  List<_PetSpriteSpec> _buildPetSpecs() {
-    if (_petEntries.isEmpty || _homeGuidePetsHidden) {
-      return const <_PetSpriteSpec>[];
-    }
+  List<_PetSpriteComponent> _buildPets(
+    Rect backgroundRect,
+    Map<int, _PetSpriteComponent> currentPets,
+  ) {
+    if (_petEntries.isEmpty || _homeGuidePetsHidden) return const [];
 
     _syncPetPlacements();
     final layout = _petLayoutProfile();
-
-    return List<_PetSpriteSpec>.generate(_petEntries.length, (index) {
+    return List.generate(_petEntries.length, (index) {
       final pet = _petEntries[index];
       final petType = _normalizedPetType(pet.petType, index: index);
       final placement = _petPlacements[pet.petId]!;
       final candidate = _petCandidatePoints[placement.candidateIndex];
-      final poseVariants = _buildPetPoseVariants(
-        petType: petType,
-        level: pet.level,
-        petId: pet.petId,
-        placement: placement,
-        layout: layout,
+      final assets = _homePoseAssetPathsForPlacement(
+        petType,
+        pet.level,
+        pet.petId,
+        placement,
       );
-      final initialPoseIndex = _initialHomePetPoseIndex(
+      final poseIndex = _initialHomePetPoseIndex(
         petType,
         pet.petId,
-        poseVariants.length,
+        assets.length,
       );
-      final detailAvatarAssetPath = petDetailAvatarAssetPathForHomeAssetPath(
-        poseVariants[initialPoseIndex].assetPath,
+      final asset = assets[poseIndex];
+      final crop = _petCropRectForAsset(asset);
+      final animation = _homePetAnimationForAsset(asset);
+      final rect = _petRectForPlacement(
+        placement,
+        layout,
+        assetPath: asset,
+        petScale: 1,
+        cropRect: crop,
       );
-
-      return _PetSpriteSpec(
+      // A cover-scaled background may extend below the visible floor.
+      final placed = rect.resolveInRect(backgroundRect);
+      final floor = _sceneSize.y * (1 - _homePetSceneInsetFactor);
+      final bounds = placed.translate(0, math.min(0, floor - placed.bottom));
+      final current = currentPets[pet.petId];
+      if (current != null &&
+          current.activePoseAssetPath == asset &&
+          current._activePose.rect == bounds &&
+          current.renderPriority == candidate.renderPriority &&
+          current.contactShadow == candidate.contactShadow) {
+        return current;
+      }
+      return _PetSpriteComponent(
         petId: pet.petId,
-        rect: poseVariants[initialPoseIndex].rect,
-        referenceSpace: _UiReferenceSpace.background,
-        poseVariants: poseVariants,
-        initialPoseIndex: initialPoseIndex,
+        pose: _ResolvedPetPoseVariant(
+          rect: bounds,
+          assetPath: asset,
+          cropRect: crop,
+          animationFrameAssetPaths: animation?.frameAssetPaths ?? const [],
+          animationFrameDurations: animation?.frameDurations ?? const [],
+        ),
+        poseVariantCount: assets.length,
         contactShadow: candidate.contactShadow,
         renderPriority: candidate.renderPriority,
         entryDelay: _petEntryDelayFor(index),
         entryOffset: _petEntryOffsetFor(device),
-        onTap: () => onOpenPetDetail?.call(pet.petId, detailAvatarAssetPath),
+        onTap: () => onOpenPetDetail?.call(
+          pet.petId,
+          petDetailAvatarAssetPathForHomeAssetPath(asset),
+        ),
       );
     });
   }
@@ -3082,7 +2525,9 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
       _background.updateSceneSize(_sceneSize);
       _homeGuideScrim.updateSceneSize(_sceneSize);
       _taskPanelOverlay?.updateSceneSize(_sceneSize);
-      if (_needsUiRebuild()) {
+      // Compare with the last request as well as the visible layout. A rapid
+      // A -> B -> A resize must cancel B even when A is still on screen.
+      if (_sizeChangedFrom(_requestedLayoutSize)) {
         unawaited(_rebuildUiFromProfile());
       }
     }
@@ -3099,17 +2544,19 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
       onRemoved: () => _taskPanelOverlay = null,
       onTaskItemLongPress: onTaskItemLongPress,
       onAddTaskTap: onTaskAddTap,
-      taskEntries: List<_TaskPanelEntry>.from(_taskEntries),
+      taskEntries: _taskEntries,
     );
     _taskPanelOverlay = overlay;
     world.add(overlay);
   }
 
   void openTaskPanel() {
+    if (_exitTriggered) return;
     if (!_ready) {
       _openTaskPanelWhenReady = true;
       return;
     }
+    _openTaskPanelWhenReady = false;
     if (onTaskTap != null) {
       onTaskTap!.call();
       return;
@@ -3119,69 +2566,49 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
 
   void replaceTaskEntries(List<HomeSceneTaskSeed> tasks) {
     _taskEntries.clear();
-
-    var index = 0;
     for (final task in tasks) {
-      if (_taskEntries.length >= _TaskPanelOverlay._maxTaskCount) {
-        break;
-      }
-
-      final normalized = task.title.trim();
-      if (normalized.isEmpty) {
-        continue;
-      }
-
-      _taskEntries.add(
-        _TaskPanelEntry(
-          label: normalized,
-          highlighted: index.isEven,
-          points: task.points > 0 ? task.points : 10,
-        ),
-      );
-      index += 1;
+      if (taskCount >= maxTaskCount) break;
+      final label = task.title.trim();
+      if (label.isEmpty) continue;
+      _appendTask(label, task.points);
     }
+    _taskPanelOverlay?.entriesChanged(animated: false);
+  }
 
-    _taskPanelOverlay?.replaceEntries(List<_TaskPanelEntry>.from(_taskEntries));
+  void _appendTask(String label, int points) {
+    _taskEntries.add(
+      _TaskPanelEntry(
+        label: label,
+        highlighted: taskCount.isEven,
+        points: points > 0 ? points : 10,
+      ),
+    );
+  }
+
+  int _taskIndex(String label) {
+    final normalized = label.trim();
+    return _taskEntries.indexWhere((entry) => entry.label == normalized);
   }
 
   void removeTaskItem(String taskLabel) {
-    final normalized = taskLabel.trim();
-    final index = _taskEntries.indexWhere((item) => item.label == normalized);
-    if (index < 0) {
-      return;
-    }
+    final index = _taskIndex(taskLabel);
+    if (index < 0) return;
     _taskEntries.removeAt(index);
-    _taskPanelOverlay?.removeTaskItem(normalized);
+    _taskPanelOverlay?.entriesChanged(animated: true);
   }
 
   int? taskPointsOf(String taskLabel) {
-    final normalized = taskLabel.trim();
-    final index = _taskEntries.indexWhere((item) => item.label == normalized);
-    if (index < 0) {
-      return null;
-    }
-    return _taskEntries[index].points;
+    final index = _taskIndex(taskLabel);
+    return index < 0 ? null : _taskEntries[index].points;
   }
 
   bool addTaskItem(String taskLabel, {int points = 10}) {
-    final normalized = taskLabel.trim();
-    if (normalized.isEmpty ||
-        _taskEntries.length >= _TaskPanelOverlay._maxTaskCount) {
+    final label = taskLabel.trim();
+    if (label.isEmpty || taskCount >= maxTaskCount || _taskIndex(label) >= 0) {
       return false;
     }
-    if (_taskEntries.any((item) => item.label == normalized)) {
-      return false;
-    }
-
-    final safePoints = points > 0 ? points : 10;
-    final index = _taskEntries.length;
-    final entry = _TaskPanelEntry(
-      label: normalized,
-      highlighted: index.isEven,
-      points: safePoints,
-    );
-    _taskEntries.add(entry);
-    _taskPanelOverlay?.addTaskItemFromEntry(entry);
+    _appendTask(label, points);
+    _taskPanelOverlay?.entriesChanged(animated: true);
     return true;
   }
 
@@ -3190,39 +2617,17 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     required String newTaskLabel,
     int? points,
   }) {
-    final oldNormalized = oldTaskLabel.trim();
-    final normalized = newTaskLabel.trim();
-    if (oldNormalized.isEmpty || normalized.isEmpty) {
-      return false;
-    }
-
-    final index = _taskEntries.indexWhere(
-      (item) => item.label == oldNormalized,
+    final label = newTaskLabel.trim();
+    final index = _taskIndex(oldTaskLabel);
+    if (index < 0 || label.isEmpty) return false;
+    final current = _taskEntries[index];
+    if (label != current.label && _taskIndex(label) >= 0) return false;
+    _taskEntries[index] = _TaskPanelEntry(
+      label: label,
+      highlighted: current.highlighted,
+      points: points != null && points > 0 ? points : current.points,
     );
-    if (index < 0) {
-      return false;
-    }
-
-    final hasDuplicate = _taskEntries.any(
-      (item) => item.label == normalized && item.label != oldNormalized,
-    );
-    if (hasDuplicate) {
-      return false;
-    }
-
-    final currentPoints = _taskEntries[index].points;
-    final safePoints = points == null
-        ? currentPoints
-        : (points > 0 ? points : currentPoints);
-
-    _taskEntries[index] = _taskEntries[index].copyWith(
-      label: normalized,
-      points: safePoints,
-    );
-    _taskPanelOverlay?.updateTaskItem(
-      oldTaskLabel: oldNormalized,
-      newTaskLabel: normalized,
-    );
+    _taskPanelOverlay?.entriesChanged(animated: false);
     return true;
   }
 
@@ -3286,14 +2691,13 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     await _loadHomeSceneLayout(bypassCache: false);
     if (_exitTriggered) return;
 
-    final backgroundSprite = Sprite(
-      await _loadSceneImage(_profile.backgroundAsset),
-    );
+    final art = _RoomArt.forSize(_sceneSize);
+    final backgroundSprite = Sprite(await _loadSceneImage(art.asset));
     if (_exitTriggered) return;
     _background = _SceneBackgroundComponent(
       sprite: backgroundSprite,
       sceneSize: _sceneSize,
-      fit: _profile.backgroundFit,
+      art: art,
     );
     await world.add(_background);
     _homeGuideScrim = _HomeGuideScrimComponent(sceneSize: _sceneSize);
@@ -3304,14 +2708,10 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   }
 
   Future<void> _finishInitialSceneUiLoad() async {
-    try {
-      await _preloadSceneUiAssets();
-    } catch (error, stackTrace) {
-      debugPrint('HomeSceneGame failed to preload scene UI assets: $error');
-      debugPrint('$stackTrace');
-    }
-
-    if (!_exitTriggered && _sceneSize.x > 0 && _sceneSize.y > 0) {
+    if (!_exitTriggered &&
+        _requestedLayoutSize == null &&
+        _sceneSize.x > 0 &&
+        _sceneSize.y > 0) {
       await _rebuildUiFromProfile();
     }
 
@@ -3319,17 +2719,8 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
       return;
     }
     if (_openTaskPanelWhenReady) {
-      _openTaskPanelWhenReady = false;
-      _showTaskPanel();
+      openTaskPanel();
     }
-  }
-
-  Future<void> _preloadSceneUiAssets() async {
-    final paths = _profile.specs
-        .whereType<_SceneSpriteSpec>()
-        .map((spec) => spec.assetPath)
-        .toSet();
-    await Future.wait(paths.map(_loadSceneImage));
   }
 
   Future<ui.Image> _loadSceneImage(String assetPath) async {
@@ -3394,8 +2785,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     }
   }
 
-  bool _needsUiRebuild() {
-    final lastSize = _lastUiLayoutSize;
+  bool _sizeChangedFrom(Vector2? lastSize) {
     if (lastSize == null) {
       return true;
     }
@@ -3403,76 +2793,118 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
         (lastSize.y - _sceneSize.y).abs() > 0.5;
   }
 
-  Future<void> _rebuildUiFromProfile() async {
-    if (_exitTriggered) {
-      return;
+  Future<void> _rebuildUiFromProfile({bool forceRebuild = false}) async {
+    if (_exitTriggered) return;
+
+    final generation = ++_uiRebuildGeneration;
+    final profile = _profile;
+    final layoutSize = _sceneSize.clone();
+    _requestedLayoutSize = layoutSize;
+    final reuseScene =
+        !forceRebuild &&
+        identical(_visibleProfile, profile) &&
+        !_sizeChangedFrom(_lastUiLayoutSize);
+    final previous = _animatedComponents.toSet();
+    final next = <_AnimatedSceneComponent>[];
+
+    void discardNewComponents() {
+      for (final component in next) {
+        if (!previous.contains(component)) component.removeFromParent();
+      }
     }
 
-    final rebuildGeneration = ++_uiRebuildGeneration;
-    final previousComponents = List<_AnimatedSceneComponent>.from(
-      _animatedComponents,
-    );
-    final nextComponents = <_AnimatedSceneComponent>[];
-    _SceneSpriteComponent? nextTaskNoteComponent;
-    _SceneSpriteComponent? nextFamilyPhotoComponent;
     try {
-      final sceneSpecs = <_UiSpec>[..._profile.specs, ..._buildPetSpecs()];
-      final backgroundRect = _background.layoutRect;
-
-      for (final spec in sceneSpecs) {
-        final component = spec.build(
-          sceneSize: _sceneSize,
-          backgroundRect: backgroundRect,
+      final art = _RoomArt.forSize(layoutSize);
+      final replacement = art == _background.art
+          ? null
+          : Sprite(await _loadSceneImage(art.asset));
+      if (_exitTriggered || generation != _uiRebuildGeneration) return;
+      final background = art.roomBounds(layoutSize);
+      final currentPets = <int, _PetSpriteComponent>{};
+      if (reuseScene) {
+        for (final component in previous) {
+          if (component is _PetSpriteComponent) {
+            currentPets[component.petId] = component;
+          } else {
+            next.add(component);
+          }
+        }
+      } else {
+        next.addAll(profile.specs.map((spec) => spec.build(background, art)));
+      }
+      next.addAll(_buildPets(background, currentPets));
+      // Flame can mount the first button while a later pet is still loading.
+      // Keep the whole incoming layout out of the hit-test tree until ready.
+      final incoming = next.where((c) => !previous.contains(c)).toList();
+      await Future.wait(incoming.map((c) => (c..game = this).prepare()));
+      if (_exitTriggered || generation != _uiRebuildGeneration) return;
+      await world.addAll(incoming);
+      if (!_exitTriggered &&
+          generation == _uiRebuildGeneration &&
+          !reuseScene) {
+        _background.updateSceneSize(
+          layoutSize,
+          art: art,
+          replacement: replacement,
         );
-        if (component is _SceneSpriteComponent &&
-            component.behavior == _SceneSpriteBehavior.taskNote) {
-          nextTaskNoteComponent = component;
-        }
-        if (component is _SceneSpriteComponent &&
-            component.behavior == _SceneSpriteBehavior.familyPhoto) {
-          nextFamilyPhotoComponent = component;
-        }
-        nextComponents.add(component);
       }
     } catch (error, stackTrace) {
-      debugPrint('HomeSceneGame failed to rebuild scene components: $error');
+      discardNewComponents();
+      if (generation == _uiRebuildGeneration) {
+        _requestedLayoutSize = _lastUiLayoutSize;
+      }
+      debugPrint('HomeSceneGame failed to build scene components: $error');
       debugPrint('$stackTrace');
       return;
     }
 
-    try {
-      await Future.wait(nextComponents.map(_addAnimated));
-    } catch (error, stackTrace) {
-      for (final component in nextComponents) {
-        component.removeFromParent();
-      }
-      debugPrint('HomeSceneGame failed to load scene components: $error');
-      debugPrint('$stackTrace');
+    if (_exitTriggered || generation != _uiRebuildGeneration) {
+      discardNewComponents();
       return;
     }
 
-    for (final component in nextComponents.whereType<_SceneSpriteComponent>()) {
-      if (component.isCoreHomeEntry) {
-        component.makeEntryVisibleImmediately();
+    _retryPetImages = false;
+    next.removeWhere((component) {
+      if (component is! _PetSpriteComponent ||
+          component._staticSprite != null) {
+        return false;
       }
-    }
-
-    if (_exitTriggered || rebuildGeneration != _uiRebuildGeneration) {
-      for (final component in nextComponents) {
-        component.removeFromParent();
-      }
-      return;
-    }
-
-    for (final component in previousComponents) {
+      _retryPetImages = true;
       component.removeFromParent();
+      return true;
+    });
+    previous.removeAll(next);
+    for (final outgoing in previous) {
+      outgoing.removeFromParent();
     }
     _animatedComponents
       ..clear()
-      ..addAll(nextComponents);
-    _taskNoteComponent = nextTaskNoteComponent;
-    _familyPhotoComponent = nextFamilyPhotoComponent;
-    _lastUiLayoutSize = _sceneSize.clone();
+      ..addAll(next);
+    if (!reuseScene) {
+      _visibleProfile = profile;
+      _lastUiLayoutSize = layoutSize;
+      _taskNoteComponent = null;
+      _familyPhotoComponent = null;
+      for (final sprite in next.whereType<_SceneSpriteComponent>()) {
+        if (sprite.isCoreHomeEntry) sprite.makeEntryVisibleImmediately();
+        if (sprite.behavior == _SceneSpriteBehavior.taskNote) {
+          _taskNoteComponent = sprite;
+        }
+        if (sprite.behavior == _SceneSpriteBehavior.familyPhoto) {
+          _familyPhotoComponent = sprite;
+        }
+      }
+    }
+    // The guide follows the largest resting pose, independent of tap scaling.
+    _primaryPet = null;
+    var largestArea = -1.0;
+    for (final pet in next.whereType<_PetSpriteComponent>()) {
+      final area = pet.size.x * pet.size.y;
+      if (area > largestArea) {
+        largestArea = area;
+        _primaryPet = pet;
+      }
+    }
     _syncHomeGuideSceneLayers();
     _awaitingGuideAnchors = true;
     onGuideAnchorLayoutChanged?.call();
@@ -3496,8 +2928,11 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     return familyPhoto.guideSceneRect;
   }
 
+  // An absent anchor during loading or the entrance animation is temporary.
+  bool get allPetImagesFailed => _retryPetImages && _primaryPet == null;
+
   Rect? primaryPetRect() {
-    final pet = _primaryPetComponent();
+    final pet = _primaryPet;
     if (pet == null || !pet.isGuideAnchorReady) {
       return null;
     }
@@ -3530,7 +2965,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
 
   bool isHomeGuidePetPulseTarget(int petId) {
     return _homeGuideStep == HomeGuideStep.petArea &&
-        _primaryPetComponent()?.petId == petId;
+        _primaryPet?.petId == petId;
   }
 
   void _syncHomeGuideSceneLayers() {
@@ -3542,7 +2977,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     final guideActive = step != null && step != HomeGuideStep.done;
     _homeGuideScrim.active = guideActive;
     final targetPetId = step == HomeGuideStep.petArea
-        ? _primaryPetComponent()?.petId
+        ? _primaryPet?.petId
         : null;
 
     for (final component in _animatedComponents) {
@@ -3564,22 +2999,21 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   }
 
   int? primaryPetId() {
-    return _primaryPetComponent()?.petId;
+    return _primaryPet?.petId;
   }
 
   String? primaryPetDetailAvatarAssetPath() {
-    final petId = primaryPetId();
-    if (petId == null) {
-      return null;
-    }
-    return debugPetDetailAvatarAssetPaths()[petId];
+    final pet = _primaryPet;
+    return pet == null
+        ? null
+        : petDetailAvatarAssetPathForHomeAssetPath(pet.activePoseAssetPath);
   }
 
   String? guideTargetAssetPath(HomeGuideStep step) {
     return switch (step) {
       HomeGuideStep.taskSticker => _taskNoteComponent?.assetPath,
       HomeGuideStep.familyFrame => _familyPhotoComponent?.assetPath,
-      HomeGuideStep.petArea => _primaryPetComponent()?.activePoseAssetPath,
+      HomeGuideStep.petArea => _primaryPet?.activePoseAssetPath,
       HomeGuideStep.done => null,
     };
   }
@@ -3588,45 +3022,18 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     return switch (step) {
       HomeGuideStep.taskSticker => _taskNoteComponent?.assetCropRect,
       HomeGuideStep.familyFrame => _familyPhotoComponent?.assetCropRect,
-      HomeGuideStep.petArea => _primaryPetComponent()?.activePoseCropRect,
+      HomeGuideStep.petArea => _primaryPet?.activePoseCropRect,
       HomeGuideStep.done => null,
     };
-  }
-
-  _PetSpriteComponent? _primaryPetComponent() {
-    final petComponents = _animatedComponents.whereType<_PetSpriteComponent>();
-    if (petComponents.isEmpty) {
-      return null;
-    }
-
-    final component = petComponents.reduce((left, right) {
-      final leftArea = left.sceneRect.width * left.sceneRect.height;
-      final rightArea = right.sceneRect.width * right.sceneRect.height;
-      return rightArea > leftArea ? right : left;
-    });
-    return component;
-  }
-
-  Future<void> _addAnimated(_AnimatedSceneComponent component) async {
-    await world.add(component);
   }
 }
 
 class _SceneProfile {
-  const _SceneProfile({
-    required this.backgroundAsset,
-    required this.backgroundFit,
-    required this.backgroundFillColor,
-    required this.specs,
-  });
+  const _SceneProfile({required this.backgroundFillColor, required this.specs});
 
-  final String backgroundAsset;
-  final _SceneBackgroundFit backgroundFit;
   final Color backgroundFillColor;
-  final List<_UiSpec> specs;
+  final List<_SceneSpriteSpec> specs;
 }
-
-enum _SceneBackgroundFit { cover, contain }
 
 class _RectFactor {
   const _RectFactor(this.left, this.top, this.width, this.height);
@@ -3985,76 +3392,100 @@ Size _resolveHomePetRenderSize({
   return Size(destination.width * petScale, destination.height * petScale);
 }
 
-enum _UiReferenceSpace { viewport, background }
-
-Rect _homeSceneBackgroundLayoutRect({
-  required Size sourceSize,
-  required Vector2 sceneSize,
-  required _SceneBackgroundFit fit,
-}) {
-  final scaleFactor = switch (fit) {
-    _SceneBackgroundFit.cover => math.max(
-      sceneSize.x / sourceSize.width,
-      sceneSize.y / sourceSize.height,
-    ),
-    _SceneBackgroundFit.contain => math.min(
-      sceneSize.x / sourceSize.width,
-      sceneSize.y / sourceSize.height,
-    ),
-  };
-  final width = sourceSize.width * scaleFactor;
-  final height = sourceSize.height * scaleFactor;
-  return Rect.fromCenter(
-    center: Offset(sceneSize.x * 0.5, sceneSize.y * 0.5),
-    width: width,
-    height: height,
+// The two wider paintings extend the same room on both sides. Keep the
+// original coordinate system for buttons, pets and foreground furniture.
+enum _RoomArt {
+  phone(_homeSceneBackgroundAsset, 840 / 1871, _RectFactor(0, 0, 1, 1)),
+  portrait(
+    'scenes/home_wide_tall.webp',
+    1888 / 2176,
+    _RectFactor(489 / 1888, 2 / 2176, 977 / 1888, 2173 / 2176),
+  ),
+  landscape(
+    'scenes/home_wide.webp',
+    2816 / 1408,
+    _RectFactor(1145 / 2816, -15 / 1408, 643 / 2816, 1427 / 1408),
   );
-}
 
-Rect _resolveUiRectForReferenceSpace({
-  required _RectFactor rect,
-  required Vector2 sceneSize,
-  required Rect backgroundRect,
-  required _UiReferenceSpace referenceSpace,
-}) {
-  final referenceRect = switch (referenceSpace) {
-    _UiReferenceSpace.viewport => Rect.fromLTWH(0, 0, sceneSize.x, sceneSize.y),
-    _UiReferenceSpace.background => backgroundRect,
-  };
-  return rect.resolveInRect(referenceRect);
-}
+  const _RoomArt(this.asset, this.aspectRatio, this.room);
+  final String asset;
+  final double aspectRatio;
+  final _RectFactor room;
 
-abstract class _UiSpec {
-  const _UiSpec({
-    required this.rect,
-    required this.entryDelay,
-    required this.entryOffset,
-    this.referenceSpace = _UiReferenceSpace.viewport,
-  });
+  static _RoomArt forSize(Vector2 size) {
+    final ratio = size.x / size.y;
+    if (ratio <= 0.47) return phone;
+    if (ratio <= portrait.aspectRatio) return portrait;
+    return landscape;
+  }
 
-  final _RectFactor rect;
-  final double entryDelay;
-  final double entryOffset;
-  final _UiReferenceSpace referenceSpace;
+  Rect bounds(Vector2 size) {
+    // The outer paintings run out of margin on split screens and very wide
+    // phones. Extend only their plain edges instead of cropping the room.
+    if (size.x > size.y * landscape.aspectRatio ||
+        size.x < size.y * phone.aspectRatio) {
+      return Rect.fromLTWH(0, 0, size.x, size.y);
+    }
+    final width = math.max(size.x, size.y * aspectRatio);
+    final height = width / aspectRatio;
+    final left = (size.x / 2 - width * (room.left + room.width / 2)).clamp(
+      size.x - width,
+      0.0,
+    );
+    return Rect.fromLTWH(left, (size.y - height) / 2, width, height);
+  }
 
-  Rect resolveRect(Vector2 sceneSize, Rect backgroundRect) {
-    return _resolveUiRectForReferenceSpace(
-      rect: rect,
-      sceneSize: sceneSize,
-      backgroundRect: backgroundRect,
-      referenceSpace: referenceSpace,
+  Rect _painting(Rect frame) {
+    final width = math.min(frame.width, frame.height * aspectRatio);
+    return Rect.fromCenter(
+      center: frame.center,
+      width: width,
+      height: width / aspectRatio,
     );
   }
 
-  _AnimatedSceneComponent build({
-    required Vector2 sceneSize,
-    required Rect backgroundRect,
-  });
+  Rect roomBounds(Vector2 size) => room.resolveInRect(_painting(bounds(size)));
+
+  // Prepare the three strips only on resize. All furniture stays in the
+  // middle strip at its original aspect ratio, aligned with the tap targets.
+  List<(Rect, Rect)> strips(Size source, Size target) {
+    final frame = Offset.zero & target;
+    final painting = _painting(frame);
+    final horizontal = painting.left > 0.01;
+    if (!horizontal && painting.top <= 0.01) return const [];
+    final margin = horizontal ? 0.25 : 0.10;
+
+    List<Rect> split(Size size, Rect content) {
+      final length = horizontal ? size.width : size.height;
+      final edge = horizontal
+          ? content.left + content.width * margin
+          : content.top + content.height * margin;
+      Rect part(double from, double to) => horizontal
+          ? Rect.fromLTRB(from, 0, to, size.height)
+          : Rect.fromLTRB(0, from, size.width, to);
+      return [
+        part(0, edge),
+        part(edge, length - edge),
+        part(length - edge, length),
+      ];
+    }
+
+    final input = split(source, Offset.zero & source);
+    final output = split(target, painting);
+    return List.generate(3, (i) => (input[i], output[i]), growable: false);
+  }
+
+  _RectFactor crop(_RectFactor region) => _RectFactor(
+    room.left + region.left * room.width,
+    room.top + region.top * room.height,
+    region.width * room.width,
+    region.height * room.height,
+  );
 }
 
-class _SceneSpriteSpec extends _UiSpec {
+class _SceneSpriteSpec {
   const _SceneSpriteSpec({
-    required super.rect,
+    required this.rect,
     required this.assetPath,
     required this.behavior,
     required this.ambientPhase,
@@ -4062,11 +3493,13 @@ class _SceneSpriteSpec extends _UiSpec {
     this.clipPath,
     this.renderPriority = _homeSceneUiRenderPriority,
     this.onTap,
-    super.referenceSpace,
-    required super.entryDelay,
-    required super.entryOffset,
+    required this.entryDelay,
+    required this.entryOffset,
   });
 
+  final _RectFactor rect;
+  final double entryDelay;
+  final double entryOffset;
   final String assetPath;
   final _SceneSpriteBehavior behavior;
   final double ambientPhase;
@@ -4075,18 +3508,14 @@ class _SceneSpriteSpec extends _UiSpec {
   final int renderPriority;
   final VoidCallback? onTap;
 
-  @override
-  _AnimatedSceneComponent build({
-    required Vector2 sceneSize,
-    required Rect backgroundRect,
-  }) {
-    final resolved = resolveRect(sceneSize, backgroundRect);
+  _SceneSpriteComponent build(Rect backgroundRect, _RoomArt art) {
+    final resolved = rect.resolveInRect(backgroundRect);
     return _SceneSpriteComponent(
       rect: resolved,
-      assetPath: assetPath,
+      assetPath: cropRect == null ? assetPath : art.asset,
       behavior: behavior,
       ambientPhase: ambientPhase,
-      cropRect: cropRect,
+      cropRect: cropRect == null ? null : art.crop(cropRect!),
       clipPath: clipPath,
       renderPriority: renderPriority,
       onTap: onTap,
@@ -4128,91 +3557,23 @@ class _ResolvedPetPoseVariant {
   final List<double> animationFrameDurations;
 }
 
-class _PetSpriteSpec extends _UiSpec {
-  const _PetSpriteSpec({
-    required this.petId,
-    required super.rect,
-    this.onTap,
-    required this.poseVariants,
-    required this.initialPoseIndex,
-    this.contactShadow,
-    this.renderPriority = _homePetRenderPriority,
-    super.referenceSpace,
-    required super.entryDelay,
-    required super.entryOffset,
-  });
-
-  final int petId;
-  final VoidCallback? onTap;
-  final List<_PetPoseVariantSpec> poseVariants;
-  final int initialPoseIndex;
-  final _PetContactShadowSpec? contactShadow;
-  final int renderPriority;
-
-  @override
-  _AnimatedSceneComponent build({
-    required Vector2 sceneSize,
-    required Rect backgroundRect,
-  }) {
-    final resolvedPoseVariants = List<_ResolvedPetPoseVariant>.generate(
-      poseVariants.length,
-      (index) {
-        final variant = poseVariants[index];
-        return _ResolvedPetPoseVariant(
-          rect: _resolveUiRectForReferenceSpace(
-            rect: variant.rect,
-            sceneSize: sceneSize,
-            backgroundRect: backgroundRect,
-            referenceSpace: referenceSpace,
-          ),
-          assetPath: variant.assetPath,
-          cropRect: variant.cropRect,
-          animationFrameAssetPaths: variant.animationFrameAssetPaths,
-          animationFrameDurations: variant.animationFrameDurations,
-        );
-      },
-    );
-    return _PetSpriteComponent(
-      petId: petId,
-      poseVariants: resolvedPoseVariants,
-      initialPoseIndex: initialPoseIndex,
-      contactShadow: contactShadow,
-      renderPriority: renderPriority,
-      onTap: onTap,
-      entryDelay: entryDelay,
-      entryOffset: entryOffset,
-    );
-  }
-}
-
-// ignore: unused_element
-enum _IconTileInteraction { paperStickerWobble }
-
 class _SceneBackgroundComponent extends SpriteComponent {
   _SceneBackgroundComponent({
     required Sprite sprite,
     required Vector2 sceneSize,
-    required this.fit,
-  }) : _sceneSize = sceneSize.clone(),
-       _sourceSize = sprite.srcSize.clone(),
-       super(
-         sprite: sprite,
-         anchor: Anchor.center,
-         position: sceneSize / 2,
-         priority: 0,
-       ) {
+    required this.art,
+  }) : super(sprite: sprite, anchor: Anchor.center) {
     paint.blendMode = BlendMode.srcOver;
+    updateSceneSize(sceneSize);
   }
 
-  Vector2 _sceneSize;
-  final Vector2 _sourceSize;
-  final _SceneBackgroundFit fit;
+  _RoomArt art;
+  List<(Rect, Rect)> _strips = const [];
   bool _exitStarted = false;
 
   @override
   Future<void> onLoad() async {
     await super.onLoad();
-    _applyLayout();
     opacity = 0;
     scale = Vector2.all(1.018);
 
@@ -4231,26 +3592,26 @@ class _SceneBackgroundComponent extends SpriteComponent {
     );
   }
 
-  void updateSceneSize(Vector2 sceneSize) {
-    _sceneSize = sceneSize.clone();
-    _applyLayout();
-  }
-
-  void _applyLayout() {
-    final rect = _homeSceneBackgroundLayoutRect(
-      sourceSize: Size(_sourceSize.x, _sourceSize.y),
-      sceneSize: _sceneSize,
-      fit: fit,
-    );
+  void updateSceneSize(
+    Vector2 sceneSize, {
+    _RoomArt? art,
+    Sprite? replacement,
+  }) {
+    if (art != null) this.art = art;
+    if (replacement != null) sprite = replacement;
+    final rect = this.art.bounds(sceneSize);
     size = Vector2(rect.width, rect.height);
     position = Vector2(rect.center.dx, rect.center.dy);
+    _strips = this.art.strips(sprite!.srcSize.toSize(), rect.size);
   }
 
-  Rect get layoutRect => Rect.fromCenter(
-    center: Offset(position.x, position.y),
-    width: size.x,
-    height: size.y,
-  );
+  @override
+  void render(Canvas canvas) {
+    if (_strips.isEmpty) return super.render(canvas);
+    for (final (source, destination) in _strips) {
+      canvas.drawImageRect(sprite!.image, source, destination, paint);
+    }
+  }
 
   void startExit() {
     if (_exitStarted) {
@@ -4292,7 +3653,7 @@ class _HomeGuideScrimComponent extends PositionComponent {
 }
 
 abstract class _AnimatedSceneComponent extends PositionComponent
-    with HasPaint, TapCallbacks {
+    with HasPaint, TapCallbacks, HasGameReference<HomeSceneGame> {
   _AnimatedSceneComponent({
     required super.position,
     required super.size,
@@ -4302,7 +3663,9 @@ abstract class _AnimatedSceneComponent extends PositionComponent
     this.onTap,
     this.pressedScale = 0.94,
     Anchor anchor = Anchor.topLeft,
-  }) : super(anchor: anchor, priority: priority);
+  }) : super(anchor: anchor, priority: priority) {
+    paint.filterQuality = ui.FilterQuality.medium;
+  }
 
   final double entryDelay;
   final double entryOffset;
@@ -4310,45 +3673,26 @@ abstract class _AnimatedSceneComponent extends PositionComponent
   final double pressedScale;
 
   late final Vector2 _restPosition;
+  static const _entryDuration = 0.44;
+  late double _entryTime = -entryDelay;
   bool _exitStarted = false;
   double _targetScale = 1;
   bool _pressed = false;
+
+  Future<void> prepare();
 
   @override
   Future<void> onLoad() async {
     await super.onLoad();
 
     _restPosition = position.clone();
-    position = _restPosition + Vector2(0, entryOffset);
+    position.y += entryOffset;
     opacity = 0;
-
-    add(
-      MoveEffect.to(
-        _restPosition,
-        EffectController(
-          duration: 0.44,
-          startDelay: entryDelay,
-          curve: Curves.easeOutCubic,
-        ),
-      ),
-    );
-
-    add(
-      OpacityEffect.to(
-        1,
-        EffectController(
-          duration: 0.36,
-          startDelay: entryDelay,
-          curve: Curves.easeOut,
-        ),
-      ),
-    );
   }
 
   void makeEntryVisibleImmediately() {
-    _removeMatchingChildEffects(this, (child) => child is MoveEffect);
-    _removeMatchingChildEffects(this, (child) => child is OpacityEffect);
-    position = _restPosition.clone();
+    _entryTime = _entryDuration;
+    position.setFrom(_restPosition);
     opacity = 1;
   }
 
@@ -4379,10 +3723,6 @@ abstract class _AnimatedSceneComponent extends PositionComponent
         ),
       ),
     );
-  }
-
-  Rect get sceneRect {
-    return _rectForPosition(position);
   }
 
   Rect get guideSceneRect {
@@ -4422,8 +3762,25 @@ abstract class _AnimatedSceneComponent extends PositionComponent
   @override
   void update(double dt) {
     super.update(dt);
-    final nextScale =
-        scale.x + ((_targetScale - scale.x) * math.min(1, dt * 16));
+    // A single slow frame can cross both the delay and the end of the
+    // transition. Always apply the final position and opacity in that case.
+    if (_entryTime < _entryDuration && !_exitStarted) {
+      _entryTime += dt;
+      if (_entryTime >= _entryDuration) {
+        makeEntryVisibleImmediately();
+      } else if (_entryTime > 0) {
+        final progress = Curves.easeOutCubic.transform(
+          _entryTime / _entryDuration,
+        );
+        position.y = _restPosition.y + entryOffset * (1 - progress);
+        opacity = Curves.easeOut.transform(math.min(1, _entryTime / 0.36));
+      }
+    }
+    final delta = _targetScale - scale.x;
+    if (delta == 0) return;
+    final nextScale = delta.abs() < 1e-6
+        ? _targetScale
+        : scale.x + delta * math.min(1, dt * 16);
     scale.setValues(nextScale, nextScale);
   }
 
@@ -4463,222 +3820,6 @@ abstract class _AnimatedSceneComponent extends PositionComponent
   }
 }
 
-// ignore: unused_element
-class _IconTileComponent extends _AnimatedSceneComponent {
-  _IconTileComponent({
-    required Rect rect,
-    required this.icon,
-    required this.label,
-    required this.style,
-    required this.interaction,
-    required super.entryDelay,
-    required super.entryOffset,
-  }) : super(
-         position: Vector2(rect.left, rect.top),
-         size: Vector2(rect.width, rect.height),
-       );
-
-  final String icon;
-  final String label;
-  final _IconTileStyle style;
-  final _IconTileInteraction interaction;
-
-  static const double _paperStickerWobbleDuration = 0.34;
-  double _paperStickerWobbleElapsed = _paperStickerWobbleDuration;
-
-  @override
-  void render(Canvas canvas) {
-    final alpha = opacity.clamp(0, 1).toDouble();
-
-    final shadowRect = RRect.fromRectAndRadius(
-      Rect.fromLTWH(0, size.y * 0.07, size.x, size.y),
-      Radius.circular(size.y * 0.28),
-    );
-    final bodyRect = RRect.fromRectAndRadius(
-      Rect.fromLTWH(0, 0, size.x, size.y),
-      Radius.circular(size.y * 0.28),
-    );
-
-    canvas.drawRRect(
-      shadowRect,
-      Paint()..color = _applyOpacity(style.shadow, alpha),
-    );
-    canvas.drawRRect(
-      bodyRect,
-      Paint()..color = _applyOpacity(style.fill, alpha),
-    );
-    canvas.drawRRect(
-      bodyRect,
-      Paint()
-        ..color = _applyOpacity(style.border, alpha)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.6,
-    );
-
-    final iconCenter = Offset(size.x * 0.28, size.y * 0.5);
-    canvas.drawCircle(
-      iconCenter,
-      size.y * 0.24,
-      Paint()..color = _applyOpacity(style.iconBg, alpha),
-    );
-
-    _drawCenteredText(
-      canvas,
-      text: icon,
-      center: iconCenter,
-      fontSize: size.y * 0.42,
-      color: _applyOpacity(style.iconFg, alpha),
-      weight: FontWeight.w700,
-    );
-
-    _drawCenteredText(
-      canvas,
-      text: label,
-      center: Offset(size.x * 0.68, size.y * 0.52),
-      fontSize: size.y * 0.23,
-      color: _applyOpacity(style.label, alpha),
-      weight: FontWeight.w700,
-    );
-
-    if (interaction == _IconTileInteraction.paperStickerWobble) {
-      _renderPaperStickerWobble(canvas, alpha);
-    }
-  }
-
-  @override
-  void update(double dt) {
-    super.update(dt);
-    if (_paperStickerWobbleElapsed < _paperStickerWobbleDuration) {
-      _paperStickerWobbleElapsed = math.min(
-        _paperStickerWobbleDuration,
-        _paperStickerWobbleElapsed + dt,
-      );
-    }
-  }
-
-  @override
-  void onTapDown(TapDownEvent event) {
-    if (interaction == _IconTileInteraction.paperStickerWobble) {
-      _paperStickerWobbleElapsed = 0;
-    }
-    super.onTapDown(event);
-  }
-
-  void _renderPaperStickerWobble(Canvas canvas, double alpha) {
-    if (_paperStickerWobbleElapsed >= _paperStickerWobbleDuration) {
-      return;
-    }
-
-    final progress = _paperStickerWobbleElapsed / _paperStickerWobbleDuration;
-    final energy = Curves.easeOut.transform(1 - progress).clamp(0, 1);
-    final shiftX =
-        size.x * 0.040 * math.sin(_paperStickerWobbleElapsed * 40) * energy;
-    final tilt = 0.030 * math.sin(_paperStickerWobbleElapsed * 22) * energy;
-    final shadowOffsetX =
-        size.x *
-        0.016 *
-        math.sin(_paperStickerWobbleElapsed * 40 + 0.8) *
-        energy;
-    final paperRect = Rect.fromLTWH(
-      size.x * 0.10,
-      size.y * 0.15,
-      size.x * 0.70,
-      size.y * 0.70,
-    );
-    final paperRRect = RRect.fromRectAndRadius(
-      paperRect,
-      Radius.circular(size.y * 0.035),
-    );
-
-    canvas.drawRRect(
-      paperRRect.shift(Offset(shadowOffsetX, size.y * 0.012 * energy)),
-      Paint()..color = const Color(0x332E2014).withValues(alpha: alpha * 0.90),
-    );
-
-    canvas.save();
-    canvas.translate(
-      paperRect.center.dx,
-      paperRect.top + (paperRect.height * 0.10),
-    );
-    canvas.translate(shiftX, 0);
-    canvas.rotate(tilt);
-    canvas.translate(
-      -paperRect.center.dx,
-      -(paperRect.top + (paperRect.height * 0.10)),
-    );
-
-    canvas.drawRRect(
-      paperRRect,
-      Paint()..color = const Color(0xFFF5EAD7).withValues(alpha: alpha * 0.92),
-    );
-    canvas.drawRRect(
-      paperRRect,
-      Paint()
-        ..color = const Color(0xFF9B7960).withValues(alpha: alpha * 0.95)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.1,
-    );
-
-    final checkboxSize = size.y * 0.072;
-    final checkboxLeft = paperRect.left + (paperRect.width * 0.14);
-    final lineLeft = checkboxLeft + checkboxSize + (paperRect.width * 0.08);
-    final lineRight = paperRect.right - (paperRect.width * 0.12);
-    final rowYs = <double>[
-      paperRect.top + (paperRect.height * 0.24),
-      paperRect.top + (paperRect.height * 0.46),
-      paperRect.top + (paperRect.height * 0.68),
-    ];
-
-    for (final rowY in rowYs) {
-      final boxRect = Rect.fromLTWH(
-        checkboxLeft,
-        rowY - (checkboxSize * 0.5),
-        checkboxSize,
-        checkboxSize,
-      );
-      canvas.drawRect(
-        boxRect,
-        Paint()
-          ..color = const Color(0xFF8A6D57).withValues(alpha: alpha * 0.95)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1,
-      );
-      final checkPath = Path()
-        ..moveTo(
-          boxRect.left + checkboxSize * 0.18,
-          boxRect.top + checkboxSize * 0.52,
-        )
-        ..lineTo(
-          boxRect.left + checkboxSize * 0.42,
-          boxRect.top + checkboxSize * 0.76,
-        )
-        ..lineTo(
-          boxRect.left + checkboxSize * 0.84,
-          boxRect.top + checkboxSize * 0.24,
-        );
-      canvas.drawPath(
-        checkPath,
-        Paint()
-          ..color = const Color(0xFF8A6D57).withValues(alpha: alpha * 0.95)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.1
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
-      );
-      canvas.drawLine(
-        Offset(lineLeft, rowY),
-        Offset(lineRight, rowY),
-        Paint()
-          ..color = const Color(0xCC9C846F).withValues(alpha: alpha)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1,
-      );
-    }
-
-    canvas.restore();
-  }
-}
-
 enum _SceneSpriteBehavior {
   taskNote,
   shopBasket,
@@ -4687,8 +3828,7 @@ enum _SceneSpriteBehavior {
   staticOverlay,
 }
 
-class _SceneSpriteComponent extends _AnimatedSceneComponent
-    with HasGameReference<HomeSceneGame> {
+class _SceneSpriteComponent extends _AnimatedSceneComponent {
   _SceneSpriteComponent({
     required Rect rect,
     required this.assetPath,
@@ -4714,7 +3854,7 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
              : 1,
        ) {
     if (behavior == _SceneSpriteBehavior.wallBadge) {
-      _spritePaint.filterQuality = ui.FilterQuality.high;
+      paint.filterQuality = ui.FilterQuality.high;
     }
   }
 
@@ -4726,7 +3866,8 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
   final int renderPriority;
 
   Sprite? _sprite;
-  final Paint _spritePaint = Paint()..filterQuality = ui.FilterQuality.medium;
+  // A window resize replaces the component, including its local clipping path.
+  late final Path? _clip = clipPath?.resolve(Size(size.x, size.y));
   double _ambientTime = 0;
   double? _tapElapsed;
   double? _actionCountdown;
@@ -4749,8 +3890,7 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
   }
 
   @override
-  Future<void> onLoad() async {
-    await super.onLoad();
+  Future<void> prepare() async {
     final image = await game._loadSceneImage(assetPath);
     final clip = cropRect;
     if (clip == null) {
@@ -4770,6 +3910,11 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
   @override
   void update(double dt) {
     super.update(dt);
+    if (behavior == _SceneSpriteBehavior.staticOverlay &&
+        _tapElapsed == null &&
+        _actionCountdown == null) {
+      return;
+    }
     _ambientTime += dt;
     final tapAngle = _updateTapAnimation(dt);
     angle = _ambientAngle() + tapAngle;
@@ -4796,35 +3941,20 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
       return;
     }
 
-    final guideTarget = _isHomeGuideTarget();
-    final guidePulseScale = _guidePulseScale(guideTarget: guideTarget);
-    if (guidePulseScale != 1) {
-      canvas.save();
+    final pulse = _isHomeGuideTarget()
+        ? 1 + math.sin(_ambientTime * math.pi * 2) * 0.035
+        : 1.0;
+    final clip = _clip;
+    final transformed = pulse != 1 || clip != null;
+    if (transformed) canvas.save();
+    if (pulse != 1) {
       canvas.translate(size.x * 0.5, size.y * 0.5);
-      canvas.scale(guidePulseScale, guidePulseScale);
+      canvas.scale(pulse, pulse);
       canvas.translate(-size.x * 0.5, -size.y * 0.5);
     }
-
-    _spritePaint.color = const Color(
-      0xFFFFFFFF,
-    ).withValues(alpha: opacity.clamp(0, 1).toDouble());
-    _spritePaint.colorFilter = null;
-    final clip = clipPath;
-    if (clip == null) {
-      sprite.render(canvas, size: size, overridePaint: _spritePaint);
-      if (guidePulseScale != 1) {
-        canvas.restore();
-      }
-      return;
-    }
-
-    canvas.save();
-    canvas.clipPath(clip.resolve(Size(size.x, size.y)), doAntiAlias: true);
-    sprite.render(canvas, size: size, overridePaint: _spritePaint);
-    canvas.restore();
-    if (guidePulseScale != 1) {
-      canvas.restore();
-    }
+    if (clip != null) canvas.clipPath(clip);
+    sprite.render(canvas, size: size, overridePaint: paint);
+    if (transformed) canvas.restore();
   }
 
   @override
@@ -4921,13 +4051,6 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
             behavior == _SceneSpriteBehavior.familyPhoto);
   }
 
-  double _guidePulseScale({required bool guideTarget}) {
-    if (!guideTarget) {
-      return 1;
-    }
-    return 1 + (math.sin(_ambientTime * math.pi * 2.0) * 0.035);
-  }
-
   static Anchor _anchorForBehavior(_SceneSpriteBehavior behavior) {
     return switch (behavior) {
       _SceneSpriteBehavior.taskNote => Anchor.topCenter,
@@ -4947,73 +4070,49 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent
   }
 }
 
-class _PetSpriteComponent extends _AnimatedSceneComponent
-    with HasGameReference<HomeSceneGame> {
+class _PetSpriteComponent extends _AnimatedSceneComponent {
   _PetSpriteComponent({
     required this.petId,
-    required List<_ResolvedPetPoseVariant> poseVariants,
-    required int initialPoseIndex,
+    required _ResolvedPetPoseVariant pose,
+    required this.poseVariantCount,
     this.contactShadow,
     this.renderPriority = _homePetRenderPriority,
     required super.entryDelay,
     required super.entryOffset,
     super.onTap,
-  }) : assert(poseVariants.isNotEmpty),
-       poseVariants = List<_ResolvedPetPoseVariant>.unmodifiable(poseVariants),
-       _initialPoseIndex = _normalizePoseIndexFor(
-         initialPoseIndex,
-         poseVariants.length,
-       ),
+  }) : _activePose = pose,
        super(
-         position: Vector2(
-           _initialPoseRect(poseVariants, initialPoseIndex).left,
-           _initialPoseRect(poseVariants, initialPoseIndex).top,
-         ),
-         size: Vector2(
-           _initialPoseRect(poseVariants, initialPoseIndex).width,
-           _initialPoseRect(poseVariants, initialPoseIndex).height,
-         ),
+         position: Vector2(pose.rect.left, pose.rect.top),
+         size: Vector2(pose.rect.width, pose.rect.height),
          priority: renderPriority,
        );
 
   final int petId;
-  final List<_ResolvedPetPoseVariant> poseVariants;
-  final int _initialPoseIndex;
+  final _ResolvedPetPoseVariant _activePose;
+  final int poseVariantCount;
   final _PetContactShadowSpec? contactShadow;
   final int renderPriority;
 
-  late final _ResolvedPetPoseVariant _activePose =
-      poseVariants[_initialPoseIndex];
   Sprite? _staticSprite;
   List<Sprite> _animationFrames = const [];
-  final Paint _spritePaint = Paint()..filterQuality = ui.FilterQuality.medium;
   final Paint _shadowPaint = Paint();
   late final math.Random _ambientRandom;
   late _PetMotionSpec _motionSpec;
   _PetAmbientMotionProfile _ambientMotion =
       const _PetAmbientMotionProfile.inactive();
-  _ActivePetMotionAction? _activeMotionAction;
   double _animationElapsed = 0;
   double _ambientMotionElapsed = 0;
   double _ambientActivationDelay = 0;
   double _ambientBreathPhase = 0;
   double _ambientFloatPhase = 0;
   double _framePlaybackCooldown = 0;
-  double _motionActionElapsed = 0;
-  double _speechBubbleElapsed = 0;
-  double _completionRewardElapsed = 0;
-  double _idleActionCooldown = 0;
   double _guidePulseElapsed = 0;
-  double? _pendingTapCallbackDelay;
   int _animationIndex = 0;
-  _PetSpeechBubble? _speechBubble;
-  _PetCompletionReward? _completionReward;
+  _PetCompletionReaction? _reaction;
   bool _isFrameAnimationPlaying = false;
 
   @override
-  Future<void> onLoad() async {
-    await super.onLoad();
-
+  Future<void> prepare() async {
     _ambientRandom = math.Random(_motionSeed());
     _ambientBreathPhase = _ambientRandom.nextDouble() * math.pi * 2;
     _ambientFloatPhase = _ambientRandom.nextDouble() * math.pi * 2;
@@ -5022,15 +4121,21 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     // Changing the placement creates a new component. Only its selected pose
     // will be shown, so there is no need to decode the alternative poses.
     _motionSpec = _petMotionSpecForAssetPath(_activePose.assetPath);
-    _staticSprite = await _loadStaticPoseSprite(_activePose);
+    try {
+      _staticSprite = await _loadStaticPoseSprite(_activePose);
+    } catch (error) {
+      // Keep the task and family buttons usable. The next snapshot retries
+      // this pet without interrupting reactions on the other components.
+      debugPrint('宠物图片加载失败 ${_activePose.assetPath} ${error.runtimeType}');
+    }
     _refreshAmbientMotionProfile();
-    _scheduleNextIdleAction();
   }
 
   @override
   void onMount() {
     super.onMount();
-    if (_activePose.animationFrameAssetPaths.isNotEmpty) {
+    if (_staticSprite != null &&
+        _activePose.animationFrameAssetPaths.isNotEmpty) {
       unawaited(_loadAnimationFrames());
     }
   }
@@ -5070,53 +4175,21 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     _updateFramePlayback(dt);
 
     _ambientMotionElapsed += dt;
-    final tapDelay = _pendingTapCallbackDelay;
-    if (tapDelay != null) {
-      final nextTapDelay = tapDelay - dt;
-      if (nextTapDelay <= 0) {
-        _pendingTapCallbackDelay = null;
-        onTap?.call();
-      } else {
-        _pendingTapCallbackDelay = nextTapDelay;
+    final reaction = _reaction;
+    if (reaction != null) {
+      reaction.elapsed += dt;
+      if (reaction.elapsed >= reaction.bubbleDuration) {
+        reaction.dispose();
+        _reaction = null;
       }
     }
-    final speechBubble = _speechBubble;
-    if (speechBubble != null) {
-      _speechBubbleElapsed += dt;
-      if (_speechBubbleElapsed >= speechBubble.duration) {
-        _speechBubble = null;
-        _speechBubbleElapsed = 0;
-      }
-    }
-    final completionReward = _completionReward;
-    if (completionReward != null) {
-      _completionRewardElapsed += dt;
-      if (_completionRewardElapsed >= completionReward.duration) {
-        _completionReward = null;
-        _completionRewardElapsed = 0;
-      }
-    }
-    if (_ambientMotionElapsed < _ambientActivationDelay) {
-      return;
-    }
+  }
 
-    final activeMotionAction = _activeMotionAction;
-    if (activeMotionAction != null) {
-      _motionActionElapsed += dt;
-      if (_motionActionElapsed >= activeMotionAction.duration) {
-        _activeMotionAction = null;
-        _motionActionElapsed = 0;
-        if (!activeMotionAction.isTapFeedback) {
-          _scheduleNextIdleAction();
-        }
-      }
-      return;
-    }
-
-    _idleActionCooldown -= dt;
-    if (_idleActionCooldown <= 0) {
-      _startRandomIdleAction();
-    }
+  @override
+  void onRemove() {
+    _reaction?.dispose();
+    _reaction = null;
+    super.onRemove();
   }
 
   @override
@@ -5135,57 +4208,24 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
       _renderCompletionSpotlight(canvas);
     }
 
-    final floatOffset = guideFrozen ? 0.0 : _currentFloatOffset();
-    final breathScale = guideFrozen ? 1.0 : _currentBreathScale();
+    final weight = guideFrozen ? 0.0 : _currentMotionWeight();
+    final floatOffset = _currentFloatOffset(weight);
+    final breathScale = _currentBreathScale(weight);
     final guidePulseScale = guideTarget
         ? 1 + (math.sin(_guidePulseElapsed * math.pi * 2.0) * 0.035)
         : 1.0;
-    final actionTransform = guideFrozen
-        ? const _PetMotionTransform()
-        : _currentActionTransform();
-    final rewardTransform = guideFrozen
-        ? const _PetMotionTransform()
-        : _currentCompletionRewardTransform();
-    final combinedScaleX =
-        breathScale *
-        guidePulseScale *
-        actionTransform.scaleX *
-        rewardTransform.scaleX;
-    final combinedScaleY =
-        breathScale *
-        guidePulseScale *
-        actionTransform.scaleY *
-        rewardTransform.scaleY;
-
-    final transformed =
-        floatOffset != 0 ||
-        actionTransform.offsetX != 0 ||
-        actionTransform.offsetY != 0 ||
-        rewardTransform.offsetX != 0 ||
-        rewardTransform.offsetY != 0 ||
-        combinedScaleX != 1 ||
-        combinedScaleY != 1 ||
-        actionTransform.rotation != 0 ||
-        rewardTransform.rotation != 0;
+    final scale = breathScale * guidePulseScale;
+    final transformed = floatOffset != 0 || scale != 1;
     if (transformed) {
       final centerX = size.x * 0.5;
       final centerY = size.y * 0.5;
       canvas.save();
-      canvas.translate(
-        actionTransform.offsetX + rewardTransform.offsetX,
-        floatOffset + actionTransform.offsetY + rewardTransform.offsetY,
-      );
-      canvas.translate(centerX, centerY);
-      canvas.rotate(actionTransform.rotation + rewardTransform.rotation);
-      canvas.scale(combinedScaleX, combinedScaleY);
+      canvas.translate(centerX, centerY + floatOffset);
+      canvas.scale(scale, scale);
       canvas.translate(-centerX, -centerY);
     }
 
-    _spritePaint.color = const Color(
-      0xFFFFFFFF,
-    ).withValues(alpha: opacity.clamp(0, 1).toDouble());
-    _spritePaint.colorFilter = null;
-    sprite.render(canvas, size: size, overridePaint: _spritePaint);
+    sprite.render(canvas, size: size, overridePaint: paint);
 
     if (transformed) canvas.restore();
 
@@ -5276,12 +4316,12 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   }
 
   void _renderCompletionSpotlight(Canvas canvas) {
-    final reward = _completionReward;
-    if (reward == null || reward.duration <= 0) {
+    final reward = _reaction;
+    if (reward == null || reward.elapsed >= reward.rewardDuration) {
       return;
     }
 
-    final progress = (_completionRewardElapsed / reward.duration)
+    final progress = (reward.elapsed / reward.rewardDuration)
         .clamp(0, 1)
         .toDouble();
     final fadeIn = Curves.easeOut.transform((progress / 0.14).clamp(0, 1));
@@ -5314,12 +4354,12 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   }
 
   void _renderSpeechBubble(Canvas canvas) {
-    final bubble = _speechBubble;
-    if (bubble == null || bubble.message.trim().isEmpty) {
+    final reaction = _reaction;
+    if (reaction == null || reaction.bubble.text.trim().isEmpty) {
       return;
     }
 
-    final progress = (_speechBubbleElapsed / bubble.duration)
+    final progress = (reaction.elapsed / reaction.bubbleDuration)
         .clamp(0, 1)
         .toDouble();
     final fadeIn = Curves.easeOut.transform((progress / 0.18).clamp(0, 1));
@@ -5331,24 +4371,15 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
       return;
     }
 
-    final message = bubble.message;
     final fontSize = math.max(
-      size.y * (bubble.emphasized ? 0.180 : 0.158),
-      bubble.emphasized ? 24.0 : 20.0,
+      size.y * (reaction.leveledUp ? 0.180 : 0.158),
+      reaction.leveledUp ? 24.0 : 20.0,
     );
-    final textPainter = TextPainter(
-      text: TextSpan(
-        text: message,
-        style: TextStyle(
-          color: Color(0xFF4D3623).withValues(alpha: opacity),
-          fontSize: fontSize,
-          fontWeight: FontWeight.w900,
-          height: 1,
-        ),
-      ),
-      maxLines: 1,
-      textDirection: TextDirection.ltr,
-    )..layout(maxWidth: math.max(size.x * 3.2, game.size.x * 0.42));
+    final textPainter = reaction.bubble.layout(
+      fontSize,
+      opacity,
+      math.max(size.x * 3.2, game.size.x * 0.42),
+    );
 
     final paddingX = fontSize * 0.72;
     final paddingY = fontSize * 0.44;
@@ -5357,7 +4388,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     final centerX = size.x * 0.5;
     final popScale =
         1 +
-        (bubble.emphasized
+        (reaction.leveledUp
             ? 0.18 * _holdPulse(progress, begin: 0.02, end: 0.30)
             : 0.12 * _holdPulse(progress, begin: 0.02, end: 0.26));
     final bottomY = -size.y * 0.14 - (size.y * 0.18 * progress);
@@ -5368,12 +4399,12 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     );
     final radius = Radius.circular(bubbleHeight * 0.45);
     final fillPaint = Paint()
-      ..color = (bubble.emphasized ? Color(0xFFFFF1BB) : Color(0xFFFFF8E9))
+      ..color = (reaction.leveledUp ? Color(0xFFFFF1BB) : Color(0xFFFFF8E9))
           .withValues(alpha: opacity * 0.96);
     final borderPaint = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = math.max(fontSize * 0.08, 1.4)
-      ..color = (bubble.emphasized ? Color(0xFFE38A2E) : Color(0xFF8A623C))
+      ..color = (reaction.leveledUp ? Color(0xFFE38A2E) : Color(0xFF8A623C))
           .withValues(alpha: opacity * 0.86);
     final shadowPaint = Paint()
       ..color = Color(0x55382415).withValues(alpha: opacity * 0.36)
@@ -5399,12 +4430,12 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
   }
 
   void _renderCompletionReward(Canvas canvas) {
-    final reward = _completionReward;
-    if (reward == null) {
+    final reward = _reaction;
+    if (reward == null || reward.elapsed >= reward.rewardDuration) {
       return;
     }
 
-    final progress = (_completionRewardElapsed / reward.duration)
+    final progress = (reward.elapsed / reward.rewardDuration)
         .clamp(0, 1)
         .toDouble();
     final visibleOpacity = progress < 0.78
@@ -5559,7 +4590,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     Canvas canvas,
     double progress,
     double opacity,
-    _PetCompletionReward reward,
+    _PetCompletionReaction reward,
   ) {
     final local = ((progress - 0.06) / 0.88).clamp(0, 1).toDouble();
     if (local <= 0 || local >= 1) {
@@ -5576,44 +4607,16 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
       return;
     }
 
-    final label = reward.leveledUp && reward.level != null
-        ? '+${reward.points}  Lv.${reward.level}'
-        : '+${reward.points}';
     final effectUnit = _completionRewardEffectUnit();
     final fontSize = math.max(
       effectUnit * (reward.leveledUp ? 0.34 : 0.28),
       reward.leveledUp ? 28.0 : 24.0,
     );
-    final textPainter = TextPainter(
-      text: TextSpan(
-        text: label,
-        style: TextStyle(
-          color: Color(
-            reward.leveledUp ? 0xFFFF8E2E : 0xFF6B8F2A,
-          ).withValues(alpha: clampedTextOpacity),
-          fontSize: fontSize,
-          fontWeight: FontWeight.w900,
-          height: 1,
-          shadows: <Shadow>[
-            Shadow(
-              color: Color(
-                0xFFFFF8E8,
-              ).withValues(alpha: clampedTextOpacity * 0.90),
-              blurRadius: 5,
-            ),
-            Shadow(
-              color: Color(
-                0xFF4B2C14,
-              ).withValues(alpha: clampedTextOpacity * 0.22),
-              blurRadius: 2,
-              offset: Offset(0, fontSize * 0.08),
-            ),
-          ],
-        ),
-      ),
-      maxLines: 1,
-      textDirection: TextDirection.ltr,
-    )..layout(maxWidth: math.max(size.x * 2.0, game.size.x * 0.40));
+    final textPainter = reward.pointsLabel.layout(
+      fontSize,
+      clampedTextOpacity,
+      math.max(size.x * 2.0, game.size.x * 0.40),
+    );
 
     final jump = Curves.easeOutCubic.transform((local / 0.72).clamp(0, 1));
     final x =
@@ -5636,20 +4639,13 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     _ambientMotion = _petAmbientMotionProfileForDepth(normalizedDepth);
   }
 
-  void _scheduleNextIdleAction() {
-    _idleActionCooldown = _randomBetween(
-      _motionSpec.idleDelayMin,
-      _motionSpec.idleDelayMax,
-    );
-  }
-
   void _scheduleInitialFramePlayback() {
     if (_animationFrames.length < 2) return;
     _framePlaybackCooldown = debugInitialFramePlaybackDelay(
       assetPath: _activePose.assetPath,
       seedLeft: _activePose.rect.left,
       seedTop: _activePose.rect.top,
-      poseVariantCount: poseVariants.length,
+      poseVariantCount: poseVariantCount,
       renderPriority: renderPriority,
       entryDelay: entryDelay,
     );
@@ -5707,13 +4703,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     _isFrameAnimationPlaying = false;
     _animationElapsed = 0;
     _animationIndex = 0;
-    _activeMotionAction = null;
-    _motionActionElapsed = 0;
     _framePlaybackCooldown = math.max(_framePlaybackCooldown, 0.8);
-  }
-
-  void _startRandomIdleAction() {
-    _scheduleNextIdleAction();
   }
 
   void playCompletionReaction({
@@ -5722,26 +4712,17 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     required bool leveledUp,
     required int? level,
   }) {
-    _speechBubble = _PetSpeechBubble(
+    _reaction?.dispose();
+    _reaction = _PetCompletionReaction(
       message: message,
-      duration: leveledUp ? 4.80 : 4.20,
-      emphasized: leveledUp,
-    );
-    _speechBubbleElapsed = 0;
-    _completionReward = _PetCompletionReward(
       points: math.max(points, 0),
       leveledUp: leveledUp,
       level: level,
-      duration: leveledUp ? 4.60 : 4.00,
     );
-    _completionRewardElapsed = 0;
-    _activeMotionAction = null;
-    _motionActionElapsed = 0;
     _ambientActivationDelay = math.min(
       _ambientActivationDelay,
       _ambientMotionElapsed,
     );
-    _idleActionCooldown = math.max(_idleActionCooldown, leveledUp ? 4.7 : 4.1);
     if (_animationFrames.length > 1) {
       _startFramePlayback();
     }
@@ -5754,8 +4735,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
     return Curves.easeOut.transform(progress);
   }
 
-  double _currentBreathScale() {
-    final weight = _currentMotionWeight();
+  double _currentBreathScale(double weight) {
     final amplitude =
         _motionSpec.breathAmplitude * _ambientMotion.breathAmplitude;
     if (weight <= 0 || amplitude <= 0) {
@@ -5772,8 +4752,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
             weight);
   }
 
-  double _currentFloatOffset() {
-    final weight = _currentMotionWeight();
+  double _currentFloatOffset(double weight) {
     final amplitude =
         _motionSpec.floatAmplitude * _ambientMotion.floatAmplitude;
     if (weight <= 0 || amplitude <= 0) {
@@ -5786,46 +4765,13 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
         weight;
   }
 
-  _PetMotionTransform _currentActionTransform() {
-    final weight = _currentMotionWeight();
-    final activeMotionAction = _activeMotionAction;
-    if (weight <= 0 ||
-        activeMotionAction == null ||
-        activeMotionAction.duration <= 0) {
-      return const _PetMotionTransform();
-    }
-    final progress = (_motionActionElapsed / activeMotionAction.duration)
-        .clamp(0, 1)
-        .toDouble();
-    final unit = math.max(math.min(size.x, size.y) * 0.028, 0.35);
-    return _petMotionTransformForAction(
-      kind: activeMotionAction.kind,
-      progress: progress,
-      unit: unit,
-      amplitudeScale: _ambientMotion.wobbleAmplitude * weight,
-    );
-  }
-
-  _PetMotionTransform _currentCompletionRewardTransform() {
-    return const _PetMotionTransform();
-  }
-
-  double _randomBetween(double min, double max) {
-    if (max <= min) {
-      return min;
-    }
-    return min + (_ambientRandom.nextDouble() * (max - min));
-  }
-
-  int _motionSeed() {
-    return _motionSeedFor(
-      assetPath: poseVariants[_initialPoseIndex].assetPath,
-      seedLeft: _initialPoseRect(poseVariants, _initialPoseIndex).left,
-      seedTop: _initialPoseRect(poseVariants, _initialPoseIndex).top,
-      poseVariantCount: poseVariants.length,
-      renderPriority: renderPriority,
-    );
-  }
+  int _motionSeed() => _motionSeedFor(
+    assetPath: _activePose.assetPath,
+    seedLeft: _activePose.rect.left,
+    seedTop: _activePose.rect.top,
+    poseVariantCount: poseVariantCount,
+    renderPriority: renderPriority,
+  );
 
   @override
   void triggerTapAction() {
@@ -5870,45 +4816,18 @@ class _PetSpriteComponent extends _AnimatedSceneComponent
         poseVariantCount ^
         renderPriority;
   }
-
-  static Rect _initialPoseRect(
-    List<_ResolvedPetPoseVariant> poseVariants,
-    int initialPoseIndex,
-  ) {
-    final normalizedIndex = _normalizePoseIndexFor(
-      initialPoseIndex,
-      poseVariants.length,
-    );
-    return poseVariants[normalizedIndex].rect;
-  }
-
-  static int _normalizePoseIndexFor(int poseIndex, int poseCount) {
-    if (poseCount <= 0) {
-      return 0;
-    }
-    final normalized = poseIndex % poseCount;
-    return normalized < 0 ? normalized + poseCount : normalized;
-  }
 }
 
 class _TaskPanelEntry {
   const _TaskPanelEntry({
     required this.label,
     required this.highlighted,
-    this.points = 10,
+    required this.points,
   });
 
   final String label;
   final bool highlighted;
   final int points;
-
-  _TaskPanelEntry copyWith({String? label, bool? highlighted, int? points}) {
-    return _TaskPanelEntry(
-      label: label ?? this.label,
-      highlighted: highlighted ?? this.highlighted,
-      points: points ?? this.points,
-    );
-  }
 }
 
 class _TaskPanelOverlay extends PositionComponent
@@ -5944,7 +4863,6 @@ class _TaskPanelOverlay extends PositionComponent
   final List<_TaskPanelEntry> taskEntries;
   Vector2 _sceneSize;
 
-  static const int _maxTaskCount = 12;
   static const int _pageSize = 4;
   static const double _rowWidthFactor = 0.84;
   static const double _rowHeightFactor = 0.108;
@@ -5996,12 +4914,10 @@ class _TaskPanelOverlay extends PositionComponent
   }
 
   String get _nextPageLabel {
-    if (_currentPage > 0) {
-      return '\u4e0a\u4e00\u9875 $_currentPage/$_totalPageCount';
+    if (_currentPage + 1 < _totalPageCount) {
+      return '下一页 ${_currentPage + 2}/$_totalPageCount';
     }
-
-    final nextPageNumber = _currentPage + 2;
-    return '\u4e0b\u4e00\u9875 $nextPageNumber/$_totalPageCount';
+    return _totalPageCount == 2 ? '上一页 1/2' : '第一页 1/$_totalPageCount';
   }
 
   @override
@@ -6028,10 +4944,13 @@ class _TaskPanelOverlay extends PositionComponent
     );
 
     final boardAtlas = await TaskPanelSpriteCatalog.atlasAsset.load();
+    if (_exitStarted) return;
     final boardSprite = TaskPanelSpriteCatalog(
       boardAtlas,
     ).board.toFlameSprite(await game.images.load(_taskBoardAsset));
+    if (_exitStarted) return;
     final stickerImage = await game.images.load(_taskStickerAsset);
+    if (_exitStarted) return;
     final stickerSprite = Sprite(stickerImage);
 
     _basePanelSize = _panelBoardSize();
@@ -6411,8 +5330,9 @@ class _TaskPanelOverlay extends PositionComponent
 
   Vector2 _closeButtonPosition() {
     final panelCenter = _openPanelTargetPosition();
-    final panelSize = _panelRoot.size;
-    final buttonHalfSize = _basePanelSize.x * 0.13 * 0.5;
+    final panelSize =
+        _panelRoot.size * (_panelBoardSize().x / _basePanelSize.x);
+    final buttonHalfSize = panelSize.x * 0.13 * 0.5;
     return Vector2(
       panelCenter.x +
           (panelSize.x * 0.5) -
@@ -6435,14 +5355,7 @@ class _TaskPanelOverlay extends PositionComponent
       return;
     }
 
-    if (_currentPage > 0) {
-      _currentPage -= 1;
-    } else if (_currentPage < _totalPageCount - 1) {
-      _currentPage += 1;
-    } else {
-      return;
-    }
-
+    _currentPage = (_currentPage + 1) % _totalPageCount;
     _refreshVisiblePage(animated: false);
   }
 
@@ -6464,86 +5377,10 @@ class _TaskPanelOverlay extends PositionComponent
     );
   }
 
-  void replaceEntries(List<_TaskPanelEntry> entries) {
-    taskEntries
-      ..clear()
-      ..addAll(entries);
-
-    _clampCurrentPage();
-
-    if (!_panelReady) {
-      return;
-    }
-
-    _refreshVisiblePage(animated: false);
-  }
-
-  bool addTaskItemFromEntry(_TaskPanelEntry entry) {
-    if (!_panelReady) {
-      return false;
-    }
-
-    final normalized = entry.label.trim();
-    if (normalized.isEmpty || taskEntries.length >= _maxTaskCount) {
-      return false;
-    }
-
-    if (taskEntries.any((item) => item.label == normalized)) {
-      return false;
-    }
-
-    taskEntries.add(entry.copyWith(label: normalized));
-    _refreshVisiblePage(animated: true);
-    return true;
-  }
-
-  bool updateTaskItem({
-    required String oldTaskLabel,
-    required String newTaskLabel,
-  }) {
-    if (!_panelReady) {
-      return false;
-    }
-
-    final normalized = newTaskLabel.trim();
-    if (normalized.isEmpty) {
-      return false;
-    }
-
-    final index = taskEntries.indexWhere((item) => item.label == oldTaskLabel);
-    if (index < 0) {
-      return false;
-    }
-
-    final hasDuplicate = taskEntries.any(
-      (item) => item.label == normalized && item.label != oldTaskLabel,
-    );
-    if (hasDuplicate) {
-      return false;
-    }
-
-    if (normalized == oldTaskLabel) {
-      return true;
-    }
-
-    taskEntries[index] = taskEntries[index].copyWith(label: normalized);
-    _refreshVisiblePage(animated: false);
-    return true;
-  }
-
-  void removeTaskItem(String taskLabel) {
-    if (!_panelReady) {
-      return;
-    }
-
-    final index = taskEntries.indexWhere((item) => item.label == taskLabel);
-    if (index < 0) {
-      return;
-    }
-
-    taskEntries.removeAt(index);
-    _clampCurrentPage();
-    _refreshVisiblePage(animated: true);
+  // The game owns the list. An edit during asynchronous atlas loading is
+  // already reflected in the first layout, so it needs no separate replay.
+  void entriesChanged({required bool animated}) {
+    if (_panelReady && !_exitStarted) _refreshVisiblePage(animated: animated);
   }
 
   void _clearMoveEffects(PositionComponent component) {
@@ -6746,6 +5583,12 @@ class _TaskPanelOverlay extends PositionComponent
     _sceneSize = sceneSize.clone();
     size = _sceneSize.clone();
     _backdropLayer?.size = _sceneSize.clone();
+    if (!_panelReady || _exitStarted) return;
+    final width = _panelBoardSize().x;
+    _clearTransformEffects(_panelRoot);
+    _panelRoot.position = _openPanelTargetPosition();
+    _panelRoot.scale = Vector2.all(width / _basePanelSize.x);
+    _closeButton.size = Vector2.all(width * 0.13);
     _closeButton.position = _closeButtonPosition();
   }
 
@@ -6754,6 +5597,10 @@ class _TaskPanelOverlay extends PositionComponent
       return;
     }
     _exitStarted = true;
+    if (!_panelReady) {
+      removeFromParent();
+      return;
+    }
 
     for (final item in _taskItems) {
       _animateContentExit(item);
@@ -7020,7 +5867,6 @@ class _TaskPanelItem extends PositionComponent
   final bool highlighted;
   final String label;
   final void Function(String label, Vector2 scenePoint)? onLongPress;
-  bool _legacyIconCleanupDone = false;
 
   @override
   Future<void> onLoad() async {
@@ -7071,82 +5917,9 @@ class _TaskPanelItem extends PositionComponent
   }
 
   @override
-  void update(double dt) {
-    if (!_legacyIconCleanupDone) {
-      // Hot reload may preserve old row icon sprites on existing instances.
-      // Remove right-aligned small sprites that match the legacy icon shape.
-      final legacyIconSprites = children.whereType<SpriteComponent>().where((
-        sprite,
-      ) {
-        final isRightAligned = sprite.position.x >= size.x * 0.70;
-        final isIconLikeSize =
-            sprite.size.x <= size.y * 1.25 && sprite.size.y <= size.y * 1.25;
-        return isRightAligned && isIconLikeSize;
-      }).toList();
-      for (final sprite in legacyIconSprites) {
-        sprite.removeFromParent();
-      }
-      _legacyIconCleanupDone = true;
-    }
-    super.update(dt);
-  }
-
-  @override
   void onLongTapDown(TapDownEvent event) {
     onLongPress?.call(label, event.canvasPosition.clone());
     super.onLongTapDown(event);
-  }
-}
-
-// ignore: unused_element
-class _TaskPanelBoardComponent extends PositionComponent {
-  _TaskPanelBoardComponent({
-    required super.position,
-    required super.size,
-    required super.anchor,
-  });
-
-  @override
-  void render(Canvas canvas) {
-    final insetX = size.x * 0.02;
-    final insetY = size.y * 0.01;
-    final rect = Rect.fromLTWH(
-      insetX,
-      insetY,
-      size.x - (insetX * 2),
-      size.y - (insetY * 2),
-    );
-    final radius = Radius.circular(size.x * 0.035);
-    final rrect = RRect.fromRectAndRadius(rect, radius);
-    final shadowPaint = Paint()
-      ..color = const Color(0x2B4E3523)
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7);
-    final paperPaint = Paint()
-      ..shader = ui.Gradient.linear(
-        Offset(rect.left, rect.top),
-        Offset(rect.right, rect.bottom),
-        const [Color(0xFFF9F1DE), Color(0xFFF6E9D0), Color(0xFFF5E8D1)],
-        const [0, 0.54, 1],
-      );
-    final glowPaint = Paint()
-      ..shader = ui.Gradient.radial(
-        rect.center,
-        rect.width * 0.70,
-        const [Color(0x44FFFDF5), Color(0x00FFFDF5)],
-        const [0, 1],
-      );
-    final borderPaint = Paint()
-      ..color = const Color(0xA6795C40)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = math.max(1.1, size.x * 0.005);
-
-    canvas.drawRRect(
-      rrect.shift(Offset(size.x * 0.022, size.y * 0.026)),
-      shadowPaint,
-    );
-    canvas.drawRRect(rrect, paperPaint);
-    canvas.drawRRect(rrect, glowPaint);
-    canvas.drawRRect(rrect, borderPaint);
   }
 }
 
@@ -7192,59 +5965,4 @@ class _TaskPanelPushPinComponent extends PositionComponent {
     canvas.drawCircle(center, radius * 0.72, innerPaint);
     canvas.drawCircle(center, radius, borderPaint);
   }
-}
-
-// ignore: unused_element
-class _IconTileStyle {
-  const _IconTileStyle({
-    required this.fill,
-    required this.border,
-    required this.shadow,
-    required this.iconBg,
-    required this.iconFg,
-    required this.label,
-  });
-
-  final Color fill;
-  final Color border;
-  final Color shadow;
-  final Color iconBg;
-  final Color iconFg;
-  final Color label;
-}
-
-// ignore: unused_element
-Color _applyOpacity(Color color, double opacity) {
-  return color.withValues(alpha: (color.a * opacity).clamp(0, 1).toDouble());
-}
-
-// ignore: unused_element
-void _drawCenteredText(
-  Canvas canvas, {
-  required String text,
-  required Offset center,
-  required double fontSize,
-  required Color color,
-  FontWeight weight = FontWeight.w700,
-}) {
-  final textPainter = TextPainter(
-    text: TextSpan(
-      text: text,
-      style: TextStyle(
-        color: color,
-        fontSize: fontSize,
-        fontWeight: weight,
-        height: 1,
-      ),
-    ),
-    textDirection: TextDirection.ltr,
-  )..layout();
-
-  textPainter.paint(
-    canvas,
-    Offset(
-      center.dx - textPainter.width / 2,
-      center.dy - textPainter.height / 2,
-    ),
-  );
 }

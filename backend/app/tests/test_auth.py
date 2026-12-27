@@ -1,7 +1,8 @@
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from typing import Any
 
 import pytest
@@ -19,6 +20,8 @@ from app.services.apple_identity import (
     AppleIdentityVerificationError,
     get_apple_identity_verifier,
 )
+from app.services.sms_rate_limiter import SmsRateLimiter, SmsRateLimitError
+from app.services.sms_verification import SmsVerificationError
 from app.services.user_public_id import allocate_public_id
 from app.tests import conftest
 
@@ -94,6 +97,35 @@ def test_send_sms_code_success(client: TestClient, fake_sms_client: Any) -> None
     assert response.status_code == 200
     assert response.json() == {"cooldown_seconds": 60}
     assert fake_sms_client.sent_phones == ["13800000001"]
+
+
+def test_sms_send_reserves_slot_and_releases_on_failure(
+    client: TestClient, fake_sms_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = Event(), Event()
+    original = fake_sms_client.send_code
+
+    def blocked_send(phone: str) -> str:
+        if entered.is_set():
+            return str(original(phone))
+        entered.set()
+        assert release.wait(timeout=10)
+        raise SmsVerificationError("provider unavailable")
+
+    monkeypatch.setattr(fake_sms_client, "send_code", blocked_send)
+    path, data = "/api/auth/sms-code", {"phone": "13800000001"}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, path, json=data)
+        try:
+            assert entered.wait(timeout=10)
+            duplicate = client.post(path, json=data)
+            assert duplicate.status_code == 429
+            assert int(duplicate.headers["Retry-After"]) > 0
+        finally:
+            release.set()
+        assert pending.result().status_code == 502
+    assert client.post(path, json=data).status_code == 200
+    assert fake_sms_client.sent_phones == [data["phone"]]
 
 
 def test_send_sms_code_rejects_invalid_phone(client: TestClient) -> None:
@@ -395,6 +427,33 @@ def test_me_invalid_token(client: TestClient) -> None:
 def test_sms_rate_limiter_can_be_reset_for_test_isolation() -> None:
     auth_api.sms_rate_limiter.reset()
     assert auth_api.sms_rate_limiter.retry_after_send("13800000001", "testclient") == 0
+
+
+def test_sms_limits_expire_and_success_does_not_reset_other_phones() -> None:
+    now = datetime.now(UTC)
+    limiter = SmsRateLimiter(
+        send_cooldown_seconds=4000,
+        phone_send_limit_per_hour=1,
+        ip_send_limit_per_hour=2,
+        phone_verify_failure_limit=2,
+        ip_verify_failure_limit=2,
+        verify_failure_window_seconds=60,
+        now=lambda: now,
+    )
+    limiter.attempt("a", "ip", lambda: None, verify=False)
+    limiter.attempt("a", "ip", lambda: False, verify=True)
+    limiter.attempt("b", "ip", lambda: True, verify=True)
+    limiter.attempt("c", "ip", lambda: False, verify=True)
+    with pytest.raises(SmsRateLimitError) as error:
+        limiter.attempt("b", "ip", lambda: True, verify=True)
+    assert error.value.retry_after == 60
+    now += timedelta(seconds=60)
+    assert limiter.attempt("b", "ip", lambda: True, verify=True)
+    now += timedelta(seconds=3600)
+    assert limiter.retry_after_send("a", "ip") == 340
+    assert limiter.retry_after_send("a", "ip") == 340
+    now += timedelta(seconds=340)
+    assert limiter.retry_after_send("a", "ip") == 0
 
 
 class _FakeAppleVerifier:

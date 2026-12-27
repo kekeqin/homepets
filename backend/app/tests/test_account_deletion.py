@@ -4,7 +4,8 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 from app.core.config import settings
@@ -166,3 +167,56 @@ def test_remove_from_legacy_family_preserves_other_households(
     assert db.execute(text("SELECT count(*) FROM user_items")).scalar_one() == (
         1 if erase_account else 2
     )
+
+
+def test_erasure_locks_tasks_before_history_like_concurrent_edits(
+    client: TestClient, db: Session
+) -> None:
+    """Prevent deletion and legacy snapshot updates waiting on each other's locks."""
+    from app.services.account_deletion import delete_account
+
+    engine = db.get_bind()
+    if engine.dialect.name != "postgresql":
+        pytest.skip("PostgreSQL row lock ordering")
+    headers = login(client)
+    uid = client.get("/api/auth/me", headers=headers).json()["id"]
+    fid = client.post("/api/personal/family", headers=headers).json()["family_id"]
+    task = Task(title="旧记录", family_id=fid)
+    db.add(task)
+    db.flush()
+    task_id = task.id
+    assert task_id is not None
+    db.add(TaskCompletion(task_id=task_id, member_id=uid))
+    db.commit()
+    checked = False
+
+    def check_order(conn: object, cursor: object, sql: str, *args: object) -> None:
+        nonlocal checked
+        if not sql.startswith("DELETE FROM task_completions"):
+            return
+        # A member that already holds its user lock may still need to check a
+        # pet's family foreign key. Do not make it wait for the family lock.
+        with Session(engine) as other:
+            assert (
+                other.execute(
+                    text("SELECT id FROM families WHERE id=:fid FOR KEY SHARE NOWAIT"), {"fid": fid}
+                ).scalar_one()
+                == fid
+            )
+        # Joining the family and editing a task both require an exclusive lock.
+        # Neither may slip in while the dependent rows are being removed.
+        for statement, row_id in (
+            ("SELECT id FROM families WHERE id=:id FOR UPDATE NOWAIT", fid),
+            ("SELECT id FROM tasks WHERE id=:id FOR UPDATE NOWAIT", task_id),
+        ):
+            with Session(engine) as other, pytest.raises(OperationalError) as error:
+                other.execute(text(statement), {"id": row_id})
+            assert getattr(error.value.orig, "pgcode", None) == "55P03"
+        checked = True
+
+    event.listen(engine, "before_cursor_execute", check_order)
+    try:
+        delete_account(db, uid)
+    finally:
+        event.remove(engine, "before_cursor_execute", check_order)
+    assert checked

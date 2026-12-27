@@ -64,6 +64,7 @@ class _PickStarPetButtonState extends State<PickStarPetButton> {
     if (!_canTap) {
       return;
     }
+    final route = ModalRoute.of(context);
     Feedback.forTap(context);
     setState(() {
       _pressed = true;
@@ -77,7 +78,8 @@ class _PickStarPetButtonState extends State<PickStarPetButton> {
         _pressed = false;
         _tapPending = false;
       });
-      widget.onPressed?.call();
+      // A dismissed dialog can remain mounted through its exit animation.
+      if (route == null || route.isCurrent) widget.onPressed?.call();
     });
   }
 

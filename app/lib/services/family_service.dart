@@ -22,6 +22,7 @@ class FamilyService {
   FamilyService(this._apiClient);
 
   final ApiClient _apiClient;
+  final _submissions = <String, Future<int?>>{};
 
   /// Keep the same submission on retry if the connection drops after settlement.
   Future<int?> submitCompletion({
@@ -29,10 +30,24 @@ class FamilyService {
     required int familyId,
     required int memberId,
     required int taskId,
-  }) async {
-    final prefs = await SharedPreferences.getInstance();
+  }) {
     final key =
         'pending_completion_${accountId}_${familyId}_${taskId}_$memberId';
+    return _submissions.putIfAbsent(
+      key,
+      () => _submit(key, accountId, taskId, memberId).whenComplete(() {
+        _submissions.remove(key);
+      }),
+    );
+  }
+
+  Future<int?> _submit(
+    String key,
+    int accountId,
+    int taskId,
+    int memberId,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
     var submission = prefs.getString(key);
     if (submission == null) {
       final random = Random.secure();

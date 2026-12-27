@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from uuid import uuid4
 
-from sqlalchemy import Index, UniqueConstraint
+from sqlalchemy import Index, UniqueConstraint, text
 from sqlmodel import Field, SQLModel
 
 
@@ -46,11 +46,23 @@ class PetDay(SQLModel, table=True):
     gentle: bool = False
 
 
+# Repeats never award a second keepsake. Older workers left the marker NULL.
+DISCOVERY_ROWS = text("answer IS NOT NULL AND new_keepsake IS NOT FALSE")
+
+
 class Journey(SQLModel, table=True):
     __table_args__ = (
         UniqueConstraint("user_id", "day"),
         Index("ix_journey_user_page", "user_id", "id"),
         Index("ix_journey_user_story", "user_id", "story"),
+        Index(
+            "ix_journey_discoveries",
+            "user_id",
+            "story",
+            "id",
+            sqlite_where=DISCOVERY_ROWS,
+            postgresql_where=DISCOVERY_ROWS,
+        ),
     )
     id: int | None = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="companion.user_id")

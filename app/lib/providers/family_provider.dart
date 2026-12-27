@@ -45,6 +45,10 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
   final FamilyService _familyService;
 
   int _generation = 0;
+
+  /// Changes on account or family switches, including a switch back.
+  int get generation => _generation;
+
   int _loadVersion = 0;
   int _nameRevision = 0;
   bool _hasLoaded = false;
@@ -90,13 +94,7 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
     final versionOfName = _nameRevision;
     final scope = _scope;
     if (scope == null) {
-      state = state.copyWith(
-        loading: false,
-        hasFamily: false,
-        familyName: '家庭',
-        members: const <FamilyMemberViewData>[],
-        errorMessage: null,
-      );
+      state = const FamilyScreenState(loading: false);
       return;
     }
 
@@ -130,9 +128,7 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
     }
   }
 
-  Future<void> refresh() async {
-    await loadFamily();
-  }
+  Future<void> refresh() => loadFamily();
 
   Future<FamilyMemberViewData> addMember(String nickname) async {
     final scope = _requireWritableFamily();
@@ -159,7 +155,7 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
       petName: petName,
     );
     _ensureCurrent(scope);
-    var member = FamilyMemberViewData.fromJson(memberMap);
+    final member = FamilyMemberViewData.fromJson(memberMap);
 
     if (member.petType == null) {
       await _familyService.assignMemberPet(
@@ -171,16 +167,11 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
       );
     }
 
-    _ensureCurrent(scope);
-    await loadFamily();
-    _ensureCurrent(scope);
-    for (final loadedMember in state.members) {
-      if (loadedMember.id == member.id) {
-        member = loadedMember;
-        break;
-      }
-    }
-    return member;
+    await _refreshAfterWrite(scope);
+    return state.members.firstWhere(
+      (m) => m.id == member.id,
+      orElse: () => member,
+    );
   }
 
   Future<void> assignMemberPet({
@@ -196,9 +187,7 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
       petType: petType,
       petName: petName,
     );
-    _ensureCurrent(scope);
-    await loadFamily();
-    _ensureCurrent(scope);
+    await _refreshAfterWrite(scope);
   }
 
   Future<void> deleteMember({required int memberId}) async {
@@ -208,9 +197,7 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
       familyId: scope.family,
       memberId: memberId,
     );
-    _ensureCurrent(scope);
-    await loadFamily();
-    _ensureCurrent(scope);
+    await _refreshAfterWrite(scope);
   }
 
   Future<void> updateMemberAvatar({
@@ -223,6 +210,10 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
       memberId: memberId,
       avatarUrl: avatarUrl,
     );
+    await _refreshAfterWrite(scope);
+  }
+
+  Future<void> _refreshAfterWrite(_FamilyScope scope) async {
     _ensureCurrent(scope);
     await refreshInBackground();
     _ensureCurrent(scope);

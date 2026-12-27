@@ -122,6 +122,21 @@ def test_get_family_normalizes_legacy_default_family_name(client: TestClient, db
     assert response.json()["name"] == "Admin的家"
 
 
+def test_family_rejects_blank_names_before_writing(client: TestClient, db: Session) -> None:
+    _create_admin(db)
+    token = _login(client)
+    me = _get_me(client, token)
+    headers = _auth_header(token)
+    family = f"/api/families/{me['family_id']}"
+    for field in ("name", "pet_title"):
+        assert client.put(family, json={field: "\u3000"}, headers=headers).status_code == 422
+    for body in ({"nickname": "  "}, {"nickname": "小星", "pet_type": "cat", "pet_name": "\t"}):
+        assert client.post(f"{family}/members", json=body, headers=headers).status_code == 422
+    for body in ({"nickname": "  "}, {"avatar_url": "a\x00b"}):
+        assert client.put(f"/api/users/{me['id']}", headers=headers, json=body).status_code == 422
+    assert len(client.get(family, headers=headers).json()["members"]) == 1
+
+
 def test_add_member_success_requires_pet_selection(client: TestClient, db: Session) -> None:
     _create_admin(db)
     token = _login(client)

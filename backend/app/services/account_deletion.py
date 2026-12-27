@@ -3,7 +3,8 @@ from sqlmodel import Session, col, select
 
 from app.models import Family, Pet, Subscription, Task, TaskCompletion, User
 from app.models.identity_sequence import reserve_existing_ids
-from app.services.personal_service import erase_space_rows, lock_account
+from app.services.personal_service import erase_space_rows
+from app.services.user_lock import lock_user
 
 _legacy_events = table(
     "pet_history_events", column("pet_id"), column("owner_id"), column("family_id")
@@ -28,12 +29,21 @@ def erase_pets(
 
 def delete_account(db: Session, uid: int) -> None:
     """Erase the account and owned family profiles in one transaction."""
-    lock_account(db, uid)
+    lock_user(db, uid)
     for name in ("users", "families"):
         reserve_existing_ids(db.connection(), name)
 
     families = select(Family.id).where(Family.owner_id == uid)
     family_tasks = select(Task.id).where(col(Task.family_id).in_(families))
+    if db.get_bind().dialect.name == "postgresql":
+        # Freeze additions first. Match the member -> task -> history order of
+        # settlements and edits before erasing any dependent records.
+        # NO KEY UPDATE blocks joins (FOR UPDATE) but lets a member already
+        # holding its own row finish the foreign-key check for a new pet.
+        db.exec(families.order_by(col(Family.id)).with_for_update(key_share=True)).all()
+        members = select(User.id).where(col(User.family_id).in_(families))
+        db.exec(members.order_by(col(User.id)).with_for_update()).all()
+        db.exec(family_tasks.order_by(col(Task.id)).with_for_update()).all()
     children = db.exec(
         select(User.id).where(
             col(User.family_id).in_(families),

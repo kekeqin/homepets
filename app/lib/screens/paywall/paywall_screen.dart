@@ -214,7 +214,7 @@ class _PaywallContentState extends ConsumerState<PaywallContent> {
     if (buyer == null || !buyer.isAdmin || !current.isAvailable) return;
     if (package != null) {
       if (!current.canPurchase ||
-          (ref.read(subscriptionProvider).status?.isPremiumActive ?? true)) {
+          !ref.read(subscriptionProvider).canStartPurchase) {
         return;
       }
       // Offerings can change while the store is reconnecting. Charge only the displayed product and price.
@@ -248,6 +248,10 @@ class _PaywallContentState extends ConsumerState<PaywallContent> {
     final awaitingSync =
         !active && store.isPremiumActive && status?.status != 'blocked';
     final offerPlans = !active && !awaitingSync;
+    final needsRefresh =
+        offerPlans &&
+        status?.status != 'blocked' &&
+        !subscription.canStartPurchase;
     final busy = submitting || store.isPurchasing || store.isRestoring;
     final loading = store.isInitializing || store.isLoadingOfferings;
     final plans = _visiblePlans(store);
@@ -283,7 +287,10 @@ class _PaywallContentState extends ConsumerState<PaywallContent> {
           'subscription_grace_period' => '账单处于宽限期，请更新付款方式',
           'subscription_expired' => '会员已到期，可续订以探索新的主题',
           'offline_unverified_or_expired' => '请联网确认会员状态',
-          _ => null,
+          _ =>
+            needsRefresh && !subscription.isLoading
+                ? '暂时无法确认会员状态，请刷新后重试。'
+                : null,
         };
     return Material(
       color: colors.surface,
@@ -396,7 +403,9 @@ class _PaywallContentState extends ConsumerState<PaywallContent> {
                         ),
                       ),
                     ),
-                  if (awaitingSync || subscription.error != null)
+                  if (awaitingSync ||
+                      needsRefresh ||
+                      subscription.error != null)
                     TextButton(
                       onPressed: busy || subscription.isLoading
                           ? null
@@ -439,9 +448,7 @@ class _PaywallContentState extends ConsumerState<PaywallContent> {
                       onPressed:
                           !busy &&
                               !loading &&
-                              !subscription.isLoading &&
-                              status != null &&
-                              status.status != 'blocked' &&
+                              subscription.canStartPurchase &&
                               store.canPurchase &&
                               buyer?.isAdmin == true
                           ? () => _storeAction(package: selected)

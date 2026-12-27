@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import ColumnElement, Index
+from sqlalchemy import ColumnElement, Index, func, text
 from sqlmodel import Field, SQLModel, col
 
 
@@ -18,12 +18,21 @@ class Task(SQLModel, table=True):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+_missing_snapshot = text("title_snapshot IS NULL OR points_snapshot IS NULL")
+
+
 class TaskCompletion(SQLModel, table=True):
     __tablename__ = "task_completions"
     __table_args__ = (
         Index("uq_completion_submission", "member_id", "task_id", "submission_id", unique=True),
         Index("ix_completion_task_status_time", "task_id", "status", "created_at", "member_id"),
         Index("ix_completion_member_time", "member_id", "created_at", "id"),
+        Index(
+            "ix_completion_missing_snapshot",
+            "task_id",
+            sqlite_where=_missing_snapshot,
+            postgresql_where=_missing_snapshot,
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)
@@ -37,12 +46,16 @@ class TaskCompletion(SQLModel, table=True):
     points_snapshot: int | None = None
 
     @classmethod
-    def in_task_family(cls, family_id: int) -> ColumnElement[bool]:
+    def in_task_family(cls, family_id: int | ColumnElement[int]) -> ColumnElement[bool]:
         """Select this family's tasks and anonymous older rows with a missing task."""
-        return (col(Task.family_id) == family_id) | (
+        # Only fall back to legacy rows if the outer join found no family.
+        # Keeping this as one predicate also avoids estimating the hit rate
+        # from unrelated households when scanning a single member's history.
+        return func.coalesce(
+            col(Task.family_id) == family_id,
             col(Task.id).is_(None)
             & col(cls.title_snapshot).is_(None)
-            & col(cls.points_snapshot).is_(None)
+            & col(cls.points_snapshot).is_(None),
         )
 
     def recorded_title(self, task: Task | None) -> str:

@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -5,6 +6,7 @@ from sqlmodel import Session
 
 from app.models.pet import Pet
 from app.models.user import User
+from app.services.pet_service import VALID_SELECTABLE_PET_TYPES, build_pet_response
 
 
 def _setup_family(client: TestClient, db: Session) -> tuple[str, int, int]:
@@ -83,6 +85,23 @@ def test_list_pets_shows_owner(client: TestClient, db: Session) -> None:
     pets = _get_pets(client, token, family_id)
     assert len(pets) == 1
     assert pets[0]["owner_nickname"] == "Ming"
+    assert pets[0]["next_level_image"] == "assets/images/pets/grow/cat/growing/sitting.webp"
+
+
+def test_level_preview_matches_next_growth_stage_and_stops_at_max_level() -> None:
+    for species in VALID_SELECTABLE_PET_TYPES:
+        pet = Pet(id=1, owner_id=1, family_id=1, name="团团", pet_type=species)
+        for level in range(1, 6):
+            pet.level = level
+            preview = build_pet_response(pet, "小星").next_level_image
+            if level == 5:
+                assert preview is None
+            else:
+                stage = "growing" if level < 3 else "companion"
+                assert preview and preview.startswith(f"assets/images/pets/grow/{species}/{stage}/")
+                assert preview.endswith(".webp")
+    legacy = Pet(id=1, owner_id=1, family_id=1, name="团团", pet_type="legacy")
+    assert build_pet_response(legacy, "小星").next_level_image is None
 
 
 def test_list_pets_excludes_pet_when_owner_left_family(
@@ -145,6 +164,7 @@ def test_pet_history_returns_owner_task_completions(client: TestClient, db: Sess
 
     history = response.json()
     assert len(history) == 1
+    assert datetime.fromisoformat(history[0]["created_at"]).tzinfo is not None
     assert history[0]["event_type"] == "task"
     assert history[0]["task_title"] == "Read picture book"
     assert history[0]["title"] == "Read picture book"

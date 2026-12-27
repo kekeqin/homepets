@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart' hide FamilyNotifier;
 import 'package:go_router/go_router.dart';
 
 import '../../core/api_error_helper.dart';
@@ -216,10 +216,6 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     }
   }
 
-  Future<AddMemberFlowResult?> _showAddMemberFlowDialog() async {
-    return showAddMemberFlowDialog(context);
-  }
-
   bool get _isReadOnlyAfterTrial {
     return ref.read(coreMutationBlockedProvider);
   }
@@ -277,9 +273,10 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
+    final generation = _generation;
     _didAutoPromptCurrentUserPet = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _selectingPetMemberId != null) {
+      if (!_isCurrent(generation) || _selectingPetMemberId != null) {
         return;
       }
       _onMissingPetTap(ref.read(authProvider), member, autoPrompt: true);
@@ -317,60 +314,41 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     );
   }
 
-  bool _canEditAvatarForMember(
-    AuthState authState,
-    FamilyMemberViewData member, {
-    bool ignoreTrialBlock = false,
-  }) {
-    if (!ignoreTrialBlock && _isReadOnlyAfterTrial) {
-      return false;
+  int get _generation => ref.read(familyProvider.notifier).generation;
+  bool _isCurrent(int generation) => mounted && generation == _generation;
+
+  bool _canEditAvatarForMember(AuthState auth, FamilyMemberViewData member) =>
+      auth.user?.id == member.id || auth.user?.isAdmin == true;
+
+  bool _canDeleteMember(AuthState auth, FamilyMemberViewData member) =>
+      auth.user?.isAdmin == true && auth.user?.id != member.id;
+
+  // A dialog may outlive a family switch, even a switch back to the same ID.
+  Future<void> _saveMemberChange(
+    int generation, {
+    required ValueChanged<bool> setBusy,
+    required Future<String> Function(FamilyNotifier) save,
+    required String failure,
+    bool refreshProfile = false,
+    bool reloadOnError = false,
+  }) async {
+    if (!_isCurrent(generation)) return;
+    setState(() => setBusy(true));
+    try {
+      final message = await save(ref.read(familyProvider.notifier));
+      if (!_isCurrent(generation)) return;
+      if (refreshProfile) await ref.read(authProvider.notifier).refreshUser();
+      if (!_isCurrent(generation)) return;
+      final synced = ref.read(familyProvider).errorMessage == null;
+      _showTopNotice(synced ? message : '$message，家庭资料暂未同步，请下拉刷新');
+    } catch (error) {
+      if (!_isCurrent(generation)) return;
+      if (reloadOnError) await _loadFamily();
+      if (!mounted || generation != _generation) return;
+      showFriendlyApiErrorSnackBar(context, error, fallbackMessage: failure);
+    } finally {
+      if (mounted) setState(() => setBusy(false));
     }
-
-    final user = authState.user;
-    if (user == null) {
-      return false;
-    }
-
-    if (user.id == member.id) {
-      return true;
-    }
-
-    return user.isAdmin;
-  }
-
-  bool _canDeleteMember(AuthState authState, FamilyMemberViewData member) {
-    final user = authState.user;
-    if (_isReadOnlyAfterTrial || user == null || !user.isAdmin) {
-      return false;
-    }
-    return user.id != member.id;
-  }
-
-  bool _canDeleteMemberIgnoringTrial(
-    AuthState authState,
-    FamilyMemberViewData member,
-  ) {
-    final user = authState.user;
-    if (user == null || !user.isAdmin) {
-      return false;
-    }
-    return user.id != member.id;
-  }
-
-  bool _canAssignPetForMember(
-    AuthState authState,
-    FamilyMemberViewData member,
-  ) {
-    if (_isReadOnlyAfterTrial || _selectingPetMemberId != null) {
-      return false;
-    }
-
-    final user = authState.user;
-    if (user == null) {
-      return false;
-    }
-
-    return user.id == member.id || user.isAdmin;
   }
 
   Future<void> _onMissingPetTap(
@@ -385,13 +363,15 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
-    if (!_canAssignPetForMember(authState, member)) {
+    if (_selectingPetMemberId != null) return;
+    if (authState.user?.isAdmin != true) {
       if (!autoPrompt) {
         _showTopNotice('请家长为成员选择宠物');
       }
       return;
     }
 
+    final generation = _generation;
     final draft = await showSelectPetFlowDialog(
       context,
       memberName: member.nickname,
@@ -400,44 +380,21 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
-    setState(() => _selectingPetMemberId = member.id);
-
-    try {
-      await ref
-          .read(familyProvider.notifier)
-          .assignMemberPet(
-            memberId: member.id,
-            petType: draft.petType,
-            petName: draft.petName,
-          );
-      if (!mounted) {
-        return;
-      }
-      if (authState.user?.id == member.id) {
-        await ref.read(authProvider.notifier).refreshUser();
-      }
-      if (!mounted) {
-        return;
-      }
-      _showTopNotice('${member.nickname} 已领养 ${draft.petName}');
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      await _loadFamily();
-      if (!mounted) {
-        return;
-      }
-      showFriendlyApiErrorSnackBar(
-        context,
-        error,
-        fallbackMessage: '选择宠物失败，请稍后重试',
-      );
-    } finally {
-      if (mounted && _selectingPetMemberId == member.id) {
-        setState(() => _selectingPetMemberId = null);
-      }
-    }
+    await _saveMemberChange(
+      generation,
+      setBusy: (busy) => _selectingPetMemberId = busy ? member.id : null,
+      refreshProfile: authState.user?.id == member.id,
+      reloadOnError: true,
+      failure: '选择宠物失败，请稍后重试',
+      save: (family) async {
+        await family.assignMemberPet(
+          memberId: member.id,
+          petType: draft.petType,
+          petName: draft.petName,
+        );
+        return '${member.nickname} 已领养 ${draft.petName}';
+      },
+    );
   }
 
   Future<void> _onAvatarEditTap(
@@ -454,6 +411,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
+    final generation = _generation;
     final pickedAvatar = await showMemberAvatarPickerSheet(
       context,
       nickname: member.nickname,
@@ -463,35 +421,19 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
-    setState(() => _updatingAvatarMemberId = member.id);
-
-    try {
-      await ref
-          .read(familyProvider.notifier)
-          .updateMemberAvatar(memberId: member.id, avatarUrl: pickedAvatar);
-      if (!mounted) return;
-      if (authState.user?.id == member.id) {
-        await ref.read(authProvider.notifier).refreshUser();
-      }
-      if (!mounted) {
-        return;
-      }
-      final synced = ref.read(familyProvider).errorMessage == null;
-      _showTopNotice(synced ? '头像已更新' : '头像已保存，家庭资料暂未同步，请下拉刷新');
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      showFriendlyApiErrorSnackBar(
-        context,
-        error,
-        fallbackMessage: '头像更新失败，请稍后重试',
-      );
-    } finally {
-      if (mounted && _updatingAvatarMemberId == member.id) {
-        setState(() => _updatingAvatarMemberId = null);
-      }
-    }
+    await _saveMemberChange(
+      generation,
+      setBusy: (busy) => _updatingAvatarMemberId = busy ? member.id : null,
+      refreshProfile: authState.user?.id == member.id,
+      failure: '头像更新失败，请稍后重试',
+      save: (family) async {
+        await family.updateMemberAvatar(
+          memberId: member.id,
+          avatarUrl: pickedAvatar,
+        );
+        return '头像已更新';
+      },
+    );
   }
 
   Future<void> _onMemberLongPress(
@@ -507,6 +449,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
+    final generation = _generation;
     final confirm = await showDeleteMemberDialog(
       context,
       memberName: member.nickname,
@@ -515,28 +458,15 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
-    setState(() => _deletingMemberId = member.id);
-
-    try {
-      await ref.read(familyProvider.notifier).deleteMember(memberId: member.id);
-      if (!mounted) {
-        return;
-      }
-      _showTopNotice('已删除${member.nickname}');
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      showFriendlyApiErrorSnackBar(
-        context,
-        error,
-        fallbackMessage: '删除成员失败，请稍后重试',
-      );
-    } finally {
-      if (mounted && _deletingMemberId == member.id) {
-        setState(() => _deletingMemberId = null);
-      }
-    }
+    await _saveMemberChange(
+      generation,
+      setBusy: (busy) => _deletingMemberId = busy ? member.id : null,
+      failure: '删除成员失败，请稍后重试',
+      save: (family) async {
+        await family.deleteMember(memberId: member.id);
+        return '已删除${member.nickname}';
+      },
+    );
   }
 
   Future<void> _onAddMemberTap(
@@ -564,60 +494,49 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
-    final draft = await _showAddMemberFlowDialog();
+    final generation = _generation;
+    final draft = await showAddMemberFlowDialog(context);
     if (draft == null) {
       return;
     }
 
-    setState(() => _addingMember = true);
-
-    try {
-      final notifier = ref.read(familyProvider.notifier);
-      final member = await notifier.addMemberWithPet(
-        nickname: draft.nickname,
-        petType: draft.petType,
-        petName: draft.petName,
-      );
-      if (!mounted) {
-        return;
-      }
-
-      _showTopNotice('已添加${member.nickname}，并领养了${draft.petName}');
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      await _loadFamily();
-      if (!mounted) {
-        return;
-      }
-      showFriendlyApiErrorSnackBar(
-        context,
-        error,
-        fallbackMessage: '添加成员失败，请稍后重试',
-      );
-    } finally {
-      if (mounted) {
-        setState(() => _addingMember = false);
-      }
-    }
+    await _saveMemberChange(
+      generation,
+      setBusy: (busy) => _addingMember = busy,
+      reloadOnError: true,
+      failure: '添加成员失败，请稍后重试',
+      save: (family) async {
+        final member = await family.addMemberWithPet(
+          nickname: draft.nickname,
+          petType: draft.petType,
+          petName: draft.petName,
+        );
+        return '已添加${member.nickname}，并领养了${draft.petName}';
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final authState = ref.watch(authProvider);
     final familyState = ref.watch(familyProvider);
-    final readOnlyAfterTrial = ref.watch(coreMutationBlockedProvider);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _maybePromptCurrentUserPetSelection();
+    ref.listen(authProvider.select((s) => (s.user?.id, s.user?.familyId)), (
+      _,
+      _,
+    ) {
+      _didAutoPromptCurrentUserPet = false;
+      _topNoticeEntry?.remove();
+      _topNoticeEntry = null;
     });
+    if (!ref.watch(coreMutationBlockedProvider) &&
+        !_didAutoPromptCurrentUserPet) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _maybePromptCurrentUserPetSelection(),
+      );
+    }
 
     if (widget.embedded) {
-      return _buildBody(
-        authState,
-        familyState,
-        readOnlyAfterTrial: readOnlyAfterTrial,
-      );
+      return _buildBody(authState, familyState);
     }
 
     final content = DecoratedBox(
@@ -628,24 +547,13 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
           colors: [_FamilyPalette.pageTop, _FamilyPalette.pageBottom],
         ),
       ),
-      child: SafeArea(
-        bottom: false,
-        child: _buildBody(
-          authState,
-          familyState,
-          readOnlyAfterTrial: readOnlyAfterTrial,
-        ),
-      ),
+      child: SafeArea(bottom: false, child: _buildBody(authState, familyState)),
     );
 
     return Scaffold(backgroundColor: _FamilyPalette.pageBottom, body: content);
   }
 
-  Widget _buildBody(
-    AuthState authState,
-    FamilyScreenState familyState, {
-    required bool readOnlyAfterTrial,
-  }) {
+  Widget _buildBody(AuthState authState, FamilyScreenState familyState) {
     if (!authState.isAuthenticated) {
       return const FamilyHintCard(title: '请先登录', message: '登录后可查看家庭成员。');
     }
@@ -716,17 +624,13 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
                     onPetTap: _openPetDetail,
                     onMissingPetTap: (member) =>
                         _onMissingPetTap(authState, member),
-                    canEditAvatar: (member) => _canEditAvatarForMember(
-                      authState,
-                      member,
-                      ignoreTrialBlock: readOnlyAfterTrial,
-                    ),
+                    canEditAvatar: (member) =>
+                        _canEditAvatarForMember(authState, member),
                     onAvatarEditTap: (member) =>
                         _onAvatarEditTap(authState, member),
                     updatingAvatarMemberId: _updatingAvatarMemberId,
-                    canDeleteMember: (member) => readOnlyAfterTrial
-                        ? _canDeleteMemberIgnoringTrial(authState, member)
-                        : _canDeleteMember(authState, member),
+                    canDeleteMember: (member) =>
+                        _canDeleteMember(authState, member),
                     onMemberLongPress: (member) =>
                         _onMemberLongPress(authState, member),
                   ),

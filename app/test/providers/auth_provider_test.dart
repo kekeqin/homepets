@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pickstarpet/core/api_client.dart';
@@ -9,6 +10,7 @@ import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/services/apple_sign_in_service.dart';
 import 'package:pickstarpet/services/auth_service.dart';
+import 'package:pickstarpet/services/personal_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -107,6 +109,18 @@ void main() {
     expect(notifier.state.isAuthenticated, isFalse);
   });
 
+  test('主动退出遇到本机存储故障时隐藏个人资料并在登录页提醒', () async {
+    authService.tokenCompleter.complete('token');
+    authService.getMeCompleter.complete(user);
+    await _flushMicrotasks();
+    expect(notifier.state.isAuthenticated, isTrue);
+    authService.failLogout = true;
+    await notifier.logout();
+    expect(notifier.state.isAuthenticated, isFalse);
+    expect(notifier.state.user, isNull);
+    expect(notifier.state.error, contains('本机登录信息'));
+  });
+
   test('服务端已注销后即使本地退出报错仍能正常结束并清理旧账号', () async {
     SharedPreferences.setMockInitialValues({
       'home_space_1': '/personal',
@@ -136,6 +150,90 @@ void main() {
     final result = await notifier.sendSmsCode('13800000001');
     expect(result, isNull);
     expect(notifier.state.error, contains('频繁'));
+  });
+
+  test('凭据读取异常时结束启动等待，允许重新登录', () async {
+    authService.tokenCompleter.completeError(StateError('设备暂时不可用'));
+    await _flushMicrotasks();
+    expect(notifier.state.isInitialized, isTrue);
+    expect(notifier.state.isAuthenticated, isFalse);
+    expect(notifier.state.error, isNotEmpty);
+    expect(authService.logoutCalls, 0);
+    authService.getMeCompleter.complete(user);
+    expect(await notifier.login('13800000001', '123456'), isTrue);
+    expect(notifier.state.error, isNull);
+  });
+
+  test('短信回执晚于登录成功，不覆盖新账号状态', () async {
+    authService.tokenCompleter.complete(null);
+    authService.getMeCompleter.complete(user);
+    await _flushMicrotasks();
+    final sms = authService.pendingSms = Completer<SmsCodeSendResult>();
+    final sending = notifier.sendSmsCode('13800000001');
+    await notifier.loginWithApple();
+    sms.completeError(StateError('offline'));
+    expect(await sending, isNull);
+    expect(notifier.state.user, user);
+    expect(notifier.state.error, isNull);
+  });
+
+  test('短信登录正在验证时不会同时开启另一种登录', () async {
+    authService.tokenCompleter.complete(null);
+    await _flushMicrotasks();
+    authService.getMeCompleter.complete(user);
+    final first = notifier.login('13800000001', '123456');
+    expect(await notifier.loginWithApple(), isFalse);
+    expect(await first, isTrue);
+    expect(authService.getMeCalls, 1);
+  });
+
+  test('换号后旧个人空间操作仍绑定原用户，旧缓存不能载入新账号数据', () async {
+    final container = ProviderContainer(
+      overrides: [authServiceProvider.overrideWithValue(authService)],
+    );
+    addTearDown(container.dispose);
+    final auth = container.read(authProvider.notifier);
+    authService.tokenCompleter.complete(null);
+    authService.getMeCompleter.complete(user);
+    await auth.login('13800000001', '123456');
+    final old = container.read(personalServiceProvider);
+    old.dio.interceptors
+      ..clear()
+      ..add(
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            handler.resolve(
+              Response(requestOptions: request, data: <String, dynamic>{}),
+            );
+          },
+        ),
+      );
+    authService.getMeCompleter = Completer<User>()
+      ..complete(
+        User(id: 2, publicId: 'A12345', nickname: '家长', role: 'admin'),
+      );
+    await auth.login('13800000002', '123456');
+    final current = container.read(personalServiceProvider);
+    expect(current.options().extra?['expectedUserId'], 2);
+    expect(old.options().extra?['expectedUserId'], 1);
+    await expectLater(
+      container.read(personalHomeProvider(1).future),
+      throwsStateError,
+    );
+  });
+
+  test('续期仍在等待时手动获取账号，完成后不再重复读取', () async {
+    authService.expiresAt = DateTime.now().toUtc().add(const Duration(days: 1));
+    final renewal = authService.renewal = Completer<void>();
+    authService.tokenCompleter.complete('token');
+    await _flushMicrotasks();
+    expect(authService.getMeCalls, 0);
+    authService.getMeCompleter.complete(user);
+    await notifier.refreshUser();
+    renewal.complete();
+    await _flushMicrotasks();
+    expect(authService.getMeCalls, 1);
+    expect(notifier.state.user, user);
   });
 
   test('goes to signed-out state when no saved token exists', () async {
@@ -208,6 +306,8 @@ class _HarnessAuthService extends AuthService {
 
   final tokenCompleter = Completer<String?>();
   var getMeCompleter = Completer<User>();
+  Completer<SmsCodeSendResult>? pendingSms;
+  Completer<void>? renewal;
   DateTime? expiresAt = DateTime.now().toUtc().add(const Duration(days: 20));
   Object? getMeError;
   int getMeCalls = 0;
@@ -234,6 +334,7 @@ class _HarnessAuthService extends AuthService {
 
   @override
   Future<SmsCodeSendResult> sendSmsCode({required String phone}) async {
+    if (pendingSms != null) return pendingSms!.future;
     final request = RequestOptions(path: '/api/auth/sms');
     throw DioException(
       requestOptions: request,
@@ -249,7 +350,9 @@ class _HarnessAuthService extends AuthService {
   Future<DateTime?> getTokenExpiresAt() async => expiresAt;
 
   @override
-  Future<void> refreshAccessTokenIfNeeded({DateTime? now}) async {}
+  Future<void> refreshAccessTokenIfNeeded({DateTime? now}) async {
+    await renewal?.future;
+  }
 
   @override
   Future<User> getMe() async {

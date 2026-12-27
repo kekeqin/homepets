@@ -392,6 +392,8 @@ Future<void> nextFrame(WidgetTester tester) async {
 }
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
   testWidgets('下拉刷新、定时同步和切回前台共用进行中的首页请求', (tester) async {
     final api = _PersonalApi()..adopted = true;
     await tester.pumpWidget(

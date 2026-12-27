@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/screens/personal/personal_screen.dart';
 import 'package:pickstarpet/services/personal_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _SettingsApi extends Fake implements PersonalService {
   @override
@@ -10,6 +11,8 @@ class _SettingsApi extends Fake implements PersonalService {
 }
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
   testWidgets('小屏大字号下，家庭入口可见，删除操作收在数据管理中', (tester) async {
     tester.view.physicalSize = const Size(320, 568);
     tester.view.devicePixelRatio = 1;

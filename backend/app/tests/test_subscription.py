@@ -643,3 +643,144 @@ def test_membership_dates_preserve_utc_across_database_and_app(
     assert datetime.fromisoformat(data["subscription_expires_at"]) == expiry
     for field in ["trial_started_at", "trial_ends_at", "last_verified_at"]:
         assert datetime.fromisoformat(data[field]).tzinfo is not None
+
+
+@pytest.mark.parametrize("mode", ["webhook", "stale", "purchase", "conflict"])
+def test_slow_store_reply_cannot_replace_newer_membership(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from sqlalchemy import event
+
+    token = _login(client)
+    sub = _subscription(db)
+    identity, sid = sub.revenuecat_app_user_id, sub.id
+    monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "test")
+    writes: list[str] = []
+
+    def record_lock(conn: object, cursor: object, sql: str, *args: object) -> None:
+        if "UPDATE subscriptions" in sql or "FOR UPDATE" in sql:
+            writes.append(sql)
+
+    webhook = mode == "webhook"
+    calls = 0
+    purchase: dict[str, object] = {
+        "subscriber": {
+            "entitlements": {"premium": {"product_identifier": "lifetime", "expires_date": None}}
+        }
+    }
+    empty: dict[str, object] = {"subscriber": {"entitlements": {}}}
+
+    def lookup(key: str) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        assert key == identity
+        if calls == 1:
+            assert not writes, "A database write lock was held during the store call"
+        elif mode != "conflict":
+            return purchase
+        assert calls <= 2
+        with Session(db.get_bind()) as other:
+            current = other.get(Subscription, sid)
+            assert current
+            if mode != "purchase":
+                current.status = "subscribed_active"
+                current.product_id = "lifetime"
+            current.last_event_id = "newer"
+            current.updated_at = datetime.now(UTC) + timedelta(seconds=calls)
+            other.add(current)
+            other.commit()
+        return purchase if mode == "purchase" else empty
+
+    module = "app.services.subscription_service" if webhook else "app.api.subscription"
+    monkeypatch.setattr(f"{module}.fetch_revenuecat_customer_info", lookup)
+    event.listen(db.get_bind(), "before_cursor_execute", record_lock)
+    try:
+        if webhook:
+            response = client.post(
+                "/api/revenuecat/webhook",
+                headers={"Authorization": "test"},
+                json={"event": {"app_user_id": identity, "type": "EXPIRATION", "id": "older"}},
+            )
+            assert response.status_code == 409
+        else:
+            response = client.post("/api/subscription/sync", headers=_auth_header(token))
+            if mode == "conflict":
+                assert response.status_code == 409
+            else:
+                assert response.json()["subscription"]["is_premium_active"]
+            assert calls == 2
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", record_lock)
+    db.refresh(sub)
+    assert sub.status == "subscribed_active" and sub.last_event_id == "newer"
+
+
+def test_undated_expiration_cannot_undo_a_verified_renewal(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    sub = _subscription(db)
+    now = datetime.now(UTC)
+    common = {"app_user_id": sub.revenuecat_app_user_id, "product_id": "monthly"}
+
+    def send(**fields: object) -> bool:
+        result = client.post(
+            "/api/revenuecat/webhook",
+            headers={"Authorization": "test"},
+            json={"event": {**common, **fields}},
+        )
+        result.raise_for_status()
+        return bool(result.json()["processed"])
+
+    assert send(
+        id="ok",
+        type="RENEWAL",
+        event_timestamp_ms=int(now.timestamp() * 1000),
+        expires_at=(now + timedelta(days=30)).isoformat(),
+    )
+    for stamp in (None, "bad", True, 10**400, "0001-01-01T00:00:00+14:00"):
+        assert not send(
+            id="old",
+            type="EXPIRATION",
+            event_timestamp_ms=stamp,
+            expires_at=(now - timedelta(days=1)).isoformat(),
+        )
+    db.refresh(sub)
+    assert sub.status == "subscribed_active" and sub.last_event_id == "ok"
+    assert send(
+        id="refund",
+        type="EXPIRATION",
+        event_timestamp_ms=int(now.timestamp() * 1000) + 1,
+        expires_at=now.isoformat(),
+    )
+    assert send(id="extend", type="RENEWAL", expires_at=(now + timedelta(days=60)).isoformat())
+    db.refresh(sub)
+    assert sub.status == "subscribed_active" and sub.last_event_id == "extend"
+
+
+def test_renewal_without_event_id_still_orders_expiration_by_time(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.api.subscription.settings.REVENUECAT_WEBHOOK_AUTH", "test")
+    _login(client)
+    sub = _subscription(db)
+    now = datetime.now(UTC)
+    stamp = int(now.timestamp() * 1000)
+    for kind, time, days, processed in [
+        ("RENEWAL", stamp, 30, True),
+        ("EXPIRATION", stamp - 1, -1, False),
+        ("EXPIRATION", stamp, -1, False),
+        ("EXPIRATION", stamp + 1, -1, True),
+    ]:
+        payload = {
+            "app_user_id": sub.revenuecat_app_user_id,
+            "type": kind,
+            "product_id": "monthly",
+            "event_timestamp_ms": time,
+            "expires_at": (now + timedelta(days=days)).isoformat(),
+        }
+        response = client.post(
+            "/api/revenuecat/webhook", headers={"Authorization": "test"}, json={"event": payload}
+        )
+        assert response.json()["processed"] is processed

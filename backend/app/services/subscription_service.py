@@ -1,17 +1,20 @@
 import json
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib import error, parse, request
 
 from fastapi import HTTPException, status
-from sqlalchemy import update
 from sqlmodel import Session, col, select
 
 from app.core.config import settings
+from app.core.database import lock_row
+from app.core.time import as_utc as as_utc
 from app.models.family import Family
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.schemas.subscription import SubscriptionStatusResponse
+from app.services.user_lock import lock_user
 
 REVENUECAT_PURCHASE_EVENTS = {
     "INITIAL_PURCHASE",
@@ -26,13 +29,6 @@ REVENUECAT_BLOCKING_EVENTS = {"EXPIRATION", "CANCELLATION"}
 def now_utc() -> datetime:
     """Return the server authorization clock in UTC."""
     return datetime.now(UTC)
-
-
-def as_utc(value: datetime) -> datetime:
-    """Normalize SQLite-naive datetimes and provider datetimes to UTC."""
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
 
 
 def owned_family_id(db: Session, user: User) -> int | None:
@@ -57,17 +53,7 @@ def ensure_subscription_for_user(db: Session, user: User) -> Subscription:
     subscription = existing_subscription(db, user)
     if subscription is not None:
         return subscription
-    current_user: User | None = db.execute(
-        update(User)
-        .where(col(User.id) == user.account_id)
-        .values(points=User.points)
-        .returning(User)
-        .execution_options(populate_existing=True)
-    ).scalar_one_or_none()
-    if current_user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="账号已注销，请重新登录"
-        )
+    current_user = lock_user(db, user.account_id)
     subscription = existing_subscription(db, current_user)
     if subscription is not None:
         return subscription
@@ -231,14 +217,37 @@ def sync_subscription_from_customer_payload(
     subscription.updated_at = current_time
 
 
-def lock_subscription(db: Session, subscription: Subscription) -> None:
-    """Refresh a store record under a write lock before reconciling its entitlements."""
-    db.execute(
-        update(Subscription)
-        .where(col(Subscription.id) == subscription.id)
-        .values(updated_at=Subscription.updated_at)
-    )
-    db.refresh(subscription)
+def fetch_store_snapshots(
+    db: Session,
+    subscriptions: Sequence[Subscription],
+    fetch: Callable[[str], dict[str, Any] | None],
+    *,
+    webhook: bool = False,
+) -> list[tuple[Subscription, dict[str, Any] | None]]:
+    """Fetch outside the transaction, then lock in ID order and reject stale store replies."""
+    # A conflicting commit might be older OR newer than our store response.
+    # Refresh manually once. For webhooks, let the sender retry the entire event.
+    for _ in range(1 if webhook else 2):
+        versions = [sub.model_dump() for sub in subscriptions]
+        # Release the connection while all lookups (including transfers) run.
+        db.rollback()
+        payloads = [fetch(row["revenuecat_app_user_id"]) for row in versions]
+        results = []
+        for row, payload in zip(versions, payloads, strict=True):
+            current = lock_row(
+                db,
+                Subscription,
+                col(Subscription.id) == row["id"],
+                sqlite_column=col(Subscription.updated_at),
+            )
+            if not current or current.revenuecat_app_user_id != row["revenuecat_app_user_id"]:
+                raise HTTPException(409, "购买账号已变更，请重试")
+            if current.model_dump() != row:
+                break
+            results.append((current, payload))
+        else:
+            return results
+    raise HTTPException(409, "会员状态已更新，请重试")
 
 
 def fetch_revenuecat_customer_info(app_user_id: str) -> dict[str, Any] | None:
@@ -312,23 +321,26 @@ def apply_revenuecat_event(
             return None, False
         matches = [owner]
     event_id = _string_or_none(event.get("id") or event.get("event_id"))
+    entitlements = event.get("entitlement_ids")
+    targets = [
+        sub
+        for sub in matches
+        if sub.provider != "admin"
+        and sub.status != "blocked"
+        and not (event_id and sub.last_event_id == event_id)
+        and (
+            kind == "TRANSFER"
+            or not isinstance(entitlements, list)
+            or sub.entitlement_id in entitlements
+        )
+    ]
+    if not targets:
+        return (matches[0] if matches else None), False
+
     changed = False
-    for sub in matches:
-        lock_subscription(db, sub)
-        if (
-            sub.provider == "admin"
-            or sub.status == "blocked"
-            or (event_id and sub.last_event_id == event_id)
-        ):
-            continue
-        entitlements = event.get("entitlement_ids")
-        if (
-            kind != "TRANSFER"
-            and isinstance(entitlements, list)
-            and sub.entitlement_id not in entitlements
-        ):
-            continue
-        snapshot = fetch_revenuecat_customer_info(sub.revenuecat_app_user_id)
+    for sub, snapshot in fetch_store_snapshots(
+        db, targets, fetch_revenuecat_customer_info, webhook=True
+    ):
         if snapshot is not None:
             sync_subscription_from_customer_payload(sub, snapshot)
         elif kind == "TRANSFER":
@@ -347,12 +359,19 @@ def _apply_dated_event(sub: Subscription, event: dict[str, Any], kind: str) -> b
     """Handle dated single-owner notifications when the subscriber API is unavailable."""
     current_time = now_utc()
     stamp = _parse_datetime(event.get("event_timestamp_ms"))
-    if (
-        stamp
-        and sub.last_event_id
-        and sub.last_verified_at
-        and stamp < as_utc(sub.last_verified_at)
-    ):
+    if event.get("event_timestamp_ms") is not None and stamp is None:
+        return False
+    verified = sub.status in {
+        "subscribed_active",
+        "subscription_grace_period",
+        "subscription_expired",
+    }
+    previous = (
+        as_utc(sub.last_verified_at)
+        if sub.last_verified_at and (verified or sub.last_event_id)
+        else None
+    )
+    if stamp and previous and stamp < previous:
         return False
     expires = _parse_datetime(
         event.get("expiration_at_ms")
@@ -370,6 +389,13 @@ def _apply_dated_event(sub: Subscription, event: dict[str, Any], kind: str) -> b
         grace = _parse_datetime(event.get("grace_period_expiration_at_ms"))
         if grace and grace > expires:
             expires = grace
+    # Without event order, an older receipt must not shorten verified coverage.
+    if (
+        (stamp is None or stamp == previous)
+        and sub.status in {"subscribed_active", "subscription_grace_period"}
+        and (sub.expires_at is None or expires < as_utc(sub.expires_at))
+    ):
+        return False
     sub.status = (
         "subscription_expired"
         if expires <= current_time
@@ -434,8 +460,10 @@ def _parse_datetime(value: Any) -> datetime | None:
     if isinstance(value, datetime):
         return as_utc(value)
     if isinstance(value, int | float):
-        timestamp = value / 1000 if value > 10_000_000_000 else value
+        if isinstance(value, bool):
+            return None
         try:
+            timestamp = value / 1000 if value > 10_000_000_000 else value
             return datetime.fromtimestamp(timestamp, UTC)
         except (ValueError, OverflowError, OSError):
             return None
@@ -443,7 +471,7 @@ def _parse_datetime(value: Any) -> datetime | None:
         normalized = value.replace("Z", "+00:00")
         try:
             return as_utc(datetime.fromisoformat(normalized))
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     return None
 

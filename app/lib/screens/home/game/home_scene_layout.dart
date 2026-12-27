@@ -88,19 +88,14 @@ class HomeSceneLayoutRect {
     return HomeSceneLayoutRect(
       centerX: _readDouble(json, 'centerX'),
       centerY: _readDouble(json, 'centerY'),
-      width: _readDouble(json, 'width'),
-      height: _readDouble(json, 'height'),
+      width: _readSize(json, 'width'),
+      height: _readSize(json, 'height'),
     );
   }
 }
 
-Map<String, dynamic> _readMap(Map<String, dynamic> json, String key) {
-  final value = json[key];
-  if (value is Map<String, dynamic>) {
-    return value;
-  }
-  throw FormatException('Home scene layout "$key" must be an object.');
-}
+Map<String, dynamic> _readMap(Map<String, dynamic> json, String key) =>
+    _asObject(json[key], key);
 
 Map<String, dynamic> _asObject(Object? value, String path) {
   if (value is Map<String, dynamic>) {
@@ -109,12 +104,18 @@ Map<String, dynamic> _asObject(Object? value, String path) {
   throw FormatException('Home scene layout "$path" must be an object.');
 }
 
-double _readDouble(Map<String, dynamic> json, String key) {
-  final value = json[key];
-  if (value is num) {
+double _readDouble(Map<String, dynamic> json, String key, [double? fallback]) {
+  final value = json[key] ?? fallback;
+  if (value is num && value.isFinite) {
     return value.toDouble();
   }
-  throw FormatException('Home scene layout "$key" must be a number.');
+  throw FormatException('Home scene layout "$key" must be a finite number.');
+}
+
+double _readSize(Map<String, dynamic> json, String key, [double? fallback]) {
+  final size = _readDouble(json, key, fallback);
+  if (size > 0) return size;
+  throw FormatException('Home scene layout "$key" must be positive.');
 }
 
 class HomePetPositions {
@@ -145,15 +146,19 @@ class HomePetPositions {
         'Home pet positions "candidates" must be a list.',
       );
     }
-    final assignmentOrder = json['assignmentOrder'];
-    return HomePetPositions(
-      candidates: List<HomePetCandidatePosition>.unmodifiable(
-        candidates.indexed.map(
-          (entry) => HomePetCandidatePosition.fromJson(
-            _asObject(entry.$2, 'candidates.${entry.$1}'),
-          ),
+    final positions = List<HomePetCandidatePosition>.unmodifiable(
+      candidates.indexed.map(
+        (entry) => HomePetCandidatePosition.fromJson(
+          _asObject(entry.$2, 'candidates.${entry.$1}'),
         ),
       ),
+    );
+    if (!positions.any((position) => position.placementEnabled)) {
+      throw const FormatException('No enabled home pet positions.');
+    }
+    final assignmentOrder = json['assignmentOrder'];
+    return HomePetPositions(
+      candidates: positions,
       assignmentOrder: assignmentOrder is List
           ? List<int>.unmodifiable(assignmentOrder.whereType<int>())
           : const <int>[],
@@ -192,8 +197,8 @@ class HomePetCandidatePosition {
       name: json['name']?.toString(),
       centerX: _readDouble(json, 'centerX'),
       centerY: _readDouble(json, 'centerY'),
-      widthScale: _readOptionalDouble(json, 'widthScale', 1),
-      heightScale: _readOptionalDouble(json, 'heightScale', 1),
+      widthScale: _readSize(json, 'widthScale', 1),
+      heightScale: _readSize(json, 'heightScale', 1),
       preferRestPose: _readOptionalBool(json, 'preferRestPose'),
       preferSitPose: _readOptionalBool(json, 'preferSitPose'),
       placementEnabled: _readOptionalBool(
@@ -231,25 +236,10 @@ class HomePetContactShadowPosition {
       widthFactor: _readDouble(json, 'widthFactor'),
       heightFactor: _readDouble(json, 'heightFactor'),
       centerYFactor: _readDouble(json, 'centerYFactor'),
-      opacity: _readOptionalDouble(json, 'opacity', 0.18),
-      blurSigmaFactor: _readOptionalDouble(json, 'blurSigmaFactor', 0.06),
+      opacity: _readDouble(json, 'opacity', 0.18).clamp(0.0, 1.0),
+      blurSigmaFactor: _readDouble(json, 'blurSigmaFactor', 0.06),
     );
   }
-}
-
-double _readOptionalDouble(
-  Map<String, dynamic> json,
-  String key,
-  double fallback,
-) {
-  final value = json[key];
-  if (value == null) {
-    return fallback;
-  }
-  if (value is num) {
-    return value.toDouble();
-  }
-  throw FormatException('Home scene layout "$key" must be a number.');
 }
 
 int? _readOptionalInt(Map<String, dynamic> json, String key) {

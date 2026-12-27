@@ -21,6 +21,9 @@ def test_retrying_goal_creation_keeps_one_occurrence_and_stays_in_its_space(
 
     first = save()
     assert save() == first
+    for conflict in ({"title": "喝水"}, {"weekdays": "135"}):
+        response = client.post(base + "/goals", headers=target, json={**request, **conflict})
+        assert response.status_code == 409
     done = f"{base}/goals/{first}/complete"
     assert client.post(done, headers=headers).json() == {
         "ok": True,
@@ -54,6 +57,12 @@ def test_adoption_creates_only_the_chosen_starter_and_retry_preserves_it(
     request = {"name": "团团", "first_goal": {"title": title, "weekdays": "1234567"}}
     for _ in range(2):
         client.post(base + "/adopt", headers=headers, json=request).raise_for_status()
+    normalized = {"name": "团团", "first_goal": {"title": title, "weekdays": "7654321"}}
+    client.post(base + "/adopt", headers=headers, json=normalized).raise_for_status()
+    conflict = client.post(base + "/adopt", headers=headers, json={"name": "另一只伙伴"})
+    assert conflict.status_code == 409
+    other_goal = {"name": "团团", "first_goal": {"title": title, "weekdays": "1"}}
+    assert client.post(base + "/adopt", headers=headers, json=other_goal).status_code == 409
     home = client.get(base, headers=headers).json()
     assert (home["experience"], home["energy"], home["needed"]) == (0, 0, 1)
     assert [(g["title"], g["weekdays"], g["visible"], g["done"]) for g in home["goals"]] == [
@@ -73,6 +82,21 @@ def test_starter_is_optional_and_an_invalid_choice_cannot_partially_adopt(
     assert client.post(base + "/adopt", headers=headers, json=invalid).status_code == 422
     assert client.get(base, headers=headers).json()["adopted"] is False
     client.post(base + "/adopt", headers=headers, json={"name": "团团"}).raise_for_status()
+    assert client.get(base, headers=headers).json()["goals"] == []
+
+
+def test_personal_write_rejects_invalid_database_values(client: TestClient) -> None:
+    headers = login(client)
+    base = "/api/personal"
+    assert client.post(base + "/adopt", headers=headers, json={"name": "星\0芽"}).status_code == 422
+    client.post(base + "/adopt", headers=headers, json={"name": "星芽"}).raise_for_status()
+    assert (
+        client.post(base + "/goals", headers=headers, json={"title": "喝\0水"}).status_code == 422
+    )
+    huge = 2**70
+    assert client.post(f"{base}/goals/{huge}/complete", headers=headers).status_code == 422
+    assert client.post(f"{base}/journeys/{huge}/read", headers=headers).status_code == 422
+    assert client.get(f"{base}/journeys?before={huge}", headers=headers).status_code == 422
     assert client.get(base, headers=headers).json()["goals"] == []
 
 

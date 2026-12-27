@@ -4,13 +4,14 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import and_, delete, func, or_, update
+from sqlalchemy import Date, Integer, and_, bindparam, delete, func, or_
 from sqlalchemy.orm import aliased
-from sqlalchemy.sql import Select
 from sqlmodel import Session, col, select
 
+from app.core.database import commit_snapshot
 from app.models.identity_sequence import reserve_existing_ids
 from app.models.personal import (
+    DISCOVERY_ROWS,
     CheckIn,
     Companion,
     DailyGoal,
@@ -25,15 +26,6 @@ from app.models.personal import (
 from app.models.user import User
 from app.services import personal_catalog as catalog
 from app.services.subscription_service import as_utc, calculate_status, ensure_subscription_for_user
-
-
-def lock_account(db: Session, uid: int) -> None:
-    """Serialize balance and daily changes across workers on SQLite and PostgreSQL."""
-    locked_id = db.execute(
-        update(User).where(col(User.id) == uid).values(points=User.points).returning(col(User.id))
-    ).scalar_one_or_none()
-    if locked_id is None:
-        raise HTTPException(401, "账号已注销，请重新登录")
 
 
 def companion(db: Session, uid: int) -> Companion:
@@ -75,45 +67,52 @@ def scheduled_today(db: Session, goal: DailyGoal, day: date) -> bool:
     return _scheduled(goal, day, checked_yesterday)
 
 
-def _goal_views(db: Session, uid: int, day: date) -> list[dict[str, Any]]:
-    """Read today's goals and their check-ins together, including completed one-offs."""
-    previous = aliased(CheckIn)
-    rows = db.exec(
-        select(DailyGoal, CheckIn.goal_id, previous.goal_id)
-        .outerjoin(
-            CheckIn,
-            and_(col(CheckIn.goal_id) == col(DailyGoal.id), col(CheckIn.day) == day),
-        )
-        .outerjoin(
-            previous,
-            and_(
-                col(DailyGoal.deferred_until) == day,
-                col(previous.goal_id) == col(DailyGoal.id),
-                col(previous.day) == day - timedelta(days=1),
-            ),
-        )
-        .where(
-            DailyGoal.user_id == uid,
-            or_(col(DailyGoal.finished).is_(False), col(CheckIn.goal_id).is_not(None)),
-        )
-        .order_by(col(DailyGoal.id))
+# Reuse immutable statements on every home refresh. Only bound values vary by request.
+_UID = bindparam("uid", type_=Integer)
+_DAY = bindparam("day", type_=Date)
+_PREVIOUS = aliased(CheckIn)
+_GOALS = (
+    select(DailyGoal, CheckIn.goal_id, _PREVIOUS.goal_id, Companion.experience)
+    .join_from(DailyGoal, Companion)
+    .outerjoin(CheckIn, and_(col(CheckIn.goal_id) == col(DailyGoal.id), col(CheckIn.day) == _DAY))
+    .outerjoin(
+        _PREVIOUS,
+        and_(
+            col(DailyGoal.deferred_until) == _DAY,
+            col(_PREVIOUS.goal_id) == col(DailyGoal.id),
+            col(_PREVIOUS.day) == bindparam("yesterday", type_=Date),
+        ),
     )
-    return [
+    .where(
+        col(DailyGoal.user_id) == _UID,
+        or_(col(DailyGoal.finished).is_(False), col(CheckIn.goal_id).is_not(None)),
+    )
+    .order_by(col(DailyGoal.id))
+)
+
+
+def _goal_views(db: Session, pet: Companion, day: date) -> tuple[list[dict[str, Any]], int]:
+    """Read experience and goals from the same snapshot in case another device just checked in."""
+    params = {"uid": pet.user_id, "day": day, "yesterday": day - timedelta(days=1)}
+    rows = db.exec(_GOALS, params=params).all()
+    goals = [
         {
             **goal.model_dump(),
             "done": today is not None,
             "visible": today is not None or _scheduled(goal, day, yesterday is not None),
         }
-        for goal, today, yesterday in rows
+        for goal, today, yesterday, _ in rows
     ]
+    return goals, rows[0][3] if rows else pet.experience
 
 
-def _star_total(uid: int) -> Select[tuple[int]]:
-    return select(func.coalesce(func.sum(StarEntry.amount), 0)).where(StarEntry.user_id == uid)
+_STAR_TOTAL = select(func.coalesce(func.sum(StarEntry.amount), 0)).where(
+    col(StarEntry.user_id) == _UID
+)
 
 
 def balance(db: Session, uid: int) -> int:
-    return int(db.execute(_star_total(uid)).scalar_one())
+    return int(db.execute(_STAR_TOTAL, {"uid": uid}).scalar_one())
 
 
 def set_equipped(db: Session, owned: Possession, wear: bool) -> None:
@@ -126,7 +125,6 @@ def set_equipped(db: Session, owned: Possession, wear: bool) -> None:
             listing = catalog.SHOP.get(other.item)
             if listing and listing[1] == slot and other.item != owned.item:
                 other.equipped = False
-                db.add(other)
     owned.equipped = wear
     db.add(owned)
 
@@ -172,66 +170,54 @@ def journey_page(
     return {"journeys": views, "next_before": views[-1]["id"] if more else None}
 
 
-def _companion_summary(
-    db: Session, uid: int, day: date
-) -> tuple[Companion, bool, Journey | None] | None:
-    """Return one row per companion, even without a daily setting or answered story."""
-    latest_answer = (
-        select(Journey.id)
-        .where(Journey.user_id == uid, col(Journey.answer).is_not(None))
-        .order_by(col(Journey.id).desc())
-        .limit(1)
-        .correlate(None)
-        .scalar_subquery()
+_LATEST_ANSWER = (
+    select(Journey.id)
+    .where(col(Journey.user_id) == _UID, col(Journey.answer).is_not(None))
+    .order_by(col(Journey.id).desc())
+    .limit(1)
+    .correlate(None)
+    .scalar_subquery()
+)
+_SUMMARY = (
+    select(Companion, PetDay.gentle, Journey)
+    .select_from(Companion)
+    .outerjoin(PetDay, and_(col(PetDay.user_id) == col(Companion.user_id), col(PetDay.day) == _DAY))
+    .outerjoin(Journey, col(Journey.id) == _LATEST_ANSWER)
+    .where(col(Companion.user_id) == _UID)
+)
+# Prefer an explicit award to the earliest legacy reply, even when stories were read late.
+_AWARD_RANK = func.row_number().over(
+    partition_by=col(Journey.story),
+    order_by=(col(Journey.new_keepsake).desc().nulls_last(), col(Journey.id)),
+)
+_AWARDS = (
+    select(Journey, _AWARD_RANK.label("rank"))
+    .where(col(Journey.user_id) == _UID, DISCOVERY_ROWS)
+    .subquery()
+)
+_DISCOVERIES = select(aliased(Journey, _AWARDS)).where(_AWARDS.c.rank == 1)
+# The ledger and wardrobe must reflect the same purchase, even with an empty wardrobe.
+_WARDROBE = (
+    select(
+        Companion.companion_id, _STAR_TOTAL.scalar_subquery(), Possession.item, Possession.equipped
     )
-    summary = db.exec(
-        select(Companion, PetDay.gentle, Journey)
-        .select_from(Companion)
-        .outerjoin(
-            PetDay,
-            and_(col(PetDay.user_id) == col(Companion.user_id), col(PetDay.day) == day),
-        )
-        .outerjoin(Journey, col(Journey.id) == latest_answer)
-        .where(Companion.user_id == uid)
-    ).one_or_none()
-    if summary is None:
-        return None
-    pet, gentle, memory = summary
-    return pet, bool(gentle), memory
+    .select_from(Companion)
+    .outerjoin(Possession, col(Possession.user_id) == col(Companion.user_id))
+    .where(col(Companion.user_id) == _UID)
+)
 
 
 def home(db: Session, user: User, day: date, journey_limit: int | None = None) -> dict[str, Any]:
     """Load today's personal space, including memories outside the requested journey page."""
     uid = user.account_id
-    summary = _companion_summary(db, uid, day)
+    summary = db.exec(_SUMMARY, params={"uid": uid, "day": day}).one_or_none()
     if summary is None:
         return {"adopted": False, "starter_goals": catalog.TEMPLATES[:3]}
     pet, gentle, memory = summary
-    goals = _goal_views(db, uid, day)
+    goals, experience = _goal_views(db, pet, day)
     page = journey_page(db, uid, limit=journey_limit)
-    first_discoveries = (
-        select(
-            func.coalesce(
-                func.min(Journey.id).filter(col(Journey.new_keepsake).is_(True)),
-                func.min(Journey.id).filter(col(Journey.new_keepsake).is_(None)),
-            )
-        )
-        .where(Journey.user_id == uid, col(Journey.answer).is_not(None))
-        .group_by(col(Journey.story))
-    )
-    discoveries = db.exec(select(Journey).where(col(Journey.id).in_(first_discoveries))).all()
-    # Read the ledger and items in one snapshot, including a companion with an empty wardrobe.
-    wardrobe = db.exec(
-        select(
-            Companion.companion_id,
-            _star_total(uid).scalar_subquery(),
-            Possession.item,
-            Possession.equipped,
-        )
-        .select_from(Companion)
-        .outerjoin(Possession, col(Possession.user_id) == col(Companion.user_id))
-        .where(Companion.user_id == uid)
-    ).all()
+    discoveries = db.exec(_DISCOVERIES, params={"uid": uid}).all()
+    wardrobe = db.exec(_WARDROBE, params={"uid": uid}).all()
     if not wardrobe:
         return {"adopted": False}
     if wardrobe[0][0] != pet.companion_id:
@@ -245,10 +231,10 @@ def home(db: Session, user: User, day: date, journey_limit: int | None = None) -
         "companion_id": pet.companion_id,
         "adopted_on": pet.adopted_on,
         "name": pet.name,
-        "experience": pet.experience,
+        "experience": experience,
         "day": day,
         "stars": wardrobe[0][1],
-        "gentle": gentle,
+        "gentle": bool(gentle),
         "energy": sum(goal["done"] for goal in goals),
         "needed": catalog.GENTLE_GOALS if gentle or not page["journeys"] else catalog.NORMAL_GOALS,
         "templates": catalog.TEMPLATES,
@@ -272,9 +258,10 @@ def home(db: Session, user: User, day: date, journey_limit: int | None = None) -
     }
 
 
-def _departure_conditions(db: Session, uid: int, day: date, now: datetime) -> tuple[bool, bool]:
-    """Check departure rules and return whether this is the first trip and a gentle day."""
-    trips = select(Journey.id).where(Journey.user_id == uid)
+def _departure_conditions(
+    db: Session, uid: int, day: date, now: datetime, place: int
+) -> tuple[bool, bool, int]:
+    """Check departure rules and select the next story for this destination."""
     # Only the threshold matters. Stop after enough qualifying check-ins.
     checkins = (
         select(CheckIn.goal_id)
@@ -283,21 +270,25 @@ def _departure_conditions(db: Session, uid: int, day: date, now: datetime) -> tu
         .limit(max(catalog.GENTLE_GOALS, catalog.NORMAL_GOALS))
         .subquery()
     )
-    in_transit, has_trips, gentle, energy = db.exec(
+    start = place * 14
+    last_return, gentle, energy, visits = db.exec(
         select(
-            trips.where(Journey.returns_at > now).exists(),
-            trips.exists(),
+            select(func.max(Journey.returns_at)).where(Journey.user_id == uid).scalar_subquery(),
             select(PetDay.gentle).where(PetDay.user_id == uid, PetDay.day == day).scalar_subquery(),
             select(func.count()).select_from(checkins).scalar_subquery(),
+            select(func.count())
+            .select_from(Journey)
+            .where(Journey.user_id == uid, Journey.story >= start, Journey.story < start + 14)
+            .scalar_subquery(),
         )
     ).one()
-    if in_transit:
+    if last_return is not None and as_utc(last_return) > now:
         raise HTTPException(409, "伙伴还在路上")
-    first = not has_trips
+    first = last_return is None
     needed = catalog.GENTLE_GOALS if gentle or first else catalog.NORMAL_GOALS
     if energy < needed:
         raise HTTPException(409, "再完成一件小事，就离出发更近了")
-    return first, bool(gentle)
+    return first, bool(gentle), start + visits % 14
 
 
 def start_trip(db: Session, user: User, day: date, place: int) -> Journey:
@@ -311,36 +302,33 @@ def start_trip(db: Session, user: User, day: date, place: int) -> Journey:
             raise HTTPException(409, "今天已经为伙伴选择了其他目的地")
         return existing
     now = datetime.now(UTC)
-    first, gentle = _departure_conditions(db, uid, day, now)
+    first, gentle, story = _departure_conditions(db, uid, day, now, place)
     if place and not premium(db, user):
         raise HTTPException(403, "这个地点需要主题会员")
-    count = db.exec(
-        select(func.count())
-        .select_from(Journey)
-        .where(
-            Journey.user_id == uid, Journey.story >= place * 14, Journey.story < (place + 1) * 14
-        )
-    ).one()
-    index = count % 14
     trip = Journey(
         user_id=uid,
         day=day,
-        story=place * 14 + index,
+        story=story,
         returns_at=now + timedelta(minutes=0 if first else catalog.TRAVEL_MINUTES),
         stars=catalog.GENTLE_STARS if gentle else catalog.NORMAL_STARS,
     )
-    db.add(trip)
-    db.commit()
-    db.refresh(trip)
-    return trip
+    return commit_snapshot(db, trip)
 
 
-def respond(db: Session, uid: int, trip_id: int, answer: int, day: date) -> Journey:
+def read_story(
+    db: Session, uid: int, trip_id: int, day: date, answer: int | None = None
+) -> Journey:
+    """Mark a returned story as read and optionally settle its first reply once."""
     trip = db.get(Journey, trip_id)
     if not trip or trip.user_id != uid:
         raise HTTPException(404, "没有找到这段旅行")
     if as_utc(trip.returns_at) > datetime.now(UTC):
         raise HTTPException(409, "伙伴还在路上")
+    if answer is None:
+        if trip.read_on is not None:
+            return trip
+        trip.read_on = day
+        return commit_snapshot(db, trip)
     if trip.answer is not None:
         if trip.answer != answer:
             raise HTTPException(409, "这段故事已经选过另一句回应了")
@@ -352,9 +340,7 @@ def respond(db: Session, uid: int, trip_id: int, answer: int, day: date) -> Jour
     if trip.new_keepsake:
         db.add(Possession(user_id=uid, item=item))
     db.add(StarEntry(user_id=uid, reference=f"journey/{trip_id}", amount=trip.stars))
-    db.add(trip)
-    db.commit()
-    return trip
+    return commit_snapshot(db, trip)
 
 
 def erase_space_rows(db: Session, uid: int) -> None:

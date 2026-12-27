@@ -16,7 +16,7 @@ from app.services.subscription_service import (
     build_subscription_status,
     ensure_subscription_for_user,
     fetch_revenuecat_customer_info,
-    lock_subscription,
+    fetch_store_snapshots,
     sync_subscription_from_customer_payload,
 )
 
@@ -39,17 +39,17 @@ def sync_subscription(
     current_user: User = Depends(get_current_user),
 ) -> SubscriptionSyncResponse:
     subscription = ensure_subscription_for_user(db, current_user)
-    lock_subscription(db, subscription)
-    customer_payload = fetch_revenuecat_customer_info(subscription.revenuecat_app_user_id)
+    [(subscription, customer_payload)] = fetch_store_snapshots(
+        db, [subscription], fetch_revenuecat_customer_info
+    )
     if customer_payload is not None:
         sync_subscription_from_customer_payload(subscription, customer_payload)
-    db.add(subscription)
+    result = build_subscription_status(subscription)
     db.commit()
-    db.refresh(subscription)
     return SubscriptionSyncResponse(
         synced=True,
         message="订阅状态已刷新。",
-        subscription=build_subscription_status(subscription),
+        subscription=result,
     )
 
 

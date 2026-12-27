@@ -6,168 +6,106 @@ const List<String> selectablePetTypes = <String>[
   'turtle',
 ];
 
-const String _petAvatarAssetBasePath = 'assets/images/pets/grow/';
-const String _petHomeAssetBasePath = 'images/pets/grow/';
-
 enum PetGrowthStage { baby, growing, companion }
 
-const Map<PetGrowthStage, String> _petGrowthStagePathSegments =
-    <PetGrowthStage, String>{
-      PetGrowthStage.baby: 'baby',
-      PetGrowthStage.growing: 'growing',
-      PetGrowthStage.companion: 'companion',
-    };
+const _homeBase = 'images/pets/grow/';
+const _lyingSittingSleeping = ['lying.webp', 'sitting.webp', 'sleeping.webp'];
+const _lyingSittingStage = ['lying.webp', 'sitting.webp', 'stage.webp'];
+const _lyingSleepingStage = ['lying.webp', 'sleeping.webp', 'stage.webp'];
 
-const Map<String, List<String>> _petPoseVariants = <String, List<String>>{
-  'cat': <String>[
-    'cat/growing/lying.webp',
-    'cat/growing/sitting.webp',
-    'cat/growing/sleeping.webp',
-  ],
-  'dog': <String>[
-    'dog/growing/lying.webp',
-    'dog/growing/sitting.webp',
-    'dog/growing/sleeping.webp',
-  ],
-  'hamster': <String>[
-    'hamster/growing/standing.webp',
-    'hamster/growing/sitting.webp',
-    'hamster/growing/sleeping.webp',
-  ],
-  'rabbit': <String>[
-    'rabbit/growing/lying.webp',
-    'rabbit/growing/sitting.webp',
-    'rabbit/growing/sleeping.webp',
-  ],
-  'turtle': <String>[
-    'turtle/growing/crawling.webp',
-    'turtle/growing/sitting.webp',
-    'turtle/growing/sleeping.webp',
-  ],
+// 姿势顺序决定同一只宠物显示的默认头像。
+const _artwork = {
+  'cat': (
+    label: '小猫',
+    baby: _lyingSittingStage,
+    growing: _lyingSittingSleeping,
+    companion: ['sitting.webp', 'stage.webp', 'stretching.webp'],
+  ),
+  'dog': (
+    label: '小狗',
+    baby: _lyingSittingSleeping,
+    growing: _lyingSittingSleeping,
+    companion: _lyingSittingStage,
+  ),
+  'hamster': (
+    label: '仓鼠',
+    baby: _lyingSittingSleeping,
+    growing: ['standing.webp', 'sitting.webp', 'sleeping.webp'],
+    companion: _lyingSleepingStage,
+  ),
+  'rabbit': (
+    label: '小白兔',
+    baby: _lyingSleepingStage,
+    growing: _lyingSittingSleeping,
+    companion: ['lying.webp', 'stage.webp', 'stretching.webp'],
+  ),
+  'turtle': (
+    label: '乌龟',
+    baby: ['crawling.webp', 'sleeping.webp', 'stage.webp'],
+    growing: ['crawling.webp', 'sitting.webp', 'sleeping.webp'],
+    companion: ['crawling.webp', 'sleeping.webp', 'waving.webp'],
+  ),
 };
 
-const Map<String, List<String>> _petHomePoseVariants = <String, List<String>>{
-  'cat': <String>[
-    'cat/growing/lying.webp',
-    'cat/growing/sitting.webp',
-    'cat/growing/sleeping.webp',
-  ],
-  'dog': <String>[
-    'dog/growing/lying.webp',
-    'dog/growing/sitting.webp',
-    'dog/growing/sleeping.webp',
-  ],
-  'hamster': <String>[
-    'hamster/growing/standing.webp',
-    'hamster/growing/sitting.webp',
-    'hamster/growing/sleeping.webp',
-  ],
-  'rabbit': <String>[
-    'rabbit/growing/lying.webp',
-    'rabbit/growing/sitting.webp',
-    'rabbit/growing/sleeping.webp',
-  ],
-  'turtle': <String>[
-    'turtle/growing/crawling.webp',
-    'turtle/growing/sitting.webp',
-    'turtle/growing/sleeping.webp',
-  ],
+final _posesByType = {
+  for (final MapEntry(key: type, value: pet) in _artwork.entries)
+    type: {
+      PetGrowthStage.baby: _PoseSet('$type/baby', pet.baby),
+      PetGrowthStage.growing: _PoseSet('$type/growing', pet.growing),
+      PetGrowthStage.companion: _PoseSet('$type/companion', pet.companion),
+    },
 };
 
-const Map<String, Map<PetGrowthStage, List<String>>>
-_petGrowthPoseVariants = <String, Map<PetGrowthStage, List<String>>>{
-  'cat': <PetGrowthStage, List<String>>{
-    PetGrowthStage.baby: <String>['lying.webp', 'sitting.webp', 'stage.webp'],
-    PetGrowthStage.growing: <String>[
-      'lying.webp',
-      'sitting.webp',
-      'sleeping.webp',
-    ],
-    PetGrowthStage.companion: <String>[
-      'sitting.webp',
-      'stage.webp',
-      'stretching.webp',
-    ],
-  },
-  'dog': <PetGrowthStage, List<String>>{
-    PetGrowthStage.baby: <String>['lying.webp', 'sitting.webp', 'sleeping.webp'],
-    PetGrowthStage.growing: <String>[
-      'lying.webp',
-      'sitting.webp',
-      'sleeping.webp',
-    ],
-    PetGrowthStage.companion: <String>['lying.webp', 'sitting.webp', 'stage.webp'],
-  },
-  'hamster': <PetGrowthStage, List<String>>{
-    PetGrowthStage.baby: <String>['lying.webp', 'sitting.webp', 'sleeping.webp'],
-    PetGrowthStage.growing: <String>[
-      'standing.webp',
-      'sitting.webp',
-      'sleeping.webp',
-    ],
-    PetGrowthStage.companion: <String>[
-      'lying.webp',
-      'sleeping.webp',
-      'stage.webp',
-    ],
-  },
-  'rabbit': <PetGrowthStage, List<String>>{
-    PetGrowthStage.baby: <String>['lying.webp', 'sleeping.webp', 'stage.webp'],
-    PetGrowthStage.growing: <String>[
-      'lying.webp',
-      'sitting.webp',
-      'sleeping.webp',
-    ],
-    PetGrowthStage.companion: <String>[
-      'lying.webp',
-      'stage.webp',
-      'stretching.webp',
-    ],
-  },
-  'turtle': <PetGrowthStage, List<String>>{
-    PetGrowthStage.baby: <String>['crawling.webp', 'sleeping.webp', 'stage.webp'],
-    PetGrowthStage.growing: <String>[
-      'crawling.webp',
-      'sitting.webp',
-      'sleeping.webp',
-    ],
-    PetGrowthStage.companion: <String>[
-      'crawling.webp',
-      'sleeping.webp',
-      'waving.webp',
-    ],
-  },
-};
+class _PoseSet {
+  _PoseSet(this.directory, this.files);
 
-const Map<String, String> _petTypeLabels = <String, String>{
-  'cat': '\u5c0f\u732b',
-  'dog': '\u5c0f\u72d7',
-  'hamster': '\u4ed3\u9f20',
-  'rabbit': '\u5c0f\u767d\u5154',
-  'turtle': '\u4e4c\u9f9f',
-};
+  final String directory;
+  final List<String> files;
+
+  // 首页和头像按需生成路径，每个品种、阶段只生成一次。
+  late final relativePaths = List<String>.unmodifiable(
+    files.map((file) => '$directory/$file'),
+  );
+  late final homePaths = [
+    if (files.isEmpty) '${_homeBase}dog/growing/lying.webp',
+    for (final path in relativePaths) '$_homeBase$path',
+  ];
+  late final avatarPaths = [for (final path in homePaths) 'assets/$path'];
+
+  String home(int index) => homePaths[index % homePaths.length];
+  String avatar(int index) => avatarPaths[index % avatarPaths.length];
+
+  String homeForPose(String poseName) {
+    final file = poseName.trim();
+    final index = files.indexOf(file);
+    return index < 0 ? '$_homeBase$directory/$file' : homePaths[index];
+  }
+}
 
 String normalizePetType(String petType, {String fallback = 'dog'}) {
   final normalized = petType.trim().toLowerCase();
-  if (_petPoseVariants.containsKey(normalized)) {
-    return normalized;
-  }
-  return fallback;
+  return _artwork.containsKey(normalized) ? normalized : fallback;
 }
 
 String petTypeLabel(String petType) =>
-    _petTypeLabels[normalizePetType(petType)]!;
+    _artwork[normalizePetType(petType)]!.label;
 
-List<String> petPoseVariantsForType(String petType) {
-  final list = _petPoseVariants[normalizePetType(petType)];
-  return list ?? _petPoseVariants['dog']!;
+String petDisplayName(String petType) => petTypeLabel(petType);
+
+_PoseSet _poses(
+  String petType, [
+  PetGrowthStage stage = PetGrowthStage.growing,
+]) {
+  final stages =
+      _posesByType[petType] ?? _posesByType[normalizePetType(petType)]!;
+  return stages[stage] ?? stages[PetGrowthStage.growing]!;
 }
 
-List<String> petHomePoseVariantsForType(String petType) {
-  final normalized = normalizePetType(petType);
-  final list = _petHomePoseVariants[normalized] ?? _petPoseVariants[normalized];
-  return list ?? _petPoseVariants['dog']!;
-}
+List<String> petPoseVariantsForType(String petType) =>
+    _poses(petType).relativePaths;
+
+List<String> petHomePoseVariantsForType(String petType) =>
+    petPoseVariantsForType(petType);
 
 PetGrowthStage petGrowthStageForLevel(int level) {
   if (level <= 1) {
@@ -181,125 +119,65 @@ PetGrowthStage petGrowthStageForLevel(int level) {
 
 String petGrowthStageLabel(PetGrowthStage stage) {
   return switch (stage) {
-    PetGrowthStage.baby => '\u5e7c\u5d3d\u671f',
-    PetGrowthStage.growing => '\u6210\u957f\u671f',
-    PetGrowthStage.companion => '\u4f19\u4f34\u671f',
+    PetGrowthStage.baby => '幼崽期',
+    PetGrowthStage.growing => '成长期',
+    PetGrowthStage.companion => '伙伴期',
   };
 }
 
 List<String> petGrowthPoseVariantsForType(
   String petType,
   PetGrowthStage stage,
-) {
-  final normalized = normalizePetType(petType);
-  final stageMap =
-      _petGrowthPoseVariants[normalized] ?? _petGrowthPoseVariants['dog']!;
-  return stageMap[stage] ?? stageMap[PetGrowthStage.growing]!;
+) => _poses(petType, stage).files;
+
+List<String> petGrowthHomePoseVariantsForType(String petType, int level) =>
+    petGrowthPoseVariantsForType(petType, petGrowthStageForLevel(level));
+
+int _seededPoseIndex(String petType, int seed, [PetGrowthStage? stage]) {
+  final files = _poses(petType, stage ?? PetGrowthStage.growing).files;
+  final mixed = (seed ^ petType.hashCode ^ (stage?.index ?? 0)) & 0x7fffffff;
+  return files.isEmpty ? 0 : mixed % files.length;
 }
 
-List<String> petGrowthHomePoseVariantsForType(String petType, int level) {
-  return petGrowthPoseVariantsForType(petType, petGrowthStageForLevel(level));
-}
+int deterministicPetGrowthPoseIndex(String petType, int level, int seed) =>
+    _seededPoseIndex(petType, seed, petGrowthStageForLevel(level));
 
-int deterministicPetGrowthPoseIndex(String petType, int level, int seed) {
-  final variants = petGrowthHomePoseVariantsForType(petType, level);
-  final adjustedSeed =
-      (seed ^ petType.hashCode ^ petGrowthStageForLevel(level).index) &
-      0x7fffffff;
-  return variants.isEmpty ? 0 : adjustedSeed % variants.length;
-}
+int deterministicPetPoseIndex(String petType, int seed) =>
+    _seededPoseIndex(petType, seed);
 
-String _petGrowthAssetRelativePath(String petType, int level, int poseIndex) {
-  final normalized = normalizePetType(petType);
-  final stage = petGrowthStageForLevel(level);
-  final stageSegment = _petGrowthStagePathSegments[stage]!;
-  final variants = petGrowthPoseVariantsForType(normalized, stage);
-  if (variants.isEmpty) {
-    return 'dog/growing/lying.webp';
-  }
-  final index = poseIndex % variants.length;
-  return '$normalized/$stageSegment/${variants[index]}';
-}
+int deterministicHomePetPoseIndex(String petType, int seed) =>
+    deterministicPetPoseIndex(petType, seed);
 
-int deterministicPetPoseIndex(String petType, int seed) {
-  final variants = petPoseVariantsForType(petType);
-  final adjustedSeed = (seed ^ petType.hashCode) & 0x7fffffff;
-  return variants.isEmpty ? 0 : adjustedSeed % variants.length;
-}
+String petAvatarAssetPath(String petType, int poseIndex) =>
+    _poses(petType).avatar(poseIndex);
 
-int deterministicHomePetPoseIndex(String petType, int seed) {
-  final variants = petHomePoseVariantsForType(petType);
-  final adjustedSeed = (seed ^ petType.hashCode) & 0x7fffffff;
-  return variants.isEmpty ? 0 : adjustedSeed % variants.length;
-}
+String petGrowthAvatarAssetPath(String petType, int level, int poseIndex) =>
+    _poses(petType, petGrowthStageForLevel(level)).avatar(poseIndex);
 
-String petAvatarAssetPath(String petType, int poseIndex) {
-  final variants = petPoseVariantsForType(petType);
-  if (variants.isEmpty) {
-    return '${_petAvatarAssetBasePath}dog/growing/lying.webp';
-  }
-  final index = poseIndex % variants.length;
-  return '$_petAvatarAssetBasePath${variants[index]}';
-}
+String petHomeAssetPath(String petType, int poseIndex) =>
+    _poses(petType).home(poseIndex);
 
-String petGrowthAvatarAssetPath(String petType, int level, int poseIndex) {
-  return '$_petAvatarAssetBasePath${_petGrowthAssetRelativePath(petType, level, poseIndex)}';
-}
-
-String petHomeAssetPath(String petType, int poseIndex) {
-  final variants = petHomePoseVariantsForType(petType);
-  if (variants.isEmpty) {
-    return '${_petHomeAssetBasePath}dog/growing/lying.webp';
-  }
-  final index = poseIndex % variants.length;
-  return '$_petHomeAssetBasePath${variants[index]}';
-}
-
-String petGrowthHomeAssetPath(String petType, int level, int poseIndex) {
-  return '$_petHomeAssetBasePath${_petGrowthAssetRelativePath(petType, level, poseIndex)}';
-}
+String petGrowthHomeAssetPath(String petType, int level, int poseIndex) =>
+    _poses(petType, petGrowthStageForLevel(level)).home(poseIndex);
 
 String petGrowthHomeAssetPathForPose(
   String petType,
   int level,
   String poseName,
-) {
-  final normalized = normalizePetType(petType);
-  final stage = petGrowthStageForLevel(level);
-  final stageSegment = _petGrowthStagePathSegments[stage]!;
-  return '$_petHomeAssetBasePath'
-      '$normalized/$stageSegment/${poseName.trim()}';
-}
+) => _poses(petType, petGrowthStageForLevel(level)).homeForPose(poseName);
 
-String petDetailAvatarAssetPathForHomeAssetPath(String assetPath) {
-  if (assetPath.startsWith('assets/')) {
-    return assetPath;
-  }
-  if (assetPath.startsWith('images/')) {
-    return 'assets/$assetPath';
-  }
-  return assetPath;
-}
+String petDetailAvatarAssetPathForHomeAssetPath(String assetPath) =>
+    assetPath.startsWith('images/') ? 'assets/$assetPath' : assetPath;
 
-String defaultHomePetDetailAvatarAssetPath(String petType, int petId) {
-  return petDetailAvatarAssetPathForHomeAssetPath(
-    petHomeAssetPath(petType, deterministicHomePetPoseIndex(petType, petId)),
-  );
-}
+String defaultHomePetDetailAvatarAssetPath(String petType, int petId) =>
+    petAvatarAssetPath(petType, deterministicHomePetPoseIndex(petType, petId));
 
 String defaultGrowthPetDetailAvatarAssetPath(
   String petType,
   int level,
   int petId,
-) {
-  return petDetailAvatarAssetPathForHomeAssetPath(
-    petGrowthHomeAssetPath(
-      petType,
-      level,
-      deterministicPetGrowthPoseIndex(petType, level, petId),
-    ),
-  );
-}
-
-String petDisplayName(String petType) =>
-    _petTypeLabels[normalizePetType(petType)] ?? '\u5c0f\u5ba0\u7269';
+) => petGrowthAvatarAssetPath(
+  petType,
+  level,
+  deterministicPetGrowthPoseIndex(petType, level, petId),
+);

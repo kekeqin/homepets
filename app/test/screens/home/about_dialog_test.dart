@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/screens/home/about_dialog.dart';
 
+import 'package:pickstarpet/screens/home/settings_dialog.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -81,4 +83,38 @@ void main() {
     expect(completed, isTrue);
     expect(selected, isNull);
   });
+
+  for (final size in [const Size(320, 568), const Size(1024, 768)]) {
+    testWidgets('设置和关于菜单的所有操作均可触达 $size', (tester) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox())),
+      );
+      final context = tester.element(find.byType(Scaffold));
+      for (final entry in const <String, Enum>{
+        '编辑资料': HomeSettingsAction.editProfile,
+        '关于': HomeSettingsAction.about,
+        '退出登录': HomeSettingsAction.logout,
+        '隐私政策': HomeAboutAction.privacy,
+        '用户协议': HomeAboutAction.terms,
+        '联系客服': HomeAboutAction.support,
+        '删除账号': HomeAboutAction.deleteAccount,
+      }.entries) {
+        final result = entry.value is HomeSettingsAction
+            ? showSettingsDialog(context)
+            : showHomeAboutDialog(context);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(entry.key));
+        await tester.pumpAndSettle();
+        expect(await result, entry.value);
+      }
+      final closed = showSettingsDialog(context);
+      await tester.pumpAndSettle();
+      await tester.tap(find.bySemanticsLabel('关闭设置'));
+      await tester.pumpAndSettle();
+      expect(await closed, isNull);
+    });
+  }
 }

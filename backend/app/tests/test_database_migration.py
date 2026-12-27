@@ -78,11 +78,13 @@ def test_startup_restores_query_indexes_on_existing_tables(
         "task_completions": {
             "ix_completion_task_status_time": ["task_id", "status", "created_at", "member_id"],
             "ix_completion_member_time": ["member_id", "created_at", "id"],
+            "ix_completion_missing_snapshot": ["task_id"],
         },
         "pets": {"ix_pets_family_owner_time": ["family_id", "owner_id", "created_at", "id"]},
         "journey": {
             "ix_journey_user_page": ["user_id", "id"],
             "ix_journey_user_story": ["user_id", "story"],
+            "ix_journey_discoveries": ["user_id", "story", "id"],
         },
     }
     with engine.begin() as conn:
@@ -96,6 +98,13 @@ def test_startup_restores_query_indexes_on_existing_tables(
             actual = {i["name"]: i["column_names"] for i in inspect(conn).get_indexes(table)}
             for name, columns in indexes.items():
                 assert actual[name] == columns
+        partial = next(
+            i
+            for i in inspect(conn).get_indexes("task_completions")
+            if i["name"] == "ix_completion_missing_snapshot"
+        )
+        condition = str(partial["dialect_options"][f"{engine.dialect.name}_where"]).lower()
+        assert "title_snapshot is null" in condition and "points_snapshot is null" in condition
 
 
 def test_migrate_sqlite_legacy_tables_drops_removed_task_columns(tmp_path: Path) -> None:
@@ -498,3 +507,24 @@ def test_old_personal_trips_and_completed_one_time_goals_survive_upgrade(
             (0, None, 1),
             (None, None, None),
         ]
+
+
+def test_failed_legacy_rebuild_keeps_original_rows_and_foreign_keys(tmp_path: Path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'rollback.db'}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+        conn.exec_driver_sql(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, phone TEXT, password_hash TEXT)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO users VALUES (1,'duplicate','old'),(2,'duplicate','older')"
+        )
+    with pytest.raises(IntegrityError):
+        migrate_sqlite_legacy_tables(engine)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        assert inspect(conn).get_table_names() == ["users"]
+        assert conn.exec_driver_sql(
+            "SELECT password_hash FROM users ORDER BY id"
+        ).scalars().all() == ["old", "older"]
+    engine.dispose()

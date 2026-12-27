@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -9,100 +11,181 @@ import 'subscription_access_bus.dart';
 class ApiClient {
   ApiClient(
     this._authSessionBus, [
-    SubscriptionAccessBus? subscriptionAccessBus,
-  ]) : _subscriptionAccessBus = subscriptionAccessBus {
+    this._subscriptionAccessBus,
+    this._preferences = SharedPreferences.getInstance,
+  ]) {
     _dio = Dio(
       BaseOptions(
         baseUrl: ApiConstants.baseUrl,
-        connectTimeout: const Duration(seconds: 10),
+        connectTimeout: _defaultTimeout,
         receiveTimeout: const Duration(seconds: 10),
         headers: {'Content-Type': 'application/json'},
       ),
     );
 
     _dio.interceptors.add(
-      InterceptorsWrapper(
-        onRequest: (options, handler) async {
-          final version = _sessionVersion;
-          final token = await getToken();
-          final expected = options.extra['expectedUserId'];
-          if (version != _sessionVersion ||
-              (expected != null &&
-                  (token == null || readJwtUserId(token) != expected))) {
-            handler.reject(
-              DioException(
-                requestOptions: options,
-                type: DioExceptionType.cancel,
-                message: '账号已切换，请重新操作',
-              ),
-            );
-            return;
-          }
-          options.extra['_authVersion'] = version;
-          const publicPaths = {
-            '/api/auth/login',
-            '/api/auth/apple',
-            '/api/auth/sms-code',
-          };
-          if (token != null && !publicPaths.contains(options.uri.path)) {
-            options.headers['Authorization'] = 'Bearer $token';
-          }
-          handler.next(options);
-        },
-        onError: (error, handler) async {
-          final options = error.requestOptions;
-          final bearer = options.headers['Authorization'];
-          if (bearer != null &&
-              (error.response?.statusCode == 401 ||
-                  _isEntitlementRequired(error))) {
-            await _changeCredentials((prefs) async {
-              if (options.extra['_authVersion'] != _sessionVersion ||
-                  bearer !=
-                      'Bearer ${prefs.getString(ApiConstants.tokenKey)}') {
-                return;
-              }
-              if (error.response?.statusCode == 401) {
-                final invalidated = beginSessionChange();
-                await _removeCredentials(prefs);
-                if (_sessionVersion == invalidated) {
-                  _authSessionBus.notifyUnauthorized();
-                }
-              } else {
-                final detail = _detailMap(error.response?.data);
-                _subscriptionAccessBus?.notifyEntitlementRequired(
-                  reason: detail?['reason']?.toString(),
-                  trialEndsAt: DateTime.tryParse(
-                    detail?['trial_ends_at']?.toString() ?? '',
-                  ),
-                );
-              }
-            });
-          }
-          handler.next(error);
-        },
-      ),
+      InterceptorsWrapper(onRequest: _attachCredentials, onError: _handleError),
     );
   }
 
+  static const _defaultTimeout = Duration(seconds: 10);
+  static const _publicPaths = {
+    '/api/auth/login',
+    '/api/auth/apple',
+    '/api/auth/sms-code',
+  };
+
+  Future<void> _attachCredentials(
+    RequestOptions options,
+    RequestInterceptorHandler handler,
+  ) async {
+    final public = _publicPaths.contains(Uri.tryParse(options.path)?.path);
+    final expected = options.extra['expectedUserId'];
+    // Journal verification uses the login endpoint but is bound to its owner.
+    if (public && expected == null) {
+      handler.next(options);
+      return;
+    }
+    final version = _sessionVersion;
+    final String? token;
+    try {
+      token = await _bounded(options, getToken());
+    } catch (_) {
+      handler.reject(_cancel(options));
+      return;
+    }
+    if (version != _sessionVersion ||
+        (expected != null &&
+            (token == null || readJwtUserId(token) != expected))) {
+      handler.reject(_cancel(options, '账号已切换，请重新操作'));
+      return;
+    }
+    options.extra['_authVersion'] = version;
+    if (!public && token != null) {
+      options.headers['Authorization'] = 'Bearer $token';
+    }
+    handler.next(options);
+  }
+
+  Future<void> _handleError(
+    DioException error,
+    ErrorInterceptorHandler handler,
+  ) async {
+    final options = error.requestOptions;
+    final bearer = options.headers['Authorization'];
+    final detail = _entitlementDetail(error);
+    if (bearer != null &&
+        (error.response?.statusCode == 401 || detail != null)) {
+      final bool current;
+      try {
+        final update = _changeCredentials((prefs) async {
+          if (handler.isCompleted ||
+              options.extra['_authVersion'] != _sessionVersion ||
+              bearer != 'Bearer ${prefs.getString(ApiConstants.tokenKey)}') {
+            return false;
+          }
+          if (detail != null) {
+            _subscriptionAccessBus?.notifyEntitlementRequired(
+              reason: detail['reason']?.toString(),
+              trialEndsAt: DateTime.tryParse(
+                detail['trial_ends_at']?.toString() ?? '',
+              ),
+            );
+            return true;
+          }
+          final invalidated = beginSessionChange();
+          _invalidatingSession = invalidated;
+          try {
+            // This bearer was rejected. Do not wait for the platform write
+            // before telling the app, and never notify from a late callback.
+            final removal = _removeCredentials(prefs);
+            _authSessionBus.notifyUnauthorized();
+            await removal;
+            return _sessionVersion == invalidated;
+          } finally {
+            _invalidatingSession = null;
+          }
+        });
+        current = await _bounded(options, update);
+      } catch (_) {
+        // Storage failure alone is not evidence of a rejected session.
+        handler.next(_cancel(options));
+        return;
+      }
+      // Forwarding a stale 401 would make the profile reader log out again.
+      if (!current) {
+        handler.next(_cancel(options, '登录信息已更新，请重新操作'));
+        return;
+      }
+    }
+    handler.next(error);
+  }
+
+  // Dio's connection timer does not run while waiting in an interceptor.
+  Future<T> _bounded<T>(RequestOptions options, Future<T> operation) {
+    final limit = options.connectTimeout;
+    return limit == null || limit == Duration.zero
+        ? operation
+        : operation.timeout(limit);
+  }
+
+  // Do not attach the original body, credential headers or platform exception.
+  DioException _cancel(
+    RequestOptions options, [
+    String message = '本机登录信息暂时不可用，请稍后重试。',
+  ]) => DioException(
+    requestOptions: RequestOptions(
+      path: Uri.tryParse(options.path)?.path ?? '',
+      method: options.method,
+    ),
+    type: DioExceptionType.cancel,
+    message: message,
+  );
+
   final AuthSessionBus _authSessionBus;
   final SubscriptionAccessBus? _subscriptionAccessBus;
+  final Future<SharedPreferences> Function() _preferences;
   late final Dio _dio;
 
   Dio get dio => _dio;
 
   int _sessionVersion = 0;
-  Future<void> _credentialWrites = Future<void>.value();
+  int? _invalidatingSession;
+  Future<void>? _credentialWrite;
   int get sessionVersion => _sessionVersion;
   int beginSessionChange() => ++_sessionVersion;
 
-  Future<void> _changeCredentials(
-    Future<void> Function(SharedPreferences) write,
-  ) {
-    final change = _credentialWrites.then(
-      (_) async => write(await SharedPreferences.getInstance()),
+  Future<T> _storage<T>(Future<T> operation) {
+    final configured = _dio.options.connectTimeout;
+    final limit = configured == null || configured == Duration.zero
+        ? _defaultTimeout
+        : configured;
+    return operation.timeout(
+      limit,
+      onTimeout: () => throw TimeoutException('本机登录信息暂时不可用，请稍后重试。', limit),
     );
-    _credentialWrites = change.then<void>((_) {}, onError: (Object _) {});
-    return change;
+  }
+
+  Future<T> _changeCredentials<T>(
+    Future<T> Function(SharedPreferences) write,
+  ) async {
+    // Platform writes cannot be cancelled. A timed-out caller must neither
+    // release an in-progress write nor enqueue a mutation that runs later.
+    while (_credentialWrite != null) {
+      await _storage(_credentialWrite!);
+    }
+    final change = _storage(_preferences()).then(write);
+    _credentialWrite = change
+        .then<void>((_) {}, onError: (Object _) {})
+        .whenComplete(() => _credentialWrite = null);
+    return _storage(change);
+  }
+
+  Future<SharedPreferences> _readCredentials() async {
+    while (_credentialWrite != null) {
+      await _storage(_credentialWrite!);
+    }
+    return _storage(_preferences());
   }
 
   Future<void> saveToken(
@@ -110,48 +193,93 @@ class ApiClient {
     Duration? expiresIn,
     int? forSession,
     String? replacingBearer,
-  }) => _changeCredentials((prefs) async {
-    if ((forSession != null && forSession != _sessionVersion) ||
-        (replacingBearer != null &&
-            replacingBearer !=
-                'Bearer ${prefs.getString(ApiConstants.tokenKey)}')) {
-      throw StateError('登录会话已更新');
+  }) async {
+    final version = forSession ?? _sessionVersion;
+    var timedOut = false;
+    try {
+      await _changeCredentials((prefs) async {
+        final previous = replacingBearer == null
+            ? null
+            : prefs.getString(ApiConstants.tokenKey);
+        if (version != _sessionVersion ||
+            (replacingBearer != null &&
+                replacingBearer != 'Bearer $previous')) {
+          throw StateError('登录会话已更新');
+        }
+        final oldExpiry = previous == null
+            ? null
+            : prefs.get(ApiConstants.tokenExpiresAtKey);
+        final expiresAt = expiresIn != null
+            ? DateTime.now().toUtc().add(expiresIn)
+            : readJwtExpiry(token);
+        try {
+          await _storeCredentials(
+            prefs,
+            token,
+            expiresAt?.toUtc().toIso8601String(),
+          );
+          if (timedOut || version != _sessionVersion) {
+            throw StateError('登录会话已更新');
+          }
+        } catch (_) {
+          // SharedPreferences changes its cache before confirming persistence.
+          // Undo this write before another account can acquire the same keys.
+          if (prefs.get(ApiConstants.tokenKey) == token) {
+            if (previous != null && version == _sessionVersion) {
+              await _storeCredentials(
+                prefs,
+                previous,
+                oldExpiry is String ? oldExpiry : null,
+              );
+            } else {
+              await _removeCredentials(prefs);
+            }
+          }
+          rethrow;
+        }
+      });
+    } on TimeoutException {
+      timedOut = true;
+      rethrow;
     }
-    final expiresAt = expiresIn != null
-        ? DateTime.now().toUtc().add(expiresIn)
-        : readJwtExpiry(token);
-    await prefs.setString(ApiConstants.tokenKey, token);
-    if (expiresAt != null) {
-      await prefs.setString(
-        ApiConstants.tokenExpiresAtKey,
-        expiresAt.toUtc().toIso8601String(),
-      );
-    } else {
-      await prefs.remove(ApiConstants.tokenExpiresAtKey);
-    }
-  });
-
-  Future<void> clearToken() {
-    beginSessionChange();
-    return _changeCredentials(_removeCredentials);
   }
 
-  Future<void> _removeCredentials(SharedPreferences prefs) async {
-    await prefs.remove(ApiConstants.tokenKey);
-    await prefs.remove(ApiConstants.tokenExpiresAtKey);
+  Future<void> clearToken() {
+    // The synchronous unauthorized listener also calls logout. Its cleanup
+    // is already running in the serialized write queue.
+    if (_invalidatingSession == _sessionVersion) return Future.value();
+    final version = beginSessionChange();
+    return _changeCredentials((prefs) async {
+      if (version == _sessionVersion) await _removeCredentials(prefs);
+    });
+  }
+
+  Future<void> _removeCredentials(SharedPreferences prefs) =>
+      _storeCredentials(prefs, null, null);
+
+  Future<void> _storeCredentials(
+    SharedPreferences prefs,
+    String? token,
+    String? expiry,
+  ) async {
+    Future<bool> write(String key, String? value) async =>
+        value == null ? prefs.remove(key) : prefs.setString(key, value);
+    final results = await Future.wait([
+      write(ApiConstants.tokenKey, token),
+      write(ApiConstants.tokenExpiresAtKey, expiry),
+    ]);
+    if (results.contains(false)) throw StateError('本机登录信息保存失败，请稍后重试。');
   }
 
   Future<String?> getToken() async {
-    await _credentialWrites;
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _readCredentials();
     return prefs.getString(ApiConstants.tokenKey);
   }
 
   Future<DateTime?> getTokenExpiresAt() async {
-    await _credentialWrites;
-    final prefs = await SharedPreferences.getInstance();
-    final stored = prefs.getString(ApiConstants.tokenExpiresAtKey);
-    if (stored != null && stored.isNotEmpty) {
+    final prefs = await _readCredentials();
+    final stored = prefs.get(ApiConstants.tokenExpiresAtKey);
+    if (stored is String && stored.isNotEmpty) {
       final parsed = DateTime.tryParse(stored);
       if (parsed != null) {
         return parsed.toUtc();
@@ -165,17 +293,12 @@ class ApiClient {
     return readJwtExpiry(token);
   }
 
-  bool _isEntitlementRequired(DioException error) {
-    if (error.response?.statusCode != 402) {
-      return false;
-    }
-    return _detailMap(error.response?.data)?['code'] == 'ENTITLEMENT_REQUIRED';
-  }
-
-  Map<String, dynamic>? _detailMap(dynamic payload) {
-    if (payload is Map && payload['detail'] is Map) {
-      return Map<String, dynamic>.from(payload['detail'] as Map);
-    }
-    return null;
+  Map? _entitlementDetail(DioException error) {
+    final payload = error.response?.data;
+    if (error.response?.statusCode != 402 || payload is! Map) return null;
+    final detail = payload['detail'];
+    return detail is Map && detail['code'] == 'ENTITLEMENT_REQUIRED'
+        ? detail
+        : null;
   }
 }

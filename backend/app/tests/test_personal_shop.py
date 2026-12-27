@@ -1,4 +1,3 @@
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +63,7 @@ def test_stale_shop_preview_cannot_spend_stars_after_readoption(
     assert home["owned"] == []
 
 
-def test_home_reports_balance_and_possessions_from_the_same_purchase(
+def test_home_pairs_experience_with_goals_and_balance_with_possessions(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     engine = conftest.test_engine
@@ -82,31 +81,37 @@ def test_home_reports_balance_and_possessions_from_the_same_purchase(
             "/api/personal/adopt", headers=headers, json={"name": "点点"}
         ).raise_for_status()
         uid = client.get("/api/auth/me", headers=headers).json()["id"]
+        goal = client.post("/api/personal/goals", headers=headers, json={"title": "喝水"}).json()
         with Session(engine) as db:
             db.add(StarEntry(user_id=uid, reference="journey/1", amount=8))
             db.commit()
             user = db.get(User, uid)
             assert user is not None
-            purchased = False
+            checked = purchased = False
 
-            def buy_on_another_device(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
-                nonlocal purchased
-                if (
-                    not purchased
-                    and sql.lstrip().lower().startswith("select")
-                    and "possession" in sql
-                ):
+            def act_on_another_device(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+                nonlocal checked, purchased
+                if not sql.lstrip().lower().startswith("select"):
+                    return
+                if not checked and "companion" in sql and "journey" in sql:
+                    checked = True
+                    client.post(
+                        f"/api/personal/goals/{goal['id']}/complete", headers=headers
+                    ).raise_for_status()
+                if not purchased and "possession" in sql:
                     purchased = True
                     client.post("/api/personal/redeem/cap", headers=headers).raise_for_status()
 
-            event.listen(engine, "after_cursor_execute", buy_on_another_device)
+            event.listen(engine, "after_cursor_execute", act_on_another_device)
             try:
-                home = personal_service.home(db, user, date.today())
+                home = personal_service.home(db, user, personal_service.local_day(480))
             finally:
-                event.remove(engine, "after_cursor_execute", buy_on_another_device)
-            assert purchased
+                event.remove(engine, "after_cursor_execute", act_on_another_device)
+            assert checked and purchased
+            assert home["energy"] == home["experience"] == int(home["goals"][0]["done"])
             assert (home["stars"], "cap" in home["owned"]) in {(8, False), (0, True)}
         refreshed = client.get("/api/personal", headers=headers).json()
+        assert refreshed["experience"] == refreshed["energy"] == 1
         assert (refreshed["stars"], refreshed["owned"]) == (0, ["cap"])
     finally:
         if local_engine:

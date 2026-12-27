@@ -5,6 +5,7 @@ from app.core.dependencies import get_current_user, get_db
 from app.models.pet import Pet
 from app.models.task import Task, TaskCompletion
 from app.models.user import User
+from app.schemas.common import DatabaseId
 from app.schemas.pet import PetHistoryEntryResponse, PetResponse
 from app.services.pet_service import build_pet_response
 
@@ -14,7 +15,7 @@ router = APIRouter(prefix="/api", tags=["pets"])
 # 列出当前登录用户所在家庭的所有宠物。
 @router.get("/families/{family_id}/pets", response_model=list[PetResponse])
 def list_pets(
-    family_id: int,
+    family_id: DatabaseId,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> list[PetResponse]:
@@ -30,7 +31,7 @@ def list_pets(
 
 @router.get("/pets/{pet_id}/history", response_model=list[PetHistoryEntryResponse])
 def list_pet_history(
-    pet_id: int,
+    pet_id: DatabaseId,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> list[dict[str, object]]:

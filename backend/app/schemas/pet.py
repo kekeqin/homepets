@@ -1,6 +1,6 @@
-from datetime import datetime
-
 from pydantic import BaseModel
+
+from app.schemas.common import UtcTimestamp
 
 
 class PetResponse(BaseModel):
@@ -12,7 +12,7 @@ class PetResponse(BaseModel):
     owner_id: int
     owner_nickname: str | None = None
     family_id: int
-    created_at: datetime
+    created_at: UtcTimestamp
     level_threshold: int | None
     next_level_image: str | None
     emoji: str | None = None
@@ -26,4 +26,4 @@ class PetHistoryEntryResponse(BaseModel):
     points: int = 0
     task_points: int = 0
     description: str | None = None
-    created_at: datetime
+    created_at: UtcTimestamp

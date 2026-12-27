@@ -15,17 +15,23 @@ String newPersonalSubmissionId() {
 }
 
 typedef JournalSnapshot = ({List<Json> entries, String? key});
-final personalServiceProvider = Provider(
-  (ref) => PersonalService(
+final personalServiceProvider = Provider((ref) {
+  // An open journal or confirmation dialog may hold this service across login.
+  final account = ref.watch(authProvider.select((s) => s.user?.id));
+  return PersonalService(
     ref.watch(apiClientProvider).dio,
-    owner: () => ref.read(authProvider).user?.id,
-  ),
-);
+    owner: () => account ?? (throw StateError('请先登录')),
+  );
+});
 final personalHomeProvider = FutureProvider.autoDispose.family<Json, int?>((
   ref,
   account,
 ) {
-  return ref.watch(personalServiceProvider).home();
+  final api = ref.watch(personalServiceProvider);
+  if (account != ref.read(authProvider).user?.id) {
+    throw StateError('账号已切换，请重新操作');
+  }
+  return api.home();
 });
 
 class PersonalService {

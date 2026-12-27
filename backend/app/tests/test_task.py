@@ -14,6 +14,7 @@ from app.models.family import Family
 from app.models.pet import Pet
 from app.models.task import Task, TaskCompletion
 from app.models.user import User
+from app.services.task_service import recent_completions
 from app.tests import conftest
 
 
@@ -86,6 +87,23 @@ def test_create_family_task_success(client: TestClient, db: Session) -> None:
     assert data["title"] == "Clean room"
     assert data["points"] == 20
     assert data["family_id"] == family_id
+
+
+def test_invalid_task_inputs_never_settle_rewards(client: TestClient, db: Session) -> None:
+    token, family, child, _ = _setup_family(client, db)
+    headers = _auth_header(token)
+    path = f"/api/families/{family}/tasks"
+    for title in ("\t \u3000", "abc\x00def"):
+        assert client.post(path, headers=headers, json={"title": title}).status_code == 422
+    task = _create_task(client, token, family, "  读书  ")
+    assert task["title"] == "读书"
+    url = f"/api/tasks/{task['id']}"
+    assert client.put(url, headers=headers, json={"title": " "}).status_code == 422
+    for body in ({"member_id": 2**80}, {"submission_id": " "}, {"submission_id": "a\x00"}):
+        assert client.post(f"{url}/completions", headers=headers, json=body).status_code == 422
+    assert client.get(f"/api/families/{2**80}/tasks", headers=headers).status_code == 422
+    assert db.exec(select(User.points).where(User.id == child)).one() == 0
+    assert not db.exec(select(TaskCompletion)).all()
 
 
 def test_list_tasks_success_after_completion(client: TestClient, db: Session) -> None:
@@ -290,6 +308,46 @@ def test_family_history_merges_members_by_time_then_id_after_filtering(
     assert [row["id"] for row in rows] == latest_ids
     assert [row["member_id"] for row in rows] == members[-20:][::-1]
     assert all(row["task_title"] == "读书" for row in rows)
+    for member, size in ((child, 1), (owner, 3), (None, 2)):
+        filtered = recent_completions(db, family, member_id=member, limit=size)
+        eligible = [row for row in rows if member is None or row["member_id"] == member]
+        assert [row["id"] for row in filtered] == [row["id"] for row in eligible[:size]]
+    assert recent_completions(db, family, member_id=None, limit=0) == []
+    assert recent_completions(db, family, member_id=None, limit=-1) == []
+
+
+def test_sqlite_recent_history_work_stays_bounded(client: TestClient, db: Session) -> None:
+    if db.get_bind().dialect.name != "sqlite":
+        pytest.skip("SQLite VM instruction counter")
+    token, family, child, _ = _setup_family(client, db)
+    task = _create_task(client, token, family)
+    owner = client.get("/api/auth/me", headers=_auth_header(token)).json()["id"]
+
+    def work_after_adding(count: int) -> int:
+        db.connection().exec_driver_sql(
+            "INSERT INTO task_completions (task_id, member_id, status, created_at) "
+            "VALUES (?, ?, 'approved', CURRENT_TIMESTAMP)",
+            [(task["id"], uid) for uid in [owner, child] * count],
+        )
+        ticks = 0
+
+        def tick() -> int:
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        connection = db.connection().connection.driver_connection
+        assert connection is not None
+        connection.set_progress_handler(tick, 100)
+        try:
+            rows = recent_completions(db, family, member_id=None)
+        finally:
+            connection.set_progress_handler(None, 0)
+        assert [row["member_id"] for row in rows] == [child, owner] * 10
+        return ticks
+
+    small = work_after_adding(50)
+    assert work_after_adding(2000) < 2 * small
 
 
 def test_retry_keeps_one_reward_and_history_keeps_original_task(
@@ -419,9 +477,17 @@ def test_old_history_retains_last_known_values_before_edits(
 ) -> None:
     token, family, member, pet_id = _setup_family(client, db)
     task = _create_task(client, token, family, "旧任务", 12)
+    other = _create_task(client, token, family, "另一个任务", 24)
     db.add_all(
         [
             TaskCompletion(member_id=member, task_id=task["id"], status="approved"),
+            TaskCompletion(
+                member_id=member, task_id=task["id"], title_snapshot="保留标题", status="approved"
+            ),
+            TaskCompletion(member_id=member, task_id=other["id"], status="approved"),
+            TaskCompletion(
+                member_id=member, task_id=other["id"], points_snapshot=0, status="approved"
+            ),
             TaskCompletion(
                 member_id=member,
                 task_id=task["id"],
@@ -432,13 +498,19 @@ def test_old_history_retains_last_known_values_before_edits(
         ]
     )
     db.commit()
-    client.put(
-        f"/api/tasks/{task['id']}", headers=_auth_header(token), json={"title": "改名", "points": 7}
-    ).raise_for_status()
+    for target in (task, other):
+        client.put(
+            f"/api/tasks/{target['id']}",
+            headers=_auth_header(token),
+            json={"title": "改名", "points": 7},
+        ).raise_for_status()
     for path in (f"/api/families/{family}/completions", f"/api/pets/{pet_id}/history"):
         rows = client.get(path, headers=_auth_header(token)).json()
         assert {(row["task_title"], row["task_points"]) for row in rows} == {
             ("旧任务", 12),
+            ("保留标题", 12),
+            ("另一个任务", 0),
+            ("另一个任务", 24),
             ("已记录的标题", 0),
         }
 
@@ -518,3 +590,32 @@ def test_local_week_and_four_hour_status_are_independent(
     assert states() == {"周日": (False, True), "周一": (True, True)}
     clock += timedelta(days=1)
     assert states() == {"周日": (False, False), "周一": (True, False)}
+
+
+def test_edits_return_current_points_after_concurrent_changes(
+    client: TestClient, db: Session
+) -> None:
+    from app.api.task import update_task
+    from app.api.user import update_user
+    from app.schemas.task import TaskUpdate
+    from app.schemas.user import UserUpdate
+
+    token, family, child, _ = _setup_family(client, db)
+    task_id = _create_task(client, token, family)["id"]
+    admin = db.exec(select(User).where(User.role == "admin")).one()
+    old_task = db.get(Task, task_id)
+    old_user = db.get(User, child)
+    assert old_task and old_user
+    with Session(db.get_bind()) as other:
+        other.execute(update(Task).where(col(Task.id) == task_id).values(points=50))
+        other.execute(update(User).where(col(User.id) == child).values(points=50))
+        other.commit()
+    assert old_user.points == 0 and old_task.points == 20
+    member_result = update_user(child, UserUpdate(nickname="Mimi"), db, admin)
+    assert member_result.points == 50
+    db.refresh(old_task)
+    with Session(db.get_bind()) as other:
+        other.execute(update(Task).where(col(Task.id) == task_id).values(points=70))
+        other.commit()
+    result = update_task(task_id, TaskUpdate(title="read"), db, admin)
+    assert result.title == "read" and result.points == 70

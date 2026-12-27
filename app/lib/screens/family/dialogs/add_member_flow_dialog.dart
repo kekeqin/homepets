@@ -36,28 +36,31 @@ Future<AddMemberFlowResult?> showAddMemberFlowDialog(BuildContext context) {
   );
 }
 
-Future<void> precacheAddMemberFlowAssets(BuildContext context) async {
-  await Future.wait(
-    _addMemberFlowAssetPaths.map(
-      (assetPath) => precacheImage(AssetImage(assetPath), context),
-    ),
-  );
-}
-
-List<String> get _addMemberFlowAssetPaths {
-  return <String>[
-    FamilyPopupAssets.mainPanel,
-    FamilyPopupAssets.mainPanelOutline,
-    FamilyPopupAssets.closeButton,
-    FamilyPopupAssets.cardPanel,
-    TaskListSheetSpriteCatalog.atlasAsset.imageAsset,
-    'assets/images/ui/sprites/edit_task_sheet_clean_alpha.webp',
-    for (final petType in selectablePetTypes)
-      petAvatarAssetPath(
-        petType,
-        deterministicPetPoseIndex(petType, petType.hashCode),
+final _petOptions = [
+  for (final type in selectablePetTypes)
+    (
+      type: type,
+      label: petTypeLabel(type),
+      avatar: AssetImage(
+        petAvatarAssetPath(
+          type,
+          deterministicPetPoseIndex(type, type.hashCode),
+        ),
       ),
+    ),
+];
+
+Future<void> precacheAddMemberFlowAssets(BuildContext context) async {
+  final assets = [
+    const AssetImage(FamilyPopupAssets.mainPanel),
+    const AssetImage(FamilyPopupAssets.mainPanelOutline),
+    const AssetImage(FamilyPopupAssets.closeButton),
+    const AssetImage(FamilyPopupAssets.cardPanel),
+    AssetImage(TaskListSheetSpriteCatalog.atlasAsset.imageAsset),
+    AssetImage(TaskEditorSheetSpriteCatalog.atlasAsset.imageAsset),
+    for (final pet in _petOptions) pet.avatar,
   ];
+  await Future.wait(assets.map((asset) => precacheImage(asset, context)));
 }
 
 Future<SelectPetFlowResult?> showSelectPetFlowDialog(
@@ -75,278 +78,195 @@ class AddMemberFlowDialog extends StatefulWidget {
   const AddMemberFlowDialog({super.key});
 
   @override
-  State<AddMemberFlowDialog> createState() => _AddMemberFlowDialogState();
+  State<AddMemberFlowDialog> createState() => _MemberPetDialogState();
 }
 
-class _AddMemberFlowDialogState extends State<AddMemberFlowDialog> {
-  final TextEditingController _nicknameController = TextEditingController();
-  final TextEditingController _petNameController = TextEditingController();
-  final ScrollController _contentScrollController = ScrollController();
-  final FocusNode _nicknameFocusNode = FocusNode();
+class SelectPetFlowDialog extends StatefulWidget {
+  const SelectPetFlowDialog({super.key, required this.memberName});
 
-  String? _selectedPetType = selectablePetTypes.first;
+  final String memberName;
+
+  @override
+  State<SelectPetFlowDialog> createState() => _MemberPetDialogState();
+}
+
+class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
+  String? get _memberName => switch (widget) {
+    SelectPetFlowDialog(:final memberName) => memberName,
+    _ => null,
+  };
+  bool get _addingMember => _memberName == null;
+
+  final _petNameFocusNode = FocusNode();
+  late final _nicknameController = _addingMember
+      ? TextEditingController()
+      : null;
+  late final _nicknameFocusNode = _addingMember ? FocusNode() : null;
+  late final _petNameController = TextEditingController(
+    text: _addingMember ? null : petTypeLabel(_selectedPetType),
+  );
+  String _selectedPetType = selectablePetTypes.first;
   String? _nicknameError;
-  String? _petTypeError;
   String? _petNameError;
-  bool _petNameDirty = false;
-  bool _keyboardWasOpen = false;
+  double _keyboardInset = 0;
 
   @override
   void initState() {
     super.initState();
-    Future<void>.delayed(const Duration(milliseconds: 240), () {
-      if (!mounted) {
-        return;
-      }
-      _nicknameFocusNode.requestFocus();
-    });
+    _petNameFocusNode.addListener(_revealFocusedField);
+    _nicknameFocusNode?.addListener(_revealFocusedField);
+    if (_addingMember) {
+      Future<void>.delayed(const Duration(milliseconds: 240), () {
+        if (mounted) _nicknameFocusNode?.requestFocus();
+      });
+    }
   }
 
   @override
   void dispose() {
-    _nicknameController.dispose();
-    _nicknameFocusNode.dispose();
+    _nicknameController?.dispose();
+    _nicknameFocusNode?.dispose();
     _petNameController.dispose();
-    _contentScrollController.dispose();
+    _petNameFocusNode.dispose();
     super.dispose();
   }
 
   void _selectPetType(String petType) {
-    final previousType = _selectedPetType;
-    final previousDefault = previousType == null
-        ? null
-        : petTypeLabel(previousType);
-
+    final name = _petNameController.text.trim();
     setState(() {
-      _selectedPetType = petType;
-      _petTypeError = null;
-      if (!_petNameDirty ||
-          _petNameController.text.trim().isEmpty ||
-          _petNameController.text.trim() == previousDefault) {
-        _petNameController.text = petTypeLabel(petType);
-        _petNameController.selection = TextSelection.fromPosition(
-          TextPosition(offset: _petNameController.text.length),
+      if (name.isEmpty || name == petTypeLabel(_selectedPetType)) {
+        final label = petTypeLabel(petType);
+        _petNameController.value = TextEditingValue(
+          text: label,
+          selection: TextSelection.collapsed(offset: label.length),
         );
         _petNameError = null;
-        _petNameDirty = false;
       }
+      _selectedPetType = petType;
     });
   }
 
   void _submit() {
-    final nickname = _nicknameController.text.trim();
-    final petType = _selectedPetType;
+    final nickname = _nicknameController?.text.trim();
     final petName = _petNameController.text.trim();
-
-    setState(() {
-      _nicknameError = nickname.isEmpty ? '成员昵称不能为空' : null;
-      _petTypeError = petType == null ? '请选择一种宠物' : null;
-      _petNameError = petName.isEmpty ? '宠物名字不能为空' : null;
-    });
-
-    if (_nicknameError != null ||
-        _petTypeError != null ||
-        _petNameError != null) {
+    if (nickname == '' || petName.isEmpty) {
+      setState(() {
+        _nicknameError = nickname == '' ? '成员昵称不能为空' : null;
+        _petNameError = petName.isEmpty ? '宠物名字不能为空' : null;
+      });
       return;
     }
 
-    Navigator.of(context).pop(
-      AddMemberFlowResult(
-        nickname: nickname,
-        petType: petType!,
-        petName: petName,
-      ),
-    );
+    if (nickname == null) {
+      Navigator.of(
+        context,
+      ).pop(SelectPetFlowResult(petType: _selectedPetType, petName: petName));
+    } else {
+      Navigator.of(context).pop(
+        AddMemberFlowResult(
+          nickname: nickname,
+          petType: _selectedPetType,
+          petName: petName,
+        ),
+      );
+    }
   }
 
-  void _revealPetNameWhenKeyboardOpens(bool keyboardOpen) {
-    if (!keyboardOpen) {
-      _keyboardWasOpen = false;
-      return;
-    }
-    if (_keyboardWasOpen) {
-      return;
-    }
-    _keyboardWasOpen = true;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final previousInset = _keyboardInset;
+    _keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
+    if (_keyboardInset != previousInset) _revealFocusedField();
+  }
+
+  void _revealFocusedField() {
+    if (_keyboardInset == 0) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_contentScrollController.hasClients) {
-        return;
-      }
-      final targetOffset = _contentScrollController.position.maxScrollExtent;
-      if (targetOffset <= 0) {
-        return;
-      }
-      _contentScrollController.jumpTo(targetOffset);
+      if (!mounted) return;
+      final nicknameFocused = _nicknameFocusNode?.hasFocus ?? false;
+      final focus = nicknameFocused ? _nicknameFocusNode : _petNameFocusNode;
+      if (focus == null || !focus.hasFocus) return;
+      final field = focus.context;
+      if (field == null || !field.mounted) return;
+      // 宠物名字框略靠上，给下方的确认按钮留出空间。
+      Scrollable.ensureVisible(field, alignment: nicknameFocused ? 0.5 : 0.25);
     });
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildDialog);
+
+  Widget _buildDialog(BuildContext context, BoxConstraints constraints) {
     final viewportHeight = MediaQuery.sizeOf(context).height;
-    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
-    final keyboardOpen = keyboardInset > 0;
+    final keyboardOpen = _keyboardInset > 0;
     final dense = viewportHeight < 900;
-    _revealPetNameWhenKeyboardOpens(keyboardOpen);
-    final normalMaxDialogHeight = viewportHeight * (dense ? 0.84 : 0.88);
-    final maxDialogHeight = math.max(
-      260.0,
-      math.min(normalMaxDialogHeight, viewportHeight - keyboardInset - 28),
-    );
     final dialogWidth = dense ? 388.0 : 420.0;
+    final heightFraction = dense && viewportHeight >= 600 ? 0.84 : 0.88;
+    final availableHeight = constraints.maxHeight - _keyboardInset;
+    final scrollTitle = availableHeight < 180;
+    final contentPadding = dense
+        ? const EdgeInsets.symmetric(horizontal: 16, vertical: 24)
+        : const EdgeInsets.fromLTRB(22, 30, 22, 28);
+    final padding = EdgeInsets.symmetric(
+      horizontal: PickStarPetDialogGutter.large,
+      vertical: scrollTitle ? 4 : 14,
+    );
+    final maxDialogHeight = math.max(
+      0.0,
+      math.min(
+        viewportHeight * heightFraction,
+        availableHeight - padding.vertical,
+      ),
+    );
+    final heading = [
+      Center(
+        child: _DialogTitle(dense: dense, memberName: _memberName?.trim()),
+      ),
+      SizedBox(height: dense ? 8 : 18),
+    ];
 
     return Dialog(
       backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(
-        horizontal: PickStarPetDialogGutter.large,
-        vertical: 14,
+      // 标题位置和可用高度须在同一帧跟随系统键盘变化。
+      insetAnimationDuration: Duration.zero,
+      insetPadding: padding,
+      constraints: BoxConstraints(
+        maxWidth: dialogWidth,
+        maxHeight: maxDialogHeight,
       ),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: dialogWidth,
-          maxHeight: maxDialogHeight,
-        ),
-        child: SizedBox(
-          key: const Key('family_add_member_panel'),
-          width: dialogWidth,
-          height: keyboardOpen ? maxDialogHeight : null,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              _FamilyPageDialogBackground(
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    dense ? 16 : 22,
-                    dense ? 24 : 30,
-                    dense ? 16 : 22,
-                    dense ? 24 : 28,
-                  ),
-                  child: Column(
-                    mainAxisSize: keyboardOpen
-                        ? MainAxisSize.max
-                        : MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Center(child: _DialogTitle(dense: dense)),
-                      SizedBox(height: dense ? 8 : 18),
-                      Flexible(
-                        child: SingleChildScrollView(
-                          key: const Key('family_add_member_content_scroll'),
-                          controller: _contentScrollController,
-                          clipBehavior: Clip.hardEdge,
-                          physics: const ClampingScrollPhysics(),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _SectionLabel(text: '成员名称', dense: dense),
-                              SizedBox(height: dense ? 5 : 8),
-                              _DialogFormControl(
-                                dense: dense,
-                                child: TextField(
-                                  key: const Key(
-                                    'family_add_member_nickname_field',
-                                  ),
-                                  controller: _nicknameController,
-                                  maxLength: 20,
-                                  focusNode: _nicknameFocusNode,
-                                  autofocus: false,
-                                  textInputAction: TextInputAction.next,
-                                  style: _addMemberInputTextStyle,
-                                  onChanged: (_) {
-                                    if (_nicknameError != null) {
-                                      setState(() => _nicknameError = null);
-                                    }
-                                  },
-                                  decoration: _addMemberInputDecoration(
-                                    dense: dense,
-                                    hintText: '小宝',
-                                    errorText: _nicknameError,
-                                  ),
-                                ),
-                              ),
-                              _DashedDivider(dense: dense),
-                              _SectionLabel(text: '选择宠物', dense: dense),
-                              SizedBox(height: dense ? 6 : 10),
-                              _PetOptionGrid(
-                                dense: dense,
-                                twoRowLayout: true,
-                                showLabel: false,
-                                selectedPetType: _selectedPetType,
-                                onSelect: _selectPetType,
-                              ),
-                              if (_petTypeError != null) ...[
-                                const SizedBox(height: 8),
-                                Center(child: _ErrorText(_petTypeError!)),
-                              ],
-                              SizedBox(height: dense ? 12 : 18),
-                              _DashedDivider(dense: dense),
-                              _SectionLabel(text: '宠物名字', dense: dense),
-                              SizedBox(height: dense ? 5 : 8),
-                              _DialogFormControl(
-                                dense: dense,
-                                child: TextField(
-                                  key: const Key(
-                                    'family_add_member_pet_name_field',
-                                  ),
-                                  controller: _petNameController,
-                                  maxLength: 20,
-                                  textInputAction: TextInputAction.done,
-                                  style: _addMemberInputTextStyle,
-                                  onChanged: (_) {
-                                    _petNameDirty = true;
-                                    if (_petNameError != null) {
-                                      setState(() => _petNameError = null);
-                                    }
-                                  },
-                                  onSubmitted: (_) => _submit(),
-                                  decoration: _addMemberInputDecoration(
-                                    dense: dense,
-                                    hintText: '团团',
-                                    errorText: _petNameError,
-                                  ),
-                                ),
-                              ),
-                              SizedBox(height: dense ? 8 : 18),
-                              Center(
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    SizedBox(
-                                      width: dense ? 96 : 112,
-                                      child: _DialogActionButton(
-                                        label: '取消',
-                                        dense: dense,
-                                        variant: _DialogActionButtonVariant
-                                            .secondary,
-                                        onPressed: () =>
-                                            Navigator.of(context).pop(),
-                                      ),
-                                    ),
-                                    SizedBox(width: dense ? 10 : 12),
-                                    SizedBox(
-                                      width: dense ? 150 : 174,
-                                      child: _DialogActionButton(
-                                        key: const Key(
-                                          'family_add_member_submit_button',
-                                        ),
-                                        label: '确认添加',
-                                        dense: dense,
-                                        variant:
-                                            _DialogActionButtonVariant.primary,
-                                        onPressed: _submit,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
+      child: SizedBox(
+        key: _addingMember
+            ? const Key('family_add_member_panel')
+            : const Key('family_select_pet_panel'),
+        width: dialogWidth,
+        height: keyboardOpen ? maxDialogHeight : null,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            _FamilyPageDialogBackground(
+              child: Padding(
+                padding: scrollTitle
+                    ? const EdgeInsets.symmetric(horizontal: 16)
+                    : contentPadding,
+                child: Column(
+                  mainAxisSize: keyboardOpen
+                      ? MainAxisSize.max
+                      : MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (!scrollTitle) ...heading,
+                    Flexible(
+                      child: _buildForm(
+                        dense,
+                        scrollTitle ? heading : const [],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
+            ),
+            if (_addingMember)
               Positioned(
                 top: 6,
                 right: 8,
@@ -356,225 +276,123 @@ class _AddMemberFlowDialogState extends State<AddMemberFlowDialog> {
                   onPressed: () => Navigator.of(context).pop(),
                 ),
               ),
-            ],
-          ),
+          ],
         ),
       ),
     );
   }
-}
 
-class SelectPetFlowDialog extends StatefulWidget {
-  const SelectPetFlowDialog({super.key, required this.memberName});
-
-  final String memberName;
-
-  @override
-  State<SelectPetFlowDialog> createState() => _SelectPetFlowDialogState();
-}
-
-class _SelectPetFlowDialogState extends State<SelectPetFlowDialog> {
-  final TextEditingController _petNameController = TextEditingController(
-    text: petTypeLabel(selectablePetTypes.first),
-  );
-  final ScrollController _contentScrollController = ScrollController();
-
-  String _selectedPetType = selectablePetTypes.first;
-  String? _petNameError;
-  bool _petNameDirty = false;
-  bool _keyboardWasOpen = false;
-
-  @override
-  void dispose() {
-    _petNameController.dispose();
-    _contentScrollController.dispose();
-    super.dispose();
-  }
-
-  void _selectPetType(String petType) {
-    final previousDefault = petTypeLabel(_selectedPetType);
-
-    setState(() {
-      _selectedPetType = petType;
-      if (!_petNameDirty ||
-          _petNameController.text.trim().isEmpty ||
-          _petNameController.text.trim() == previousDefault) {
-        _petNameController.text = petTypeLabel(petType);
-        _petNameController.selection = TextSelection.fromPosition(
-          TextPosition(offset: _petNameController.text.length),
-        );
-        _petNameError = null;
-        _petNameDirty = false;
-      }
-    });
-  }
-
-  void _submit() {
-    final petName = _petNameController.text.trim();
-
-    setState(() {
-      _petNameError = petName.isEmpty ? '宠物名字不能为空' : null;
-    });
-
-    if (_petNameError != null) {
-      return;
-    }
-
-    Navigator.of(
-      context,
-    ).pop(SelectPetFlowResult(petType: _selectedPetType, petName: petName));
-  }
-
-  void _revealPetNameWhenKeyboardOpens(bool keyboardOpen) {
-    if (!keyboardOpen) {
-      _keyboardWasOpen = false;
-      return;
-    }
-    if (_keyboardWasOpen) {
-      return;
-    }
-    _keyboardWasOpen = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_contentScrollController.hasClients) {
-        return;
-      }
-      final targetOffset = _contentScrollController.position.maxScrollExtent;
-      if (targetOffset <= 0) {
-        return;
-      }
-      _contentScrollController.jumpTo(targetOffset);
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final viewportHeight = MediaQuery.sizeOf(context).height;
-    final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
-    final keyboardOpen = keyboardInset > 0;
-    final dense = viewportHeight < 900;
-    _revealPetNameWhenKeyboardOpens(keyboardOpen);
-    final normalMaxDialogHeight = viewportHeight * (dense ? 0.84 : 0.88);
-    final maxDialogHeight = math.max(
-      260.0,
-      math.min(normalMaxDialogHeight, viewportHeight - keyboardInset - 28),
-    );
-    final dialogWidth = dense ? 388.0 : 420.0;
-    final memberName = widget.memberName.trim().isEmpty
-        ? '这个成员'
-        : widget.memberName.trim();
-
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(
-        horizontal: PickStarPetDialogGutter.large,
-        vertical: 14,
-      ),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: dialogWidth,
-          maxHeight: maxDialogHeight,
-        ),
-        child: SizedBox(
-          key: const Key('family_select_pet_panel'),
-          width: dialogWidth,
-          height: keyboardOpen ? maxDialogHeight : null,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              _FamilyPageDialogBackground(
-                child: Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    dense ? 16 : 22,
-                    dense ? 24 : 30,
-                    dense ? 16 : 22,
-                    dense ? 24 : 28,
-                  ),
-                  child: Column(
-                    mainAxisSize: keyboardOpen
-                        ? MainAxisSize.max
-                        : MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Center(
-                        child: _SelectPetDialogTitle(
-                          memberName: memberName,
-                          dense: dense,
-                        ),
-                      ),
-                      SizedBox(height: dense ? 8 : 18),
-                      Flexible(
-                        child: SingleChildScrollView(
-                          key: const Key('family_select_pet_content_scroll'),
-                          controller: _contentScrollController,
-                          clipBehavior: Clip.hardEdge,
-                          physics: const ClampingScrollPhysics(),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _PetOptionGrid(
-                                dense: dense,
-                                twoRowLayout: true,
-                                showLabel: false,
-                                selectedPetType: _selectedPetType,
-                                onSelect: _selectPetType,
-                              ),
-                              SizedBox(height: dense ? 12 : 18),
-                              _DashedDivider(dense: dense),
-                              _SectionLabel(text: '宠物名字', dense: dense),
-                              SizedBox(height: dense ? 5 : 8),
-                              _DialogFormControl(
-                                dense: dense,
-                                child: TextField(
-                                  key: const Key(
-                                    'family_select_pet_name_field',
-                                  ),
-                                  controller: _petNameController,
-                                  maxLength: 20,
-                                  autofocus: true,
-                                  textInputAction: TextInputAction.done,
-                                  style: _addMemberInputTextStyle,
-                                  onChanged: (_) {
-                                    _petNameDirty = true;
-                                    if (_petNameError != null) {
-                                      setState(() => _petNameError = null);
-                                    }
-                                  },
-                                  onSubmitted: (_) => _submit(),
-                                  decoration: _addMemberInputDecoration(
-                                    dense: dense,
-                                    hintText: '团团',
-                                    errorText: _petNameError,
-                                  ),
-                                ),
-                              ),
-                              SizedBox(height: dense ? 8 : 18),
-                              Center(
-                                child: SizedBox(
-                                  width: dense ? 150 : 174,
-                                  child: _DialogActionButton(
-                                    key: const Key(
-                                      'family_select_pet_submit_button',
-                                    ),
-                                    label: '确认领养',
-                                    dense: dense,
-                                    variant: _DialogActionButtonVariant.primary,
-                                    onPressed: _submit,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+  Widget _buildForm(bool dense, List<Widget> heading) {
+    return SingleChildScrollView(
+      key: _addingMember
+          ? const Key('family_add_member_content_scroll')
+          : const Key('family_select_pet_content_scroll'),
+      physics: const ClampingScrollPhysics(),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ...heading,
+          if (_addingMember) ...[
+            _SectionLabel(text: '成员名称', dense: dense),
+            SizedBox(height: dense ? 5 : 8),
+            _DialogFormControl(
+              dense: dense,
+              child: TextField(
+                key: const Key('family_add_member_nickname_field'),
+                controller: _nicknameController,
+                maxLength: 20,
+                focusNode: _nicknameFocusNode,
+                textInputAction: TextInputAction.next,
+                style: _addMemberInputTextStyle,
+                onChanged: (_) {
+                  if (_nicknameError != null) {
+                    setState(() => _nicknameError = null);
+                  }
+                },
+                decoration: _addMemberInputDecoration(
+                  dense: dense,
+                  hintText: '小宝',
+                  errorText: _nicknameError,
                 ),
               ),
-            ],
+            ),
+            _DashedDivider(dense: dense),
+            _SectionLabel(text: '选择宠物', dense: dense),
+            SizedBox(height: dense ? 6 : 10),
+          ],
+          _PetOptionGrid(
+            dense: dense,
+            selectedPetType: _selectedPetType,
+            onSelect: _selectPetType,
+          ),
+          SizedBox(height: dense ? 12 : 18),
+          _DashedDivider(dense: dense),
+          _SectionLabel(text: '宠物名字', dense: dense),
+          SizedBox(height: dense ? 5 : 8),
+          _DialogFormControl(
+            dense: dense,
+            child: TextField(
+              key: _addingMember
+                  ? const Key('family_add_member_pet_name_field')
+                  : const Key('family_select_pet_name_field'),
+              controller: _petNameController,
+              focusNode: _petNameFocusNode,
+              maxLength: 20,
+              autofocus: !_addingMember,
+              textInputAction: TextInputAction.done,
+              style: _addMemberInputTextStyle,
+              onChanged: (_) {
+                if (_petNameError != null) {
+                  setState(() => _petNameError = null);
+                }
+              },
+              onSubmitted: (_) => _submit(),
+              decoration: _addMemberInputDecoration(
+                dense: dense,
+                hintText: '团团',
+                errorText: _petNameError,
+              ),
+            ),
+          ),
+          SizedBox(height: dense ? 8 : 18),
+          Center(child: _buildActions(dense)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActions(bool dense) {
+    final cancelWidth = dense ? 96 : 112;
+    final submitWidth = dense ? 150 : 174;
+    final height = dense ? 42.0 : 50.0;
+    final submit = PickStarPetButton(
+      key: _addingMember
+          ? const Key('family_add_member_submit_button')
+          : const Key('family_select_pet_submit_button'),
+      width: submitWidth.toDouble(),
+      height: height,
+      label: _addingMember ? '确认添加' : '确认领养',
+      onPressed: _submit,
+    );
+    if (!_addingMember) return submit;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          flex: cancelWidth,
+          child: PickStarPetButton(
+            width: cancelWidth.toDouble(),
+            height: height,
+            label: '取消',
+            variant: PickStarPetButtonVariant.secondary,
+            onPressed: () => Navigator.of(context).pop(),
           ),
         ),
-      ),
+        SizedBox(width: dense ? 10 : 12),
+        Flexible(flex: submitWidth, child: submit),
+      ],
     );
   }
 }
@@ -585,7 +403,6 @@ class _AddMemberPalette {
   static const ink = Color(0xFF5A3A21);
   static const line = Color(0xFF9B7A5C);
   static const mutedLine = Color(0xFFE3CBAE);
-  static const labelPill = Color(0xFFFFEED8);
   static const error = Color(0xFFB0483D);
 }
 
@@ -704,59 +521,43 @@ InputDecoration _addMemberInputDecoration({
 }
 
 class _DialogTitle extends StatelessWidget {
-  const _DialogTitle({required this.dense});
+  const _DialogTitle({required this.dense, required this.memberName});
 
   final bool dense;
+  final String? memberName;
 
   @override
   Widget build(BuildContext context) {
-    return Text(
-      '添加成员',
-      textAlign: TextAlign.center,
-      style: TextStyle(
-        color: _AddMemberPalette.ink,
-        fontSize: dense ? 24 : 28,
-        fontWeight: FontWeight.w900,
-        height: 1,
-      ),
-    );
-  }
-}
-
-class _SelectPetDialogTitle extends StatelessWidget {
-  const _SelectPetDialogTitle({required this.memberName, required this.dense});
-
-  final String memberName;
-  final bool dense;
-
-  @override
-  Widget build(BuildContext context) {
+    final name = memberName;
+    final size = dense ? 24.0 : 28.0;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          '选择宠物',
+          name == null ? '添加成员' : '选择宠物',
           textAlign: TextAlign.center,
           style: TextStyle(
             color: _AddMemberPalette.ink,
-            fontSize: dense ? 23 : 27,
+            fontSize: name == null ? size : size - 1,
             fontWeight: FontWeight.w900,
             height: 1,
           ),
         ),
-        SizedBox(height: dense ? 5 : 7),
-        Text(
-          '给 $memberName 选择一位伙伴',
-          textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: _AddMemberPalette.ink.withValues(alpha: 0.68),
-            fontSize: dense ? 9.5 : 11,
-            fontWeight: FontWeight.w800,
-            height: 1.1,
+        if (name != null) ...[
+          SizedBox(height: dense ? 5 : 7),
+          Text(
+            '给 ${name.isEmpty ? '这个成员' : name} 选择一位伙伴',
+            textAlign: TextAlign.center,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: _AddMemberPalette.ink.withValues(alpha: 0.68),
+              fontSize: dense ? 9.5 : 11,
+              fontWeight: FontWeight.w800,
+              height: 1.1,
+            ),
           ),
-        ),
+        ],
       ],
     );
   }
@@ -788,56 +589,37 @@ class _SectionLabel extends StatelessWidget {
 class _PetOptionGrid extends StatelessWidget {
   const _PetOptionGrid({
     required this.dense,
-    this.twoRowLayout = false,
-    this.showLabel = true,
     required this.selectedPetType,
     required this.onSelect,
   });
 
   final bool dense;
-  final bool twoRowLayout;
-  final bool showLabel;
-  final String? selectedPetType;
+  final String selectedPetType;
   final ValueChanged<String> onSelect;
 
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxWidth < 300;
-        final spacing = twoRowLayout
-            ? (compact ? 7.0 : 8.0)
-            : (compact ? 9.0 : 12.0);
-        final cardWidth = twoRowLayout
-            ? ((constraints.maxWidth - spacing * 2) / 3)
-                  .clamp(66.0, dense ? 78.0 : 84.0)
-                  .toDouble()
-            : compact
-            ? 82.0
-            : 92.0;
-        final cardHeight = twoRowLayout
-            ? (dense ? 68.0 : 78.0)
-            : dense
-            ? 86.0
-            : (compact ? 108.0 : 118.0);
+        final spacing = constraints.maxWidth < 300 ? 7.0 : 8.0;
+        final cardWidth = ((constraints.maxWidth - spacing * 2) / 3)
+            .clamp(64.0, dense ? 78.0 : 84.0)
+            .toDouble();
 
         return SizedBox(
           width: double.infinity,
           child: Wrap(
             alignment: WrapAlignment.center,
             spacing: spacing,
-            runSpacing: twoRowLayout
-                ? (dense ? 7 : 9)
-                : (dense ? 10 : (compact ? 12 : 16)),
+            runSpacing: dense ? 7 : 9,
             children: [
-              for (final petType in selectablePetTypes)
+              for (final pet in _petOptions)
                 _PetOptionCard(
                   width: cardWidth,
-                  height: cardHeight,
-                  petType: petType,
-                  selected: selectedPetType == petType,
-                  showLabel: showLabel,
-                  onTap: () => onSelect(petType),
+                  height: dense ? 68 : 78,
+                  pet: pet,
+                  selected: selectedPetType == pet.type,
+                  onTap: () => onSelect(pet.type),
                 ),
             ],
           ),
@@ -851,31 +633,25 @@ class _PetOptionCard extends StatelessWidget {
   const _PetOptionCard({
     required this.width,
     required this.height,
-    required this.petType,
+    required this.pet,
     required this.selected,
     required this.onTap,
-    this.showLabel = true,
   });
 
   final double width;
   final double height;
-  final String petType;
+  final ({String type, String label, AssetImage avatar}) pet;
   final bool selected;
   final VoidCallback onTap;
-  final bool showLabel;
 
   @override
   Widget build(BuildContext context) {
-    final poseIndex = deterministicPetPoseIndex(petType, petType.hashCode);
-    final assetPath = petAvatarAssetPath(petType, poseIndex);
-    final dense = height < 100;
-
     return Semantics(
       button: true,
       selected: selected,
-      label: '选择${petTypeLabel(petType)}',
+      label: '选择${pet.label}',
       child: GestureDetector(
-        key: Key('family_add_member_pet_type_$petType'),
+        key: Key('family_add_member_pet_type_${pet.type}'),
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: SizedBox(
@@ -889,12 +665,7 @@ class _PetOptionCard extends StatelessWidget {
                 curve: Curves.easeOutCubic,
                 width: width,
                 height: height,
-                padding: EdgeInsets.fromLTRB(
-                  6,
-                  dense ? 4 : 6,
-                  6,
-                  dense ? 6 : 8,
-                ),
+                padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
                 decoration: BoxDecoration(
                   image: DecorationImage(
                     image: const AssetImage(FamilyPopupAssets.cardPanel),
@@ -908,58 +679,21 @@ class _PetOptionCard extends StatelessWidget {
                         : null,
                   ),
                 ),
-                child: Column(
-                  children: [
-                    Expanded(
-                      child: Padding(
-                        padding: EdgeInsets.only(top: selected ? 1 : 3),
-                        child: Image.asset(
-                          assetPath,
-                          fit: BoxFit.contain,
-                          filterQuality: FilterQuality.high,
-                        ),
-                      ),
-                    ),
-                    if (showLabel) ...[
-                      SizedBox(height: dense ? 3 : 5),
-                      Container(
-                        width: double.infinity,
-                        height: dense ? 19 : 24,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: _AddMemberPalette.labelPill.withValues(
-                            alpha: 0.82,
-                          ),
-                          borderRadius: BorderRadius.circular(13),
-                          border: Border.all(
-                            color: _AddMemberPalette.line.withValues(
-                              alpha: 0.3,
-                            ),
-                            width: 1.2,
-                          ),
-                        ),
-                        child: Text(
-                          petTypeLabel(petType),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: _AddMemberPalette.ink,
-                            fontSize: dense ? 11 : 12.5,
-                            fontWeight: FontWeight.w900,
-                            height: 1,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
+                child: Padding(
+                  padding: EdgeInsets.only(top: selected ? 1 : 3),
+                  child: Image(
+                    image: pet.avatar,
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.high,
+                  ),
                 ),
               ),
               if (selected)
                 Positioned(
                   top: 0,
                   right: 0,
-                  width: dense ? 18 : 22,
-                  height: dense ? 18 : 22,
+                  width: 18,
+                  height: 18,
                   child: FutureBuilder<SpriteAtlas>(
                     future: TaskListSheetSpriteCatalog.atlasAsset.load(),
                     builder: (context, snapshot) {
@@ -979,37 +713,6 @@ class _PetOptionCard extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-enum _DialogActionButtonVariant { primary, secondary }
-
-class _DialogActionButton extends StatelessWidget {
-  const _DialogActionButton({
-    super.key,
-    required this.label,
-    required this.dense,
-    required this.variant,
-    required this.onPressed,
-  });
-
-  final String label;
-  final bool dense;
-  final _DialogActionButtonVariant variant;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final primary = variant == _DialogActionButtonVariant.primary;
-
-    return PickStarPetButton(
-      label: label,
-      variant: primary
-          ? PickStarPetButtonVariant.primary
-          : PickStarPetButtonVariant.secondary,
-      height: dense ? 42 : 50,
-      onPressed: onPressed,
     );
   }
 }
@@ -1094,22 +797,4 @@ class _DashedDividerPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _DashedDividerPainter oldDelegate) => false;
-}
-
-class _ErrorText extends StatelessWidget {
-  const _ErrorText(this.text);
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(
-      text,
-      style: const TextStyle(
-        color: _AddMemberPalette.error,
-        fontSize: 12,
-        fontWeight: FontWeight.w800,
-      ),
-    );
-  }
 }

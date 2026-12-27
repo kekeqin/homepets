@@ -11,6 +11,7 @@ import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/providers/family_provider.dart' as family_provider;
 import 'package:pickstarpet/providers/subscription_provider.dart';
+import 'package:pickstarpet/screens/family/family_screen.dart';
 import 'package:pickstarpet/screens/home/game/home_scene_game.dart';
 import 'package:pickstarpet/screens/home/home_scene_screen.dart';
 import 'package:pickstarpet/services/apple_sign_in_service.dart';
@@ -31,6 +32,38 @@ void main() {
   const members = [
     {'id': 1, 'nickname': '家长', 'pet_id': 24},
   ];
+
+  for (final switchAccount in [true, false]) {
+    testWidgets('家庭删除确认期间切换账号=$switchAccount', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final service = _FakeFamilyService(
+        memberResponse: {},
+        familyResult: _namedFamily('家庭'),
+      );
+      final container = _container(service);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: FamilyScreen()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.longPress(find.text('小宝'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除'), findsOneWidget);
+      if (switchAccount) {
+        final auth = container.read(authProvider.notifier) as _FakeAuthNotifier;
+        auth.switchTo(8, 77);
+        auth.switchTo(1, 99);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(service.deletedMembers, switchAccount ? isEmpty : [2]);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2));
+    });
+  }
 
   testWidgets('家庭首页首次打开只读一次家庭和一次任务，同步宠物不会重复请求', (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -240,6 +273,60 @@ void main() {
     await saving;
     expect(family.state.errorMessage, contains('offline'));
     expect(family.state.loading, isFalse);
+  });
+
+  test('成员和宠物都已添加时，刷新失败不会误报写入失败', () async {
+    final api = _DelayedFamilyService();
+    final family = _notifier(api);
+    await Future<void>.delayed(Duration.zero);
+    final saving = family.addMemberWithPet(
+      nickname: '小宝',
+      petType: 'cat',
+      petName: '团团',
+    );
+    api.member.complete({'id': 2, 'nickname': '小宝', 'pet_type': 'cat'});
+    await Future<void>.delayed(Duration.zero);
+    api.reads.single.completeError(StateError('offline'));
+    expect((await saving).id, 2);
+    expect(family.state.errorMessage, contains('offline'));
+    expect(family.state.loading, isFalse);
+  });
+
+  test('同一成员同一任务的并发打卡只发一次，每次新打卡独立结算', () async {
+    SharedPreferences.setMockInitialValues({});
+    final client = _FakeApiClient();
+    final writes = <RequestOptions>[];
+    client.dio.interceptors
+      ..clear()
+      ..add(
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            writes.add(request);
+            handler.resolve(
+              Response(
+                requestOptions: request,
+                data: {
+                  'task_title': '散步',
+                  'task_points': request.data['member_id'],
+                },
+              ),
+            );
+          },
+        ),
+      );
+    final api = FamilyService(client);
+    Future<int?> send(int member) => api.submitCompletion(
+      accountId: 1,
+      familyId: 99,
+      memberId: member,
+      taskId: 2,
+    );
+    final burst = List.generate(100, (_) => send(7));
+    expect(await send(8), 8);
+    expect(await Future.wait(burst), everyElement(7));
+    expect(writes, hasLength(2));
+    expect(await send(7), 7);
+    expect(writes.map((r) => r.data['submission_id']).toSet(), hasLength(3));
   });
 
   test('家庭面板和首页共享进行中的读取，失败后可以重试', () async {
@@ -586,6 +673,17 @@ class _FakeFamilyService extends FamilyService {
 
   final Map<String, dynamic> memberResponse;
   final FamilyLoadResult familyResult;
+  final deletedMembers = <int>[];
+
+  @override
+  Future<void> deleteMember({
+    required int accountId,
+    required int familyId,
+    required int memberId,
+  }) async {
+    deletedMembers.add(memberId);
+  }
+
   int addMemberCalls = 0;
   int assignMemberPetCalls = 0;
   int? assignedMemberId;
