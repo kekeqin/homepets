@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -45,6 +46,10 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
   final FamilyService _familyService;
 
   int _generation = 0;
+  final _petSelections = <(_FamilyScope, int)>{};
+
+  bool isSelectingPet(int memberId) =>
+      _petSelections.contains((_scope, memberId));
 
   /// Changes on account or family switches, including a switch back.
   int get generation => _generation;
@@ -119,75 +124,207 @@ class FamilyNotifier extends StateNotifier<FamilyScreenState> {
             ? result.familyName
             : state.familyName,
         members: members,
+        supportsCreationReplay: result.supportsCreationReplay,
         errorMessage: null,
       );
     } catch (error) {
       if (!_isCurrent(scope) || load != _loadVersion) return;
-      state = state.copyWith(loading: false, errorMessage: error.toString());
+      state = state.copyWith(
+        loading: false,
+        errorMessage: error.toString(),
+        supportsCreationReplay: false,
+      );
       rethrow;
     }
   }
 
   Future<void> refresh() => loadFamily();
 
-  Future<FamilyMemberViewData> addMember(String nickname) async {
+  FamilyMemberViewData _createdMember(Map<String, dynamic> body) {
+    try {
+      return FamilyMemberViewData.fromJson(body);
+    } on FormatException {
+      throw const InvalidCreationReceipt();
+    } on TypeError {
+      throw const InvalidCreationReceipt();
+    }
+  }
+
+  _FamilyScope _requireMemberCreation() {
     final scope = _requireWritableFamily();
-    final memberMap = await _familyService.addMember(
+    if (_ref.read(authProvider).user?.isAdmin != true) {
+      throw StateError('只有家长可以添加成员');
+    }
+    return scope;
+  }
+
+  Future<FamilyMemberViewData> addMember(String nickname) async {
+    final scope = _requireMemberCreation();
+    final receipt = await _familyService.addMember(
       accountId: scope.uid,
       familyId: scope.family,
       nickname: nickname,
     );
     _ensureCurrent(scope);
-    return FamilyMemberViewData.fromJson(memberMap);
+    return _createdMember(receipt.member);
   }
 
   Future<FamilyMemberViewData> addMemberWithPet({
     required String nickname,
     required String petType,
     required String petName,
+    String? submissionId,
+    bool reusingSubmission = false,
+    Set<int>? initialMemberIds,
+    bool Function(int memberId)? onMemberCreated,
   }) async {
-    final scope = _requireWritableFamily();
-    final memberMap = await _familyService.addMember(
+    final scope = _requireMemberCreation();
+    final before = state.members;
+    final receipt = await _familyService.addMember(
       accountId: scope.uid,
       familyId: scope.family,
       nickname: nickname,
       petType: petType,
       petName: petName,
+      submissionId: submissionId,
     );
     _ensureCurrent(scope);
-    final member = FamilyMemberViewData.fromJson(memberMap);
-
+    final member = _createdMember(receipt.member);
+    // HTTP 200 alone cannot turn an existing child with the same nickname
+    // into the result of this draft, even on the second or later attempt.
+    if ((initialMemberIds?.contains(member.id) ??
+        before.any((known) => known.id == member.id))) {
+      throw const InvalidCreationReceipt();
+    }
+    var assignPet = false;
     if (member.petType == null) {
-      await _familyService.assignMemberPet(
-        accountId: scope.uid,
-        familyId: scope.family,
-        memberId: member.id,
-        petType: petType,
-        petName: petName,
+      final previous = before.where((m) => m.id == member.id).firstOrNull;
+      final current = state.members.where((m) => m.id == member.id).firstOrNull;
+      bool sameChild(FamilyMemberViewData m) =>
+          m.nickname == nickname &&
+          m.role == 'child' &&
+          m.familyProfile != false &&
+          m.petId == null &&
+          m.petType == null;
+
+      // Only the same pending draft and a replay receipt can reconcile a
+      // previously seen child. Never auto-assign a pet to a known member.
+      final replay =
+          reusingSubmission &&
+          receipt.hasReplayStatus &&
+          receipt.member['needs_pet_selection'] == true;
+      if (member.petId != null ||
+          receipt.member['needs_pet_selection'] == false ||
+          member.role != 'child' ||
+          (previous != null &&
+              (!replay || current == null || !sameChild(previous))) ||
+          (current != null && !sameChild(current))) {
+        throw const InvalidCreationReceipt();
+      }
+      // Older servers may return 200 even for a first-time split creation.
+      assignPet = current == null && !replay;
+    }
+    if (onMemberCreated != null && !onMemberCreated(member.id)) {
+      // A parallel replay already owns the refresh and any legacy pet PUT.
+      return state.members.firstWhere(
+        (m) => m.id == member.id,
+        orElse: () => member,
       );
     }
-
-    await _refreshAfterWrite(scope);
+    // The member already exists even if write access changed during POST.
+    // Refresh it in read-only mode and only offer pet selection from its card.
+    if (assignPet && !_ref.read(coreMutationBlockedProvider)) {
+      _ensureCurrent(scope);
+      if (_ref.read(authProvider).user?.isAdmin != true) {
+        await _refreshAfterWrite(scope);
+        throw StateError('只有家长可以为新成员选择宠物');
+      }
+      await _assignPetAndRefresh(
+        scope,
+        member.id,
+        petType,
+        petName,
+        afterCreation: true,
+      );
+    } else {
+      await _refreshAfterWrite(scope);
+    }
     return state.members.firstWhere(
       (m) => m.id == member.id,
       orElse: () => member,
     );
   }
 
-  Future<void> assignMemberPet({
+  FamilyMemberViewData? _memberWithPet(int memberId) => state.members
+      .where(
+        (member) =>
+            member.id == memberId &&
+            (member.pet != null ||
+                member.petId != null ||
+                member.petType != null),
+      )
+      .firstOrNull;
+
+  Future<FamilyMemberViewData?> assignMemberPet({
     required int memberId,
     required String petType,
     required String petName,
   }) async {
     final scope = _requireWritableFamily();
-    await _familyService.assignMemberPet(
-      accountId: scope.uid,
-      familyId: scope.family,
-      memberId: memberId,
-      petType: petType,
-      petName: petName,
-    );
-    await _refreshAfterWrite(scope);
+    if (_memberWithPet(memberId) != null) {
+      throw StateError('这位家人已经有宠物了');
+    }
+    if (state.errorMessage != null) {
+      throw StateError('请先刷新家庭，核对宠物信息');
+    }
+    await _assignPetAndRefresh(scope, memberId, petType, petName);
+    return _memberWithPet(memberId);
+  }
+
+  Future<void> _assignPetAndRefresh(
+    _FamilyScope scope,
+    int memberId,
+    String petType,
+    String petName, {
+    bool afterCreation = false,
+  }) async {
+    // This guard survives route changes and also covers the read after PUT.
+    final target = (scope, memberId);
+    if (!_petSelections.add(target)) {
+      throw StateError('正在核对宠物，请稍后再试');
+    }
+    try {
+      try {
+        await _familyService.assignMemberPet(
+          accountId: scope.uid,
+          familyId: scope.family,
+          memberId: memberId,
+          petType: petType,
+          petName: petName,
+        );
+      } catch (error) {
+        final conflict =
+            error is DioException && error.response?.statusCode == 409;
+        if (!afterCreation &&
+            !conflict &&
+            !FamilyService.saveUnconfirmed(error)) {
+          rethrow;
+        }
+        // The editor may already have been removed by a notification. Keep
+        // the lock through the read and trust the pet returned by the list.
+        debugPrint('宠物需要核对：${error.runtimeType}');
+        await _refreshAfterWrite(scope);
+        if (!afterCreation &&
+            _memberWithPet(memberId) == null &&
+            state.errorMessage == null) {
+          rethrow;
+        }
+        return;
+      }
+      await _refreshAfterWrite(scope);
+    } finally {
+      _petSelections.remove(target);
+    }
   }
 
   Future<void> deleteMember({required int memberId}) async {

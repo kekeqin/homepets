@@ -52,6 +52,14 @@ class ProfileScreen extends ConsumerStatefulWidget {
 class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   bool _paywallDialogVisible = false;
 
+  @override
+  void initState() {
+    super.initState();
+    if (widget.fromFamily) {
+      unawaited(ref.read(authProvider.notifier).refreshUser());
+    }
+  }
+
   void _back() {
     if (context.canPop()) {
       context.pop();
@@ -126,7 +134,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _ProfileTopBar(onHomeTap: _back),
+          _ProfileTopBar(onHomeTap: _back, showRecords: widget.fromFamily),
           const SizedBox(height: 18),
           _ProfileHeroCard(
             nickname: user.nickname,
@@ -138,12 +146,24 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
           const SizedBox(height: 14),
           _ProfileMetricRow(
             points: user.points,
+            petLevel: pet.asData?.value?.level,
             petExperience: pet.when(
-              data: (value) => '${value?.experience ?? 0}',
+              data: (value) {
+                if (value == null) return '还没有宠物';
+                final threshold = value.levelThreshold;
+                return threshold != null && threshold > 0
+                    ? '${value.experience} / $threshold'
+                    : '${value.experience}';
+              },
               error: (_, _) => '暂未获取',
               loading: () => '…',
             ),
           ),
+          if (widget.fromFamily && familyId != null) ...[
+            const SizedBox(height: 24),
+            const _ProfileSectionTitle('最近完成记录'),
+            MemberActivityList(scope: (user.id, familyId)),
+          ],
           const SizedBox(height: 26),
           const _ProfileSectionTitle('家庭与资料'),
           const SizedBox(height: 10),
@@ -389,9 +409,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 }
 
 class _ProfileTopBar extends StatelessWidget {
-  const _ProfileTopBar({required this.onHomeTap});
+  const _ProfileTopBar({required this.onHomeTap, this.showRecords = false});
 
   final VoidCallback onHomeTap;
+  final bool showRecords;
 
   @override
   Widget build(BuildContext context) {
@@ -403,13 +424,13 @@ class _ProfileTopBar extends StatelessWidget {
           onTap: onHomeTap,
         ),
         const SizedBox(width: 12),
-        const Expanded(
+        Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '我的',
-                style: TextStyle(
+                showRecords ? '我的记录' : '我的',
+                style: const TextStyle(
                   color: _ProfilePalette.ink,
                   fontSize: 28,
                   fontWeight: FontWeight.w900,
@@ -417,10 +438,10 @@ class _ProfileTopBar extends StatelessWidget {
                   letterSpacing: 0,
                 ),
               ),
-              SizedBox(height: 6),
+              const SizedBox(height: 6),
               Text(
-                '资料和账号设置',
-                style: TextStyle(
+                showRecords ? '积分、宠物进度和完成记录' : '资料和账号设置',
+                style: const TextStyle(
                   color: _ProfilePalette.mutedInk,
                   fontSize: 14,
                   fontWeight: FontWeight.w700,
@@ -511,10 +532,15 @@ class _ProfileHeroCard extends StatelessWidget {
 }
 
 class _ProfileMetricRow extends StatelessWidget {
-  const _ProfileMetricRow({required this.points, required this.petExperience});
+  const _ProfileMetricRow({
+    required this.points,
+    required this.petExperience,
+    required this.petLevel,
+  });
 
   final int points;
   final String petExperience;
+  final int? petLevel;
 
   @override
   Widget build(BuildContext context) {
@@ -533,7 +559,7 @@ class _ProfileMetricRow extends StatelessWidget {
         Expanded(
           child: _ProfileMetricCard(
             icon: Icons.pets_rounded,
-            label: '宠物经验',
+            label: petLevel == null ? '宠物经验' : '宠物经验 · $petLevel级',
             value: petExperience,
             tone: _ProfilePalette.sage,
             toneSoft: _ProfilePalette.sageSoft,
@@ -578,17 +604,19 @@ class _ProfileMetricCard extends StatelessWidget {
       ),
       child: Row(
         children: [
-          Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              color: toneSoft,
-              shape: BoxShape.circle,
-              border: Border.all(color: tone.withValues(alpha: 0.42)),
+          if (MediaQuery.sizeOf(context).width >= 440) ...[
+            Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                color: toneSoft,
+                shape: BoxShape.circle,
+                border: Border.all(color: tone.withValues(alpha: 0.42)),
+              ),
+              child: Icon(icon, color: tone, size: 24),
             ),
-            child: Icon(icon, color: tone, size: 24),
-          ),
-          const SizedBox(width: 12),
+            const SizedBox(width: 12),
+          ],
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

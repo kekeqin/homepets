@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/router.dart';
 import 'providers/revenue_cat_provider.dart';
 import 'providers/auth_provider.dart';
+import 'services/companion_audio.dart';
 import 'services/companion_reminders.dart';
+import 'services/companion_routine.dart';
 import 'services/companion_widget.dart';
 import 'providers/subscription_provider.dart';
 
@@ -19,6 +21,10 @@ class PickStarPetApp extends ConsumerWidget {
     ref.listen<AuthState>(authProvider, (previous, next) {
       if (!next.isInitialized) return;
       final uid = next.user?.id;
+      if (uid != previous?.user?.id && previous?.user != null) {
+        CompanionAudio.resetGarden();
+        CompanionAudio.prepare(false);
+      }
       if (uid != previous?.user?.id ||
           (!next.isAuthenticated && previous?.isInitialized != true)) {
         CompanionWidget.clear();
@@ -34,6 +40,19 @@ class PickStarPetApp extends ConsumerWidget {
         CompanionReminders.suspend(previous?.user?.id);
       }
     });
+    final account = ref.watch(authProvider.select((state) => state.user?.id));
+    final preferences = companionRoutineProvider(account);
+    ref.listen(preferences, (previous, next) {
+      final settings = next.valueOrNull;
+      if (settings == null || next.isLoading) return;
+      if (!settings.music && previous?.valueOrNull?.music == true) {
+        CompanionAudio.resetGarden();
+      }
+      CompanionAudio.prepare(settings.sound || settings.interactions);
+    });
+    final reduce = ref.watch(
+      preferences.select((s) => s.valueOrNull?.reducedMotion == true),
+    );
     final router = ref.watch(routerProvider);
     // Start the listeners once. Their state belongs to the screens that use it.
     ref.watch(revenueCatProvider.notifier);
@@ -47,6 +66,15 @@ class PickStarPetApp extends ConsumerWidget {
         fontFamily: 'PickStarPetFont',
         useMaterial3: true,
       ),
+      builder: (context, child) {
+        final media = MediaQuery.of(context);
+        return MediaQuery(
+          data: media.copyWith(
+            disableAnimations: media.disableAnimations || reduce,
+          ),
+          child: child!,
+        );
+      },
       routerConfig: router,
     );
   }

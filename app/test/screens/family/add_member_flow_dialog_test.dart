@@ -17,6 +17,62 @@ void main() {
   final close = find.byKey(const Key('family_add_member_close_button'));
   final cancel = find.widgetWithText(PickStarPetButton, '取消');
 
+  for (final adding in [true, false]) {
+    testWidgets('大字和软键盘下可纠错也可稍后选择，添加成员=$adding', (tester) async {
+      _setSurface(tester, const Size(360, 640));
+      tester.view.padding = const FakeViewPadding(top: 24);
+      addTearDown(tester.view.resetPadding);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      Object? result;
+      await _open(tester, (context) async {
+        result = adding
+            ? await showAddMemberFlowDialog(context)
+            : await showSelectPetFlowDialog(context, memberName: '小雨');
+      });
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+      final field = adding ? nickname : adoptionName;
+      final primary = adding ? submit : adopt;
+      final leave = adding ? cancel : find.text('稍后选择');
+      await tester.enterText(field, '');
+      await tester.pumpAndSettle();
+      expect(primary.hitTestable(), findsOneWidget);
+      expect(tester.getRect(primary).bottom, lessThanOrEqualTo(340));
+      await tester.tap(primary);
+      await tester.pumpAndSettle();
+      final error = find.text(adding ? '成员昵称不能为空' : '宠物名字不能为空');
+      expect(error, findsOneWidget);
+      final bounds = tester.getRect(error);
+      final frame = tester.getRect(
+        adding ? panel : find.byKey(const Key('family_select_pet_panel')),
+      );
+      // The hand-painted outline has clear margins at the top and bottom.
+      final clearMargin = frame.height * .04;
+      expect(
+        tester.getRect(primary).bottom,
+        lessThanOrEqualTo(frame.bottom - clearMargin),
+      );
+      if (adding) {
+        expect(
+          tester.getRect(find.text('添加成员')).top,
+          greaterThanOrEqualTo(frame.top + clearMargin),
+        );
+      }
+      expect(bounds.bottom, lessThanOrEqualTo(tester.getRect(primary).top));
+      expect(bounds.top, greaterThanOrEqualTo(24));
+      expect(field.hitTestable(), findsOneWidget);
+      expect(primary.hitTestable(), findsOneWidget);
+      expect(leave.hitTestable(), findsOneWidget);
+      await tester.tap(leave);
+      await tester.pumpAndSettle();
+      expect(primary, findsNothing);
+      expect(result, isNull);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   for (final size in const [
     Size(280, 568),
     Size(320, 568),

@@ -1,3 +1,5 @@
+import 'package:flutter/widgets.dart' show StringCharacters;
+
 import '../../../models/pet.dart';
 
 class FamilyMemberViewData {
@@ -5,6 +7,7 @@ class FamilyMemberViewData {
     required this.id,
     required this.nickname,
     required this.role,
+    this.familyProfile,
     this.avatarUrl,
     this.points = 0,
     this.petId,
@@ -40,6 +43,7 @@ class FamilyMemberViewData {
       id: id,
       nickname: nickname.isEmpty ? '成员$id' : nickname,
       role: role.isEmpty ? 'member' : role,
+      familyProfile: json['family_profile'] as bool?,
       avatarUrl: json['avatar_url'] as String?,
       points: _toInt(json['points']) ?? 0,
       petId: _toInt(json['pet_id']) ?? pet?.id,
@@ -85,6 +89,7 @@ class FamilyMemberViewData {
   final int id;
   final String nickname;
   final String role;
+  final bool? familyProfile;
   final String? avatarUrl;
   final int points;
   final int? petId;
@@ -92,6 +97,35 @@ class FamilyMemberViewData {
   final String? petForm;
   final Pet? pet;
   final bool needsPetSelection;
+
+  bool needsIdIn(Iterable<FamilyMemberViewData> family) =>
+      needsMemberId(family, id, nickname);
+
+  String displayName({required bool showId, bool compact = false}) {
+    return showId
+        ? numberedMemberName(nickname, id, compact: compact)
+        : nickname;
+  }
+}
+
+// A nickname can itself be another member's numbered label. Reserve both
+// forms across all pages, even when the other member also needs disambiguation.
+bool needsMemberId(Iterable<FamilyMemberViewData> family, int id, String name) {
+  return family.any((other) {
+    if (other.id == id) return false;
+    if (other.nickname == name) return true;
+    if (!name.endsWith(' #${other.id}')) return false;
+    return name == other.displayName(showId: true) ||
+        name == other.displayName(showId: true, compact: true);
+  });
+}
+
+String numberedMemberName(String name, int id, {bool compact = false}) {
+  final short = compact && name.characters.length > 5
+      ? '${name.characters.take(3).toString().trimRight()}…'
+      : name;
+  // Quotation marks separate a literal number in the nickname from the ID.
+  return short.contains(' #') ? '「$short」 #$id' : '$short #$id';
 }
 
 class PortraitStyle {

@@ -123,6 +123,11 @@ class _PersonalRewardsState extends ConsumerState<PersonalRewards> {
         final weekly = (board['weekly'] as List).cast<Json>();
         final months = (board['months'] as List).cast<Json>();
         final egg = day.egg;
+        final rebind =
+            egg?['pet'] == null &&
+            egg?['goal_id'] != null &&
+            day.home['goals'] is List &&
+            day.boundEggGoal == null;
         final monthly = board['enabled'] == true;
         final previous = months.skip(1).firstOrNull;
         final missed = previous == null ? 0 : available(previous).length;
@@ -153,37 +158,75 @@ class _PersonalRewardsState extends ConsumerState<PersonalRewards> {
               ),
             for (final reward in weekly) _row(reward, weekly: true),
             if (weekly.isNotEmpty)
-              const Text(
+              Text(
                 '每周最多领取三个领域的奖励。',
-                style: TextStyle(color: PersonalPalette.muted, fontSize: 13),
+                style: TextStyle(
+                  color: PersonalSurfaces.of(context).muted,
+                  fontSize: 13,
+                ),
               ),
             if (egg != null) ...[
               const _Label('小伙伴'),
-              Card(
-                child: ListTile(
-                  contentPadding: const EdgeInsets.symmetric(
-                    vertical: 7,
-                    horizontal: 12,
+              if (rebind)
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          '孵化进度已保留 ${egg["count"]} / ${egg["target"]}',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 6),
+                        const Text('原来的小事已停止，选一件重复的小事就能继续孵化。'),
+                        const SizedBox(height: 12),
+                        if (day.eggGoals.isEmpty)
+                          FilledButton(
+                            onPressed: () => widget.onAction('goals'),
+                            child: const Text(
+                              '添加或恢复重复小事',
+                              textAlign: TextAlign.center,
+                            ),
+                          )
+                        else
+                          FilledButton(
+                            onPressed: () => widget.onAction('egg'),
+                            child: const Text('换一件小事'),
+                          ),
+                      ],
+                    ),
                   ),
-                  leading: LittleFriend(name: egg['pet'] ?? '伙伴蛋', size: 44),
-                  title: Text(egg['pet'] ?? '照顾一枚蛋'),
-                  subtitle: Text(
-                    egg['pet'] != null
-                        ? (egg['following'] == true ? '正在随行' : '在背包里等你')
-                        : egg['goal_id'] == null
-                        ? '绑定一件会重复的小事'
-                        : '孵化进度 ${egg["count"]} / ${egg["target"]}',
+                )
+              else
+                Card(
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                      vertical: 7,
+                      horizontal: 12,
+                    ),
+                    leading: LittleFriend(name: egg['pet'] ?? '伙伴蛋', size: 44),
+                    title: Text(egg['pet'] ?? '照顾一枚蛋'),
+                    subtitle: Text(
+                      egg['pet'] != null
+                          ? (egg['following'] == true ? '正在随行' : '在背包里等你')
+                          : egg['goal_id'] == null
+                          ? '绑定一件会重复的小事'
+                          : '孵化进度 ${egg["count"]} / ${egg["target"]}',
+                    ),
+                    onTap: () => widget.onAction('egg'),
+                    trailing: const Icon(Icons.chevron_right_rounded),
                   ),
-                  onTap: () => widget.onAction('egg'),
-                  trailing: const Icon(Icons.chevron_right_rounded),
                 ),
-              ),
             ],
             SwitchListTile(
               contentPadding: const EdgeInsets.fromLTRB(2, 12, 0, 0),
               title: const Text(
                 '每月活动',
                 style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
+              ),
+              subtitle: const Text(
+                '关闭期间不累计，重新开启后也不补算。已领的礼物保留。本月礼物可在开启后补领到下月 14 日。',
               ),
               value: monthly,
               onChanged: sending ? null : (value) => submit(enabled: value),
@@ -237,6 +280,7 @@ class _PersonalRewardsState extends ConsumerState<PersonalRewards> {
     bool weekly = false,
     bool previous = false,
   }) {
+    final tones = PersonalSurfaces.of(context);
     final state = rewardState(item);
     final goals = (item['goals'] as List? ?? const []).whereType<String>();
     final action = switch (state) {
@@ -261,7 +305,7 @@ class _PersonalRewardsState extends ConsumerState<PersonalRewards> {
     };
     final (icon, color) = switch (item['id']) {
       'pet' => (Icons.favorite_rounded, const Color(0xffee8279)),
-      'practice' => (Icons.spa_rounded, PersonalPalette.pine),
+      'practice' => (Icons.spa_rounded, tones.pine),
       'goal' => (Icons.check_circle_rounded, const Color(0xff5192ca)),
       _ when weekly => (Icons.local_florist_rounded, const Color(0xff936ec8)),
       _ => (Icons.redeem_rounded, const Color(0xffd28037)),
@@ -272,21 +316,14 @@ class _PersonalRewardsState extends ConsumerState<PersonalRewards> {
     final trailing = tap == null
         ? Text(
             action,
-            style: const TextStyle(
-              color: PersonalPalette.muted,
-              fontWeight: FontWeight.w600,
-            ),
+            style: TextStyle(color: tones.muted, fontWeight: FontWeight.w600),
           )
         : FilledButton(
             style: FilledButton.styleFrom(
               minimumSize: const Size(64, 48),
               padding: const EdgeInsets.symmetric(horizontal: 14),
-              foregroundColor: state == 'ready'
-                  ? Colors.white
-                  : PersonalPalette.pine,
-              backgroundColor: state == 'ready'
-                  ? PersonalPalette.pine
-                  : PersonalPalette.sage,
+              foregroundColor: state == 'ready' ? Colors.white : tones.pine,
+              backgroundColor: state == 'ready' ? tones.pine : tones.sage,
             ),
             onPressed: sending ? null : tap,
             child: Text(action),
@@ -330,17 +367,15 @@ class _PersonalRewardsState extends ConsumerState<PersonalRewards> {
                             ),
                             Text(
                               ' +${item["stars"]}',
-                              style: const TextStyle(
-                                color: PersonalPalette.amber,
+                              style: TextStyle(
+                                color: tones.amber,
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
                             if (weekly)
                               Text(
                                 '   ${item["count"]} / ${item["target"]}',
-                                style: const TextStyle(
-                                  color: PersonalPalette.muted,
-                                ),
+                                style: TextStyle(color: tones.muted),
                               ),
                           ],
                         ),
@@ -355,9 +390,9 @@ class _PersonalRewardsState extends ConsumerState<PersonalRewards> {
                 ExpansionTile(
                   key: PageStorageKey(('weekly-goals', day.id, item['id'])),
                   tilePadding: EdgeInsets.zero,
-                  title: const Text(
+                  title: Text(
                     '看看这一周',
-                    style: TextStyle(fontSize: 14, color: PersonalPalette.pine),
+                    style: TextStyle(fontSize: 14, color: tones.pine),
                   ),
                   children: [
                     for (final title in goals)

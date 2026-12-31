@@ -99,16 +99,17 @@ class AppModalLayouts {
     contentAspectRatio: 499 / 793,
   );
 
-  static const family = AppModalLayout(
+  // Match the modal's tap region to the actual one- or two-row frame.
+  static AppModalLayout family(double aspectRatio) => AppModalLayout(
     mobileWidthFactor: 1.0,
-    mobileMaxWidth: 470,
+    mobileMaxWidth: aspectRatio > 1 ? 720 : 470,
     mobileHeightFactor: 0.99,
     mobileMaxHeight: 900,
-    tabletWidthFactor: 0.52,
-    tabletMaxWidth: 620,
+    tabletWidthFactor: aspectRatio > 1 ? 0.86 : 0.52,
+    tabletMaxWidth: aspectRatio > 1 ? 760 : 620,
     tabletHeightFactor: 0.96,
     tabletMaxHeight: 940,
-    contentAspectRatio: 0.64,
+    contentAspectRatio: aspectRatio,
   );
 
   static const taskPanel = AppModalLayout(
@@ -202,15 +203,21 @@ Future<T?> showAppModalDialog<T>({
   double blurSigma = 0,
   Color barrierTint = Colors.transparent,
 }) {
+  // Dialogs live above their caller's nested MediaQuery.
+  final reduce = MediaQuery.disableAnimationsOf(context);
   return showGeneralDialog<T>(
     context: context,
     useRootNavigator: useRootNavigator,
     barrierLabel: barrierLabel,
     barrierDismissible: barrierDismissible,
     barrierColor: Colors.transparent,
-    transitionDuration: transitionDuration,
+    transitionDuration: reduce ? Duration.zero : transitionDuration,
     pageBuilder: (dialogContext, animation, secondaryAnimation) {
-      return pageBuilder(dialogContext);
+      if (!reduce) return pageBuilder(dialogContext);
+      return MediaQuery(
+        data: MediaQuery.of(dialogContext).copyWith(disableAnimations: true),
+        child: Builder(builder: pageBuilder),
+      );
     },
     transitionBuilder: (context, animation, secondaryAnimation, child) {
       final progress = Curves.easeInOutCubicEmphasized.transform(

@@ -12,6 +12,7 @@ class PersonalSettingsSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     return Padding(
       padding: const EdgeInsets.only(bottom: 18),
       child: Column(
@@ -24,24 +25,24 @@ class PersonalSettingsSection extends StatelessWidget {
               child: Text(
                 title,
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                  color: PersonalPalette.muted,
+                  color: tones.muted,
                   fontWeight: FontWeight.w700,
                 ),
               ),
             ),
           ),
           Material(
-            color: PersonalPalette.surface,
+            color: tones.surface,
             clipBehavior: Clip.antiAlias,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(18),
-              side: const BorderSide(color: PersonalPalette.line),
+              side: BorderSide(color: tones.line),
             ),
             child: ListTileTheme(
-              data: const ListTileThemeData(
-                textColor: PersonalPalette.ink,
-                iconColor: PersonalPalette.pine,
-                contentPadding: EdgeInsets.symmetric(horizontal: 14),
+              data: ListTileThemeData(
+                textColor: tones.ink,
+                iconColor: tones.pine,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 14),
                 minVerticalPadding: 10,
                 horizontalTitleGap: 12,
               ),
@@ -49,11 +50,11 @@ class PersonalSettingsSection extends StatelessWidget {
                 children: [
                   for (var i = 0; i < children.length; i++) ...[
                     if (i > 0)
-                      const Divider(
+                      Divider(
                         height: 1,
                         indent: 14,
                         endIndent: 14,
-                        color: PersonalPalette.line,
+                        color: tones.line,
                       ),
                     children[i],
                   ],

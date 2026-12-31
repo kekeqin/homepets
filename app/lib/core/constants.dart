@@ -54,6 +54,7 @@ class ApiConstants {
 
   static String tokenKeyFor(Uri service) => 'access_token@$service';
   static String expiryKeyFor(Uri service) => 'access_token_expires_at@$service';
+  static String logoutPendingKeyFor(Uri service) => 'logout_pending@$service';
 
   static final tokenKey = tokenKeyFor(serviceUri());
   static final tokenExpiresAtKey = expiryKeyFor(serviceUri());

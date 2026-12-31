@@ -52,6 +52,89 @@ Future<void> _tap(WidgetTester tester, String label) async {
 }
 
 void main() {
+  const family = '👨‍👩‍👧‍👦';
+  testWidgets('领养时完整保留超限输入，小屏大字可修正名字和第一件小事', (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final saved = <AdoptionChoice>[];
+    await _open(tester, (value) async => saved.add(value), scale: 2);
+    final confirm = find.widgetWithText(FilledButton, '确定');
+    final name = find.byType(TextFormField).first;
+    await tester.enterText(name, family * 4);
+    await tester.pumpAndSettle();
+    expect(find.text('28/24'), findsOneWidget);
+    expect(find.textContaining('组合表情'), findsOneWidget);
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    final validName = '星' * 24;
+    await tester.enterText(name, '　$validName ');
+    await tester.pumpAndSettle();
+    expect(find.text('　$validName '), findsOneWidget);
+    await _tap(tester, '自己写一件');
+    final goal = find.byType(TextFormField).last;
+    await tester.enterText(goal, family * 15);
+    await tester.pumpAndSettle();
+    expect(find.text('105/100'), findsOneWidget);
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.enterText(goal, '读\u0000书');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('不支持'), findsOneWidget);
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    final validGoal = family * 14 + '读书';
+    await tester.enterText(goal, ' $validGoal ');
+    await tester.pumpAndSettle();
+    expect(find.text('100/100'), findsOneWidget);
+    await _tap(tester, '确定');
+    expect(saved.single, (
+      name: validName,
+      goal: validGoal,
+      repeatDaily: false,
+    ));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('服务端拒绝第一件小事后，保留名字、输入和每天重复，可修改再领养', (tester) async {
+    final saved = <AdoptionChoice>[];
+    await _open(tester, (value) async {
+      saved.add(value);
+      if (saved.length != 1) return;
+      final request = RequestOptions(path: '/adopt');
+      throw DioException(
+        requestOptions: request,
+        response: Response(
+          requestOptions: request,
+          statusCode: 422,
+          data: {
+            'detail': [
+              {
+                'loc': ['body', 'first_goal', 'title'],
+                'type': 'string_too_long',
+              },
+            ],
+          },
+        ),
+      );
+    });
+    await tester.enterText(find.byType(TextFormField), ' 团团 ');
+    await _tap(tester, '自己写一件');
+    await tester.enterText(find.byType(TextFormField).last, '读书');
+    await _tap(tester, '每天重复');
+    await _tap(tester, '确定');
+    expect(find.textContaining('第一件小事最多'), findsOneWidget);
+    expect(find.text(' 团团 '), findsOneWidget);
+    expect(find.text('读书'), findsOneWidget);
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isTrue,
+    );
+    await tester.enterText(find.byType(TextFormField).last, '读');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第一件小事最多'), findsNothing);
+    await _tap(tester, '确定');
+    expect(saved.last, (name: '团团', goal: '读', repeatDaily: true));
+    expect(find.byType(Dialog), findsNothing);
+  });
+
   testWidgets('沿用小猪颜色与服务端建议，首件小事可选且默认只做一次', (tester) async {
     final saved = <AdoptionChoice>[];
     await _open(

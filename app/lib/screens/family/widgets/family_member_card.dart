@@ -11,6 +11,7 @@ class FamilyMemberCard extends StatelessWidget {
   const FamilyMemberCard({
     super.key,
     required this.member,
+    this.showMemberId = false,
     this.displaySlot,
     this.petAvatarAssetPath,
     this.onPetTap,
@@ -21,6 +22,15 @@ class FamilyMemberCard extends StatelessWidget {
   });
 
   final FamilyMemberViewData member;
+  final bool showMemberId;
+
+  static String shortName(String name) {
+    final characters = name.characters;
+    return characters.length > 8
+        ? '${characters.take(6).toString().trimRight()}…'
+        : name;
+  }
+
   final int? displaySlot;
   final String? petAvatarAssetPath;
   final VoidCallback? onPetTap;
@@ -135,6 +145,11 @@ class FamilyMemberCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final name = member.displayName(showId: showMemberId);
+    final plateName = showMemberId
+        ? member.displayName(showId: true, compact: true)
+        : shortName(name);
+    final petAction = member.pet == null ? onMissingPetTap : onPetTap;
     return LayoutBuilder(
       builder: (context, constraints) {
         final shortestSide = math.min(
@@ -173,7 +188,24 @@ class FamilyMemberCard extends StatelessWidget {
                     children: [
                       SizedBox(
                         height: namePlateHeight,
-                        child: _NamePlate(name: member.nickname, scale: scale),
+                        child: Semantics(
+                          container: true,
+                          excludeSemantics: true,
+                          label: name,
+                          onLongPress: onLongPress,
+                          child: name == plateName
+                              ? _NamePlate(name: plateName, scale: scale)
+                              : Tooltip(
+                                  message: name,
+                                  excludeFromSemantics: true,
+                                  triggerMode: TooltipTriggerMode.tap,
+                                  enableFeedback: false,
+                                  child: _NamePlate(
+                                    name: plateName,
+                                    scale: scale,
+                                  ),
+                                ),
+                        ),
                       ),
                       Expanded(
                         child: Stack(
@@ -182,12 +214,20 @@ class FamilyMemberCard extends StatelessWidget {
                             Positioned.fill(
                               top: -3 * scale,
                               bottom: -16 * scale,
-                              child: _MemberPortraitButton(
-                                member: member,
-                                assetPath: _portraitAssetPath,
-                                busy: avatarEditBusy,
-                                size: portraitSize,
-                                onTap: onAvatarEditTap,
+                              child: Semantics(
+                                excludeSemantics: true,
+                                button: onAvatarEditTap != null,
+                                label: onAvatarEditTap == null
+                                    ? null
+                                    : '更换$name的头像',
+                                onTap: avatarEditBusy ? null : onAvatarEditTap,
+                                child: _MemberPortraitButton(
+                                  member: member,
+                                  assetPath: _portraitAssetPath,
+                                  busy: avatarEditBusy,
+                                  size: portraitSize,
+                                  onTap: onAvatarEditTap,
+                                ),
                               ),
                             ),
                           ],
@@ -195,18 +235,27 @@ class FamilyMemberCard extends StatelessWidget {
                       ),
                       SizedBox(
                         height: footerHeight,
-                        child: _PetFooter(
-                          memberId: member.id,
-                          petAssetPath: _petPreviewAssetPath,
-                          petTitle: _petTitle,
-                          levelLabel: _petLevelLabel,
-                          progressValue: _progressValue,
-                          petIconSize: petIconSize,
-                          scale: scale,
-                          onTap: member.pet != null ? onPetTap : null,
-                          onMissingPetTap: member.pet == null
-                              ? onMissingPetTap
-                              : null,
+                        child: Semantics(
+                          container: true,
+                          excludeSemantics: true,
+                          label: member.pet == null
+                              ? '$name，$_petTitle'
+                              : '$name，$_petTitle，$_petLevelLabel',
+                          button: petAction != null,
+                          onTap: petAction,
+                          child: _PetFooter(
+                            memberId: member.id,
+                            petAssetPath: _petPreviewAssetPath,
+                            petTitle: _petTitle,
+                            levelLabel: _petLevelLabel,
+                            progressValue: _progressValue,
+                            petIconSize: petIconSize,
+                            scale: scale,
+                            onTap: member.pet != null ? onPetTap : null,
+                            onMissingPetTap: member.pet == null
+                                ? onMissingPetTap
+                                : null,
+                          ),
                         ),
                       ),
                     ],
@@ -222,6 +271,7 @@ class FamilyMemberCard extends StatelessWidget {
         }
 
         return GestureDetector(
+          excludeFromSemantics: true,
           onLongPress: onLongPress,
           behavior: HitTestBehavior.opaque,
           child: card,
@@ -247,7 +297,10 @@ class _NamePlate extends StatelessWidget {
       ),
       child: Center(
         child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: 8 * scale),
+          padding: EdgeInsets.symmetric(
+            horizontal: 8 * scale,
+            vertical: 3 * scale,
+          ),
           child: FittedBox(
             fit: BoxFit.scaleDown,
             child: Text(

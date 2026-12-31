@@ -15,9 +15,10 @@ class PersonalPaperDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     return Dialog(
       insetPadding: const EdgeInsets.all(16),
-      backgroundColor: PersonalPalette.surface,
+      backgroundColor: tones.surface,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 460),
@@ -33,7 +34,7 @@ class PersonalPaperDialog extends StatelessWidget {
                 child: Text(
                   title,
                   style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                    color: PersonalPalette.ink,
+                    color: tones.ink,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
@@ -41,9 +42,9 @@ class PersonalPaperDialog extends StatelessWidget {
               const SizedBox(height: 16),
               ...children,
               if (actions.isNotEmpty) ...[
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Divider(height: 1, color: PersonalPalette.line),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Divider(height: 1, color: tones.line),
                 ),
                 OverflowBar(
                   alignment: MainAxisAlignment.end,
@@ -77,19 +78,20 @@ class PersonalDialogOption extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     return Material(
-      color: PersonalPalette.paper,
+      color: tones.paper,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
-        side: const BorderSide(color: PersonalPalette.line),
+        side: BorderSide(color: tones.line),
       ),
       clipBehavior: Clip.antiAlias,
       child: ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-        leading: Icon(icon, color: PersonalPalette.pine),
+        leading: Icon(icon, color: tones.pine),
         title: Text(title),
         subtitle: subtitle == null ? null : Text(subtitle!),
-        trailing: Icon(trailingIcon, size: 20, color: PersonalPalette.muted),
+        trailing: Icon(trailingIcon, size: 20, color: tones.muted),
         onTap: onTap,
       ),
     );

@@ -43,18 +43,24 @@ class _AdoptionDialog extends StatefulWidget {
 }
 
 class _AdoptionDialogState extends State<_AdoptionDialog> {
+  static const nickname = PersonalInput.name;
+  static const title = PersonalInput.title;
+  final nameField = GlobalKey();
+  final goalField = GlobalKey();
   String name = '星芽';
   String? selected;
   bool writing = false;
   String custom = '';
   bool repeatDaily = false;
   bool saving = false;
+  String? nameError, goalError, failure;
   AdoptionChoice? submitted;
   bool get editable => submitted == null;
-  bool get valid => name.isNotEmpty && (!writing || custom.trim().isNotEmpty);
+  bool get valid =>
+      nickname.error(name) == null && (!writing || title.error(custom) == null);
   late final suggestions = widget.starterGoals
-      .map((goal) => goal.trim())
-      .where((goal) => goal.isNotEmpty)
+      .map(title.normalize)
+      .where((goal) => title.error(goal) == null)
       .toSet()
       .take(3);
 
@@ -62,6 +68,8 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
     FocusScope.of(context).unfocus();
     setState(() {
       repeatDaily = false;
+      failure = null;
+      goalError = null;
       writing = suggestion == null && !writing;
       selected = selected == suggestion ? null : suggestion;
     });
@@ -70,19 +78,49 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
   Future<void> submit() async {
     if (saving || !valid) return;
     FocusScope.of(context).unfocus();
+    final retry = submitted != null;
     // A delayed response may arrive after the server has created this pet.
     // Retries must describe the exact same name, goal and recurrence.
     submitted ??= (
-      name: name,
-      goal: writing ? custom.trim() : selected,
+      name: nickname.normalize(name),
+      goal: writing ? title.normalize(custom) : selected,
       repeatDaily: repeatDaily,
     );
-    setState(() => saving = true);
+    setState(() {
+      saving = true;
+      nameError = null;
+      goalError = null;
+      failure = null;
+    });
     try {
       await widget.onAdopt(submitted!);
       if (mounted) Navigator.pop(context);
     } catch (error, stack) {
       if (!mounted) return;
+      if (isPersonalValidationFailure(error) && !retry) {
+        setState(() {
+          saving = false;
+          submitted = null;
+          nameError = personalFieldError(error, nickname);
+          goalError = personalFieldError(error, title);
+          if (goalError != null && selected != null) {
+            custom = selected!;
+            selected = null;
+            writing = true;
+          }
+          if (nameError == null && (!writing || goalError == null)) {
+            failure = personalError(error);
+          }
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          final target = nameError != null ? nameField : goalField;
+          if (target.currentContext case final field?) {
+            Scrollable.ensureVisible(field, alignment: 0.5);
+          }
+        });
+        return;
+      }
       if (!isPersonalConnectionFailure(error)) {
         Navigator.pop(context, (error, stack));
         return;
@@ -93,11 +131,12 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final waiting = !editable && !saving;
     return PopScope(
       canPop: !saving,
       child: Dialog(
-        backgroundColor: PersonalPalette.surface,
+        backgroundColor: tones.surface,
         clipBehavior: Clip.antiAlias,
         insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
@@ -180,21 +219,28 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
   );
 
   Widget _form() {
+    final tones = PersonalSurfaces.of(context);
     final text = Theme.of(context).textTheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         TextFormField(
+          key: nameField,
           initialValue: name,
           readOnly: !editable,
-          maxLength: 24,
           textInputAction: TextInputAction.done,
-          decoration: personalFieldDecoration(labelText: '伙伴名字').copyWith(
-            counterText: '',
-            errorText: name.isEmpty ? '先给小猪起个名字吧' : null,
-            floatingLabelBehavior: FloatingLabelBehavior.always,
-          ),
-          onChanged: (value) => setState(() => name = value.trim()),
+          decoration: personalFieldDecoration(context, labelText: '伙伴名字')
+              .copyWith(
+                counterText: nickname.counter(name),
+                errorText: nickname.error(name) ?? nameError,
+                errorMaxLines: 8,
+                floatingLabelBehavior: FloatingLabelBehavior.always,
+              ),
+          onChanged: (value) => setState(() {
+            name = value;
+            nameError = null;
+            failure = null;
+          }),
         ),
         const SizedBox(height: 20),
         Text(
@@ -202,10 +248,7 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
           style: text.titleMedium?.copyWith(fontWeight: FontWeight.w800),
         ),
         const SizedBox(height: 4),
-        const Text(
-          '选一件今天想做的，也可以稍后再选。',
-          style: TextStyle(color: PersonalPalette.muted),
-        ),
+        Text('选一件今天想做的，也可以稍后再选。', style: TextStyle(color: tones.muted)),
         const SizedBox(height: 10),
         for (final goal in suggestions) _option(goal),
         _option(null),
@@ -213,17 +256,27 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
           Padding(
             padding: const EdgeInsets.only(top: 10),
             child: TextFormField(
+              key: goalField,
               autofocus: editable,
               readOnly: !editable,
               initialValue: custom,
-              maxLength: 100,
               minLines: 1,
               maxLines: 3,
               textInputAction: TextInputAction.done,
-              decoration: personalFieldDecoration(
-                labelText: '我的小事',
-              ).copyWith(floatingLabelBehavior: FloatingLabelBehavior.always),
-              onChanged: (value) => setState(() => custom = value),
+              decoration: personalFieldDecoration(context, labelText: '我的小事')
+                  .copyWith(
+                    floatingLabelBehavior: FloatingLabelBehavior.always,
+                    counterText: title.counter(custom),
+                    errorText:
+                        (custom.isEmpty ? null : title.error(custom)) ??
+                        goalError,
+                    errorMaxLines: 8,
+                  ),
+              onChanged: (value) => setState(() {
+                custom = value;
+                goalError = null;
+                failure = null;
+              }),
             ),
           ),
         if (selected != null || writing)
@@ -236,11 +289,13 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
                 ? (value) => setState(() => repeatDaily = value)
                 : null,
           ),
+        if (failure != null) Semantics(liveRegion: true, child: Text(failure!)),
       ],
     );
   }
 
   Widget _option(String? goal) {
+    final tones = PersonalSurfaces.of(context);
     final active = goal == null ? writing : goal == selected;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -250,11 +305,9 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
         child: Material(
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
-            side: BorderSide(
-              color: active ? PersonalPalette.pine : PersonalPalette.line,
-            ),
+            side: BorderSide(color: active ? tones.pine : tones.line),
           ),
-          color: active ? PersonalPalette.sage : PersonalPalette.surface,
+          color: active ? tones.sage : tones.surface,
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: editable ? () => choose(goal) : null,
@@ -274,7 +327,7 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
                           ? Icons.add_rounded
                           : Icons.circle_outlined,
                       color: active || goal == null
-                          ? PersonalPalette.pine
+                          ? tones.pine
                           : const Color(0xff93b2a9),
                     ),
                     const SizedBox(width: 12),
@@ -284,7 +337,7 @@ class _AdoptionDialogState extends State<_AdoptionDialog> {
                         style: TextStyle(
                           fontSize: 16,
                           color: active || goal == null
-                              ? PersonalPalette.pine
+                              ? tones.pine
                               : PersonalPalette.ink,
                           fontWeight: active || goal == null
                               ? FontWeight.w700

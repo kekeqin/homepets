@@ -59,10 +59,14 @@ class CompanionWidgetProvider : AppWidgetProvider() {
             if (ids.isEmpty()) return
             val prefs = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
             val now = System.currentTimeMillis()
-            val current = prefs.getInt("day", 0) == dayAt(now)
+            // An overnight trip can legitimately return after the widget's
+            // original day. Do not carry obsolete snapshots into later days.
+            val deadline = prefs.getLong("returnsAtMillis", 0L)
+            val current = prefs.getInt("day", 0) == dayAt(now) ||
+                (deadline > 0 && dayAt(deadline) == dayAt(now))
             val coat = if (current) coats[prefs.getString("coat", null)] else null
             val state = if (current) prefs.getString("state", null) else null
-            val returned = state == "away" && prefs.getLong("returnsAtMillis", 0L) in 1L..now
+            val returned = state == "away" && deadline in 1L..now
             val message = messages[if (returned) "story" else state]
             val open = Intent(context, MainActivity::class.java).apply {
                 action = Intent.ACTION_VIEW

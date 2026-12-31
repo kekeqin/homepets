@@ -32,7 +32,7 @@ class _GuideBubbleCopy {
   final List<_GuideTextSegment> segments;
 
   TextSpan toTextSpan(TextStyle baseStyle) {
-    const highlightStyle = TextStyle(color: Color(0xFFD8665B));
+    const highlightStyle = TextStyle(color: Color(0xFFA53C2F));
     return TextSpan(
       children: [
         for (final segment in segments)
@@ -110,159 +110,148 @@ class _HomeGuideSpec {
 }
 
 class _HomeGuideLayout {
-  const _HomeGuideLayout({
-    required this.spec,
-    required this.targetRect,
-    required this.hotspotRect,
-    required this.bubbleRect,
-    required this.bubbleTailOnRight,
-    required this.fingerRect,
-  });
-
-  final _HomeGuideSpec spec;
-  final Rect targetRect;
-  final Rect hotspotRect;
-  final Rect bubbleRect;
-  final bool bubbleTailOnRight;
-  final Rect fingerRect;
-}
-
-class _GuideBubblePlacement {
-  const _GuideBubblePlacement({required this.rect, required this.tailOnRight});
-
-  final Rect rect;
-  final bool tailOnRight;
-}
-
-class _HomeGuideLayoutResolver {
-  const _HomeGuideLayoutResolver._();
-
-  static _HomeGuideLayout resolve({
+  _HomeGuideLayout({
+    required BuildContext context,
     required HomeGuideStep step,
     required Rect anchorRect,
     required Size screenSize,
   }) {
-    final spec = _HomeGuideSpec.forStep(step);
-    final targetRect = _clampTarget(anchorRect, screenSize);
-    final fingerRect = _fingerRectFor(
-      targetPoint: spec.fingerTargetResolver(targetRect),
-      screenSize: screenSize,
+    spec = _HomeGuideSpec.forStep(step);
+    final media = MediaQuery.of(context);
+    // Return and skip share the strip above the message.
+    final frame = Rect.fromLTRB(
+      0,
+      media.padding.top,
+      screenSize.width,
+      math.max(media.padding.top + 1, screenSize.height - media.padding.bottom),
     );
-    final bubble = _bubblePlacementFor(
-      spec: spec,
-      targetRect: targetRect,
-      fingerRect: fingerRect,
-      screenSize: screenSize,
+    final anchor = anchorRect.intersect(frame);
+    final target = anchor.isEmpty
+        ? Rect.fromCenter(center: frame.center, width: 48, height: 48)
+        : anchor;
+    hotspotRect = target.inflate(spec.hotspotInflate).intersect(frame);
+    final targetPoint = spec.fingerTargetResolver(target);
+    // Mirror at the edges before compromising fingertip accuracy.
+    const fraction = _guideFingerTipFraction;
+    flipX = frame.right - targetPoint.dx < 48 * (1 - fraction.dx);
+    flipY = frame.bottom - targetPoint.dy < 48 * (1 - fraction.dy);
+    final tip = Offset(
+      flipX ? 1 - fraction.dx : fraction.dx,
+      flipY ? 1 - fraction.dy : fraction.dy,
     );
-    return _HomeGuideLayout(
-      spec: spec,
-      targetRect: targetRect,
-      hotspotRect: targetRect.inflate(spec.hotspotInflate),
-      bubbleRect: bubble.rect,
-      bubbleTailOnRight: bubble.tailOnRight,
-      fingerRect: fingerRect,
+    final available = math.min(
+      flipX
+          ? (targetPoint.dx - frame.left) / tip.dx
+          : (frame.right - targetPoint.dx) / (1 - tip.dx),
+      flipY
+          ? (targetPoint.dy - frame.top) / tip.dy
+          : (frame.bottom - targetPoint.dy) / (1 - tip.dy),
     );
-  }
-
-  static Rect _clampTarget(Rect rect, Size size) {
-    if (size.isEmpty) {
-      return rect;
-    }
-    final width = rect.width.clamp(48.0, size.width).toDouble();
-    final height = rect.height.clamp(48.0, size.height).toDouble();
-    final left = rect.left
-        .clamp(0.0, math.max(0.0, size.width - width))
-        .toDouble();
-    final top = rect.top
-        .clamp(0.0, math.max(0.0, size.height - height))
-        .toDouble();
-    return Rect.fromLTWH(left, top, width, height);
-  }
-
-  static _GuideBubblePlacement _bubblePlacementFor({
-    required _HomeGuideSpec spec,
-    required Rect targetRect,
-    required Rect fingerRect,
-    required Size screenSize,
-  }) {
-    const margin = 14.0;
-    final width = (screenSize.width * _guideBubbleWidthFactor)
-        .clamp(_guideBubbleMinWidth, _guideBubbleMaxWidth)
-        .toDouble();
-    final height = width * _guideBubbleAspectRatio;
-    final maxLeft = math.max(margin, screenSize.width - width - margin);
-    final maxTop = math.max(margin, screenSize.height - height - margin);
-    final targetPoint = spec.fingerTargetResolver(targetRect);
-    final targetSafeRect = targetRect.inflate(spec.hotspotInflate + 12);
-    _GuideBubblePlacement? best;
-    double? bestScore;
-
-    for (final tailOnRight in const <bool>[false, true]) {
-      final idealLeft = tailOnRight
-          ? fingerRect.left - width - _guideBubbleFingerGap
-          : fingerRect.right + _guideBubbleFingerGap;
-      for (final yOffset in <double>[
-        0,
-        -height * 0.40,
-        height * 0.40,
-        -height * 0.78,
-        height * 0.78,
+    final side = math.min(
+      frame.shortestSide,
+      available.clamp(48.0, _guideFingerSize),
+    );
+    final hand = Rect.fromLTWH(
+      (targetPoint.dx - side * tip.dx).clamp(
+        frame.left,
+        math.max(frame.left, frame.right - side),
+      ),
+      (targetPoint.dy - side * tip.dy).clamp(
+        frame.top,
+        math.max(frame.top, frame.bottom - side),
+      ),
+      side,
+      side,
+    );
+    fingerRect = hand;
+    final width = math.min(
+      math.max(1.0, frame.width - 24),
+      (frame.width * _guideBubbleWidthFactor).clamp(
+        _guideBubbleMinWidth,
+        _guideBubbleMaxWidth,
+      ),
+    );
+    // At large sizes switch to a note with fewer decorative insets.
+    large = media.textScaler.scale(16) > 17 || width < 182;
+    final fontSize = large ? 16.0 : (width < 200 ? 14.0 : 15.0);
+    textStyle = TextStyle(
+      height: 1.2,
+      fontFamily: Theme.of(context).textTheme.bodyMedium?.fontFamily,
+      color: const Color(0xff56361F),
+      fontSize: fontSize,
+      fontWeight: FontWeight.w800,
+    );
+    final measure = TextPainter(
+      text: spec.bubbleCopy.toTextSpan(textStyle),
+      textAlign: TextAlign.center,
+      textScaler: media.textScaler,
+      textDirection: Directionality.of(context),
+    )..layout(maxWidth: math.max(frame.width - 56, 1));
+    final bubbleSize = large
+        ? Size(
+            measure.width.ceilToDouble() + 32,
+            measure.height.ceilToDouble() + 26,
+          )
+        : Size(width, width * _guideBubbleAspectRatio);
+    measure.dispose();
+    final margin = math.min(
+      12.0,
+      math.max(0.0, (frame.width - bubbleSize.width) / 2),
+    );
+    final maxLeft = math.max(margin, frame.right - bubbleSize.width - margin);
+    final maxTop = math.max(frame.top, frame.bottom - bubbleSize.height - 8);
+    final minTop = math.min(frame.top + 60, maxTop);
+    var bestScore = double.infinity;
+    for (final right in const [false, true]) {
+      final left = right
+          ? hand.left - bubbleSize.width - _guideBubbleFingerGap
+          : hand.right + _guideBubbleFingerGap;
+      final aimTop =
+          targetPoint.dy -
+          bubbleSize.height * (large ? .5 : _guideBubbleTailYFraction);
+      for (final top in [
+        aimTop,
+        hand.bottom + 10,
+        hand.top - bubbleSize.height - 10,
+        hotspotRect.bottom + 6,
+        hotspotRect.top - bubbleSize.height - 6,
+        minTop,
+        maxTop,
       ]) {
-        final left = idealLeft.clamp(margin, maxLeft).toDouble();
-        final top =
-            (targetPoint.dy - (height * _guideBubbleTailYFraction) + yOffset)
-                .clamp(margin, maxTop)
-                .toDouble();
-        final rect = Rect.fromLTWH(left, top, width, height);
-        final tailPoint = Offset(
-          tailOnRight ? rect.right : rect.left,
-          rect.top + rect.height * _guideBubbleTailYFraction,
+        final rect = Rect.fromLTWH(
+          left.clamp(margin, maxLeft),
+          top.clamp(minTop, maxTop),
+          bubbleSize.width,
+          bubbleSize.height,
         );
-        final overlap = _intersectionArea(rect, targetSafeRect);
-        final centerPenalty = rect.contains(targetSafeRect.center)
-            ? 3000.0
-            : 0.0;
-        final tailDistance = (tailPoint - targetPoint).distance;
-        final sideClampDistance = (left - idealLeft).abs();
-        final sidePenalty = tailOnRight ? 8.0 : 0.0;
+        final tail = Offset(
+          right ? rect.right : rect.left,
+          rect.top +
+              bubbleSize.height * (large ? .5 : _guideBubbleTailYFraction),
+        );
+        final overlap = rect.intersect(hotspotRect);
         final score =
-            centerPenalty +
-            (overlap * 0.05) +
-            (tailDistance * 6) +
-            sideClampDistance +
-            sidePenalty;
-        if (bestScore == null || score < bestScore) {
+            (tail - targetPoint).distance * 6 +
+            (rect.left - left).abs() +
+            (right ? 8 : 0) +
+            (rect.contains(target.center) ? 5000 : 0) +
+            (rect.overlaps(hand) ? (large ? 6000 : 60) : 0) +
+            (overlap.isEmpty ? 0 : overlap.width * overlap.height * .04);
+        if (score < bestScore) {
           bestScore = score;
-          best = _GuideBubblePlacement(rect: rect, tailOnRight: tailOnRight);
+          bubbleRect = rect;
+          bubbleTailOnRight = right;
         }
       }
     }
-
-    return best!;
   }
 
-  static double _intersectionArea(Rect a, Rect b) {
-    final intersection = a.intersect(b);
-    if (intersection.isEmpty) {
-      return 0;
-    }
-    return intersection.width * intersection.height;
-  }
-
-  static Rect _fingerRectFor({
-    required Offset targetPoint,
-    required Size screenSize,
-  }) {
-    final safeTargetPoint = Offset(
-      targetPoint.dx.clamp(8.0, math.max(8.0, screenSize.width - 8)),
-      targetPoint.dy.clamp(8.0, math.max(8.0, screenSize.height - 8)),
-    );
-    final left =
-        safeTargetPoint.dx - _guideFingerSize * _guideFingerTipFraction.dx;
-    final top =
-        safeTargetPoint.dy - _guideFingerSize * _guideFingerTipFraction.dy;
-    return Rect.fromLTWH(left, top, _guideFingerSize, _guideFingerSize);
-  }
+  late final _HomeGuideSpec spec;
+  late final Rect hotspotRect, fingerRect;
+  late final bool flipX, flipY, large;
+  late final TextStyle textStyle;
+  late Rect bubbleRect;
+  late bool bubbleTailOnRight;
 }
 
 class HomeGuideOverlay extends StatelessWidget {
@@ -278,7 +267,7 @@ class HomeGuideOverlay extends StatelessWidget {
   });
 
   final HomeGuideStep step;
-  final Rect anchorRect;
+  final Rect? anchorRect;
   final Size screenSize;
   final String? targetAssetPath;
   final Rect? targetAssetCropRect;
@@ -287,11 +276,15 @@ class HomeGuideOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final layout = _HomeGuideLayoutResolver.resolve(
-      step: step,
-      anchorRect: anchorRect,
-      screenSize: screenSize,
-    );
+    final anchor = anchorRect;
+    final layout = anchor == null
+        ? null
+        : _HomeGuideLayout(
+            context: context,
+            step: step,
+            anchorRect: anchor,
+            screenSize: screenSize,
+          );
 
     return SizedBox.expand(
       child: Material(
@@ -308,33 +301,67 @@ class HomeGuideOverlay extends StatelessWidget {
                 ),
               ),
             ),
-            Positioned.fromRect(
-              rect: layout.hotspotRect,
-              child: GestureDetector(
-                key: const ValueKey('home_guide_hotspot'),
-                behavior: HitTestBehavior.translucent,
-                onTap: onHotspotTap,
-                child: const SizedBox.expand(),
-              ),
-            ),
-            Positioned.fromRect(
-              rect: layout.bubbleRect,
-              child: IgnorePointer(
-                child: SizedBox.expand(
-                  key: const ValueKey('home_guide_bubble'),
-                  child: _GuideBubble(
-                    copy: layout.spec.bubbleCopy,
-                    tailOnRight: layout.bubbleTailOnRight,
+            if (layout != null) ...[
+              Positioned.fromRect(
+                rect: layout.hotspotRect,
+                child: Semantics(
+                  button: true,
+                  label: switch (step) {
+                    HomeGuideStep.taskSticker => '打开任务面板',
+                    HomeGuideStep.familyFrame => '打开家庭相框',
+                    HomeGuideStep.petArea => '查看宠物详情',
+                    HomeGuideStep.done => '',
+                  },
+                  onTap: onHotspotTap,
+                  child: GestureDetector(
+                    key: const ValueKey('home_guide_hotspot'),
+                    excludeFromSemantics: true,
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onHotspotTap,
+                    child: const SizedBox.expand(),
                   ),
                 ),
               ),
-            ),
-            Positioned.fromRect(
-              rect: layout.fingerRect,
-              child: IgnorePointer(
-                child: SizedBox.expand(
-                  key: const ValueKey('home_guide_finger'),
-                  child: const _GuideFinger(),
+              Positioned.fromRect(
+                rect: layout.bubbleRect,
+                child: IgnorePointer(
+                  child: ExcludeSemantics(
+                    child: SizedBox.expand(
+                      key: const ValueKey('home_guide_bubble'),
+                      child: _GuideBubble(layout: layout),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned.fromRect(
+                rect: layout.fingerRect,
+                child: IgnorePointer(
+                  child: SizedBox.expand(
+                    key: const ValueKey('home_guide_finger'),
+                    child: Transform.flip(
+                      flipX: layout.flipX,
+                      flipY: layout.flipY,
+                      child: const _GuideFinger(),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            Positioned(
+              top: 4,
+              right: 12,
+              child: SafeArea(
+                bottom: false,
+                left: false,
+                child: OutlinedButton(
+                  onPressed: onSkip,
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    backgroundColor: const Color(0xFFFFFAED),
+                    foregroundColor: const Color(0xFF684328),
+                    side: const BorderSide(color: Color(0xFFE1C7A7)),
+                  ),
+                  child: const Text('跳过引导'),
                 ),
               ),
             ),
@@ -346,18 +373,42 @@ class HomeGuideOverlay extends StatelessWidget {
 }
 
 class _GuideBubble extends StatelessWidget {
-  const _GuideBubble({required this.copy, required this.tailOnRight});
+  const _GuideBubble({required this.layout});
 
-  final _GuideBubbleCopy copy;
-  final bool tailOnRight;
+  final _HomeGuideLayout layout;
 
   @override
   Widget build(BuildContext context) {
+    final right = layout.bubbleTailOnRight;
+    final label = RichText(
+      key: const ValueKey('home_guide_bubble_message'),
+      softWrap: layout.large,
+      maxLines: layout.large ? null : 2,
+      overflow: TextOverflow.visible,
+      textAlign: TextAlign.center,
+      textWidthBasis: TextWidthBasis.longestLine,
+      textScaler: MediaQuery.textScalerOf(context),
+      text: layout.spec.bubbleCopy.toTextSpan(layout.textStyle),
+    );
+    if (layout.large) {
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          color: const Color(0xfffff9e8),
+          border: Border.all(width: 2, color: const Color(0xff694024)),
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: const [
+            BoxShadow(color: Color(0x44562c15), offset: Offset(0, 3)),
+          ],
+        ),
+        child: Center(child: label),
+      );
+    }
+    final size = layout.bubbleRect.size;
     return Stack(
       fit: StackFit.expand,
       children: [
         Transform.scale(
-          scaleX: tailOnRight ? -1 : 1,
+          scaleX: right ? -1 : 1,
           child: Image.asset(
             _guideBubbleAsset,
             key: const ValueKey('home_guide_bubble_image'),
@@ -365,93 +416,18 @@ class _GuideBubble extends StatelessWidget {
             filterQuality: FilterQuality.medium,
           ),
         ),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final maxMessageFontSize = (constraints.maxWidth * 0.104)
-                .clamp(17.0, 22.0)
-                .toDouble();
-            final leftPadding =
-                constraints.maxWidth * (tailOnRight ? 0.22 : 0.24);
-            final topPadding = constraints.maxHeight * 0.22;
-            final rightPadding =
-                constraints.maxWidth * (tailOnRight ? 0.28 : 0.22);
-            final bottomPadding = constraints.maxHeight * 0.26;
-            final baseStyle = TextStyle(
-              color: const Color(0xFF6B4C36),
-              fontSize: maxMessageFontSize,
-              fontWeight: FontWeight.w900,
-              height: 1.12,
-            );
-            final messageFontSize = _fitGuideBubbleFontSize(
-              copy: copy,
-              baseStyle: baseStyle,
-              textDirection:
-                  Directionality.maybeOf(context) ?? TextDirection.ltr,
-              maxWidth: math.max(
-                1.0,
-                constraints.maxWidth - leftPadding - rightPadding,
-              ),
-              maxHeight: math.max(
-                1.0,
-                constraints.maxHeight - topPadding - bottomPadding,
-              ),
-              minFontSize: 13.0,
-            );
-            return Padding(
-              padding: EdgeInsets.fromLTRB(
-                leftPadding,
-                topPadding,
-                rightPadding,
-                bottomPadding,
-              ),
-              child: Center(
-                child: RichText(
-                  key: const ValueKey('home_guide_bubble_message'),
-                  maxLines: 2,
-                  overflow: TextOverflow.visible,
-                  softWrap: false,
-                  textAlign: TextAlign.center,
-                  textWidthBasis: TextWidthBasis.longestLine,
-                  textScaler: TextScaler.noScaling,
-                  text: copy.toTextSpan(
-                    baseStyle.copyWith(fontSize: messageFontSize),
-                  ),
-                ),
-              ),
-            );
-          },
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            size.width * (right ? .22 : .24),
+            size.height * .22,
+            size.width * (right ? .28 : .22),
+            size.height * .26,
+          ),
+          child: Center(child: label),
         ),
       ],
     );
   }
-}
-
-double _fitGuideBubbleFontSize({
-  required _GuideBubbleCopy copy,
-  required TextStyle baseStyle,
-  required TextDirection textDirection,
-  required double maxWidth,
-  required double maxHeight,
-  required double minFontSize,
-}) {
-  final maxFontSize = baseStyle.fontSize ?? 18.0;
-  var fontSize = maxFontSize;
-  while (fontSize > minFontSize) {
-    final painter = TextPainter(
-      text: copy.toTextSpan(baseStyle.copyWith(fontSize: fontSize)),
-      textDirection: textDirection,
-      textAlign: TextAlign.center,
-      maxLines: 2,
-      textScaler: TextScaler.noScaling,
-    )..layout(maxWidth: double.infinity);
-    final fits = painter.width <= maxWidth && painter.height <= maxHeight;
-    painter.dispose();
-    if (fits) {
-      return fontSize;
-    }
-    fontSize -= 0.5;
-  }
-  return minFontSize;
 }
 
 class _GuideFinger extends StatefulWidget {
@@ -466,7 +442,17 @@ class _GuideFingerState extends State<_GuideFinger>
   late final AnimationController _controller = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 920),
-  )..repeat();
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.reset();
+    } else if (!_controller.isAnimating) {
+      _controller.repeat();
+    }
+  }
 
   @override
   void dispose() {
@@ -476,6 +462,13 @@ class _GuideFingerState extends State<_GuideFinger>
 
   @override
   Widget build(BuildContext context) {
+    final finger = Image.asset(
+      _guideFingerAsset,
+      excludeFromSemantics: true,
+      fit: BoxFit.contain,
+      filterQuality: FilterQuality.medium,
+    );
+    if (MediaQuery.disableAnimationsOf(context)) return finger;
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, child) {
@@ -503,11 +496,7 @@ class _GuideFingerState extends State<_GuideFinger>
           ),
         );
       },
-      child: Image.asset(
-        _guideFingerAsset,
-        fit: BoxFit.contain,
-        filterQuality: FilterQuality.medium,
-      ),
+      child: finger,
     );
   }
 }

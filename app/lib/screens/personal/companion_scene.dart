@@ -7,6 +7,7 @@ import 'companion_backdrop.dart';
 import 'companion_profile.dart';
 import 'personal_theme.dart';
 import 'piglet.dart';
+import 'room_layout.dart';
 import 'room_object_art.dart';
 
 export 'piglet.dart' show sproutExperience, bloomExperience, growthStage;
@@ -30,6 +31,9 @@ class CompanionScene extends StatefulWidget {
     this.furniture = const {},
     this.away = false,
     this.celebrating = false,
+    this.celebrationId,
+    this.highlight,
+    this.responding = false,
     this.message = '',
     this.showGrowth = false,
     this.interactive = true,
@@ -52,7 +56,9 @@ class CompanionScene extends StatefulWidget {
   final DateTime? adoptedOn;
   final Future<void> Function(String)? onRename;
   final Map<String, (String, String)> furniture;
-  final bool away, celebrating, showGrowth, interactive;
+  final Object? celebrationId;
+  final String? highlight;
+  final bool away, celebrating, responding, showGrowth, interactive;
 
   @override
   State<CompanionScene> createState() => _SceneState();
@@ -60,8 +66,24 @@ class CompanionScene extends StatefulWidget {
 
 class _SceneState extends State<CompanionScene> {
   Timer? feedback;
+  Object? actionId;
   bool touched = false;
   bool petted = false;
+
+  @override
+  void didUpdateWidget(CompanionScene oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A receipt already on screen when this scene is rebuilt (e.g. rotation)
+    // keeps its text, but only a new receipt starts a gesture.
+    if (widget.celebrationId == oldWidget.celebrationId) return;
+    if (widget.celebrationId != null) {
+      feedback?.cancel();
+      touched = false;
+      actionId = widget.celebrationId;
+    } else if (!touched) {
+      actionId = null;
+    }
+  }
 
   String get speech {
     if (touched) {
@@ -83,9 +105,14 @@ class _SceneState extends State<CompanionScene> {
     setState(() {
       touched = true;
       petted = stroke;
+      actionId = Object();
     });
     feedback = Timer(const Duration(seconds: 2), () {
-      if (mounted) setState(() => touched = false);
+      if (!mounted) return;
+      setState(() {
+        touched = false;
+        actionId = null;
+      });
     });
     widget.onPet?.call();
   }
@@ -112,24 +139,16 @@ class _SceneState extends State<CompanionScene> {
     );
   }
 
-  Widget placedFurniture(String slot, (String, String) item, Size scene) {
-    // Background stretches with its room. Objects stay square with their
-    // baseline (7/8 of each drawing) anchored to the sill or cabinet.
-    final (x, y, width) = switch (slot) {
-      'desk' => (330.5, 117.4, 29.0),
-      'window' => (55.0, 135.4, 37.0),
-      _ => (92.0, 135.0, 24.0),
-    };
-    final scaleX = scene.width / companionArtboard.width;
-    final scaleY = scene.height / companionArtboard.height;
-    final size = width * math.min(scaleX, scaleY * 1.35);
+  Widget placedFurniture(String slot, (String, String) item, RoomLayout room) {
+    final bounds = room.furniture(slot);
+    final size = bounds.width;
     final onTap = slot == 'keepsake' && widget.interactive
         ? widget.onKeepsake
         : null;
     final hitSize = onTap == null ? size : math.max(size, 48.0);
     return Positioned(
-      left: x * scaleX - hitSize * .5,
-      top: y * scaleY - size * .375 - hitSize * .5,
+      left: bounds.center.dx - hitSize * .5,
+      top: bounds.center.dy - hitSize * .5,
       width: hitSize,
       height: hitSize,
       child: Semantics(
@@ -140,8 +159,25 @@ class _SceneState extends State<CompanionScene> {
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTap: onTap,
-            child: Center(
-              child: RoomObjectArt(id: item.$1, size: size),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                if (slot == 'keepsake' && widget.highlight == item.$1)
+                  Container(
+                    key: const ValueKey('new-keepsake'),
+                    width: size + 14,
+                    height: size + 14,
+                    decoration: BoxDecoration(
+                      color: PersonalSurfaces.of(context).honey,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white, width: 2),
+                      boxShadow: const [
+                        BoxShadow(color: Color(0x80ffb136), blurRadius: 8),
+                      ],
+                    ),
+                  ),
+                RoomObjectArt(id: item.$1, size: size),
+              ],
             ),
           ),
         ),
@@ -160,6 +196,12 @@ class _SceneState extends State<CompanionScene> {
       sleeping: widget.sleeping && !touched,
       happy: widget.celebrating || touched,
       petted: touched && petted,
+      actionId: actionId,
+      action: actionId == null
+          ? null
+          : touched
+          ? PigletAction.pet
+          : PigletAction.celebrate,
     );
     if (!widget.interactive) return pig;
     return Semantics(
@@ -179,11 +221,13 @@ class _SceneState extends State<CompanionScene> {
   }
 
   Widget stage(BuildContext context, BoxConstraints box) {
+    final tones = PersonalSurfaces.of(context);
     final full = widget.edgeToEdge;
     final width = box.maxWidth;
     final height = full && box.hasBoundedHeight
         ? box.maxHeight
         : (width / 1.95).clamp(144.0, 252.0);
+    if (height <= 0 || width <= 0) return const SizedBox.shrink();
     final size = math.min(
       width * (full ? .42 : .46),
       height * (full ? .56 : .88),
@@ -202,10 +246,13 @@ class _SceneState extends State<CompanionScene> {
         ? '晚安'
         : touched
         ? '哼哼'
-        : '好耶';
+        : widget.celebrating
+        ? '好耶'
+        : '记下啦';
     final room = !full && widget.place.isEmpty && widget.furniture.isNotEmpty
         ? 'room'
         : widget.place;
+    final layout = RoomLayout(Size(width, height));
     return SizedBox(
       height: height,
       child: Stack(
@@ -215,12 +262,17 @@ class _SceneState extends State<CompanionScene> {
             away: widget.away,
             place: room,
             night: widget.night,
+            toolbarBottom: full
+                ? math.max(10.0, MediaQuery.paddingOf(context).top) + 48
+                : 0,
           ),
           Positioned(top: top, left: (width - size) / 2, child: pet(size)),
           if (!widget.away && room == 'room')
             for (final entry in widget.furniture.entries)
-              placedFurniture(entry.key, entry.value, Size(width, height)),
-          if (full && (touched || widget.celebrating) && speech.isNotEmpty)
+              placedFurniture(entry.key, entry.value, layout),
+          if (full &&
+              (touched || widget.celebrating || widget.responding) &&
+              speech.isNotEmpty)
             Positioned(
               left: compact ? (width + size) / 2 : margin,
               right: compact ? 4 : margin,
@@ -231,7 +283,7 @@ class _SceneState extends State<CompanionScene> {
                     liveRegion: true,
                     child: DecoratedBox(
                       decoration: BoxDecoration(
-                        color: PersonalPalette.surface,
+                        color: tones.surface,
                         borderRadius: BorderRadius.circular(20),
                         boxShadow: const [
                           BoxShadow(
@@ -270,13 +322,13 @@ class _SceneState extends State<CompanionScene> {
               child: IconButton(
                 onPressed: greet,
                 tooltip: '打个招呼',
-                icon: const CircleAvatar(
+                icon: CircleAvatar(
                   radius: 14,
-                  backgroundColor: PersonalPalette.surface,
+                  backgroundColor: tones.surface,
                   child: Icon(
                     Icons.touch_app_outlined,
                     size: 16,
-                    color: PersonalPalette.pine,
+                    color: tones.pine,
                   ),
                 ),
               ),
@@ -290,8 +342,8 @@ class _SceneState extends State<CompanionScene> {
                 child: TextButton.icon(
                   onPressed: showGrowth,
                   style: TextButton.styleFrom(
-                    backgroundColor: PersonalPalette.surface,
-                    foregroundColor: PersonalPalette.pine,
+                    backgroundColor: tones.surface,
+                    foregroundColor: tones.pine,
                     visualDensity: VisualDensity.compact,
                     minimumSize: const Size(48, 32),
                     padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -308,13 +360,14 @@ class _SceneState extends State<CompanionScene> {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final scene = LayoutBuilder(builder: stage);
     if (widget.edgeToEdge) return scene;
     return Material(
-      color: PersonalPalette.surface,
+      color: tones.surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(22),
-        side: const BorderSide(color: PersonalPalette.line),
+        side: BorderSide(color: tones.line),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
@@ -327,12 +380,12 @@ class _SceneState extends State<CompanionScene> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Padding(
-                    padding: EdgeInsets.only(top: 2),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
                     child: Icon(
                       Icons.chat_bubble_outline_rounded,
                       size: 17,
-                      color: PersonalPalette.pine,
+                      color: tones.pine,
                     ),
                   ),
                   const SizedBox(width: 9),

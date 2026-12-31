@@ -375,46 +375,59 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
     });
 
-    testWidgets('先显示当前宠物，再加载这个姿势的动作帧', (tester) async {
-      await tester.runAsync(() async {
-        await HomeSceneLayout.load();
-        await HomePetPositions.load();
-      });
-      final images = _DelayedFrames();
-      addTearDown(images.pixel.dispose);
-      final game =
-          HomeSceneGame(device: HomeSceneDevice.mobile, petImages: images)
-            ..images = images
-            ..replacePetEntries(const [
-              HomeScenePetSeed(petId: 1, petType: 'cat', level: 1),
-            ]);
-      await tester.pumpWidget(
-        ProviderScope(
-          child: RiverpodAwareGameWidget<HomeSceneGame>(
-            key: GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>(),
-            game: game,
+    for (final initiallyReduced in [false, true]) {
+      testWidgets('先显示当前宠物，再加载这个姿势的动作帧，初始减少动态=$initiallyReduced', (
+        tester,
+      ) async {
+        await tester.runAsync(() async {
+          await HomeSceneLayout.load();
+          await HomePetPositions.load();
+        });
+        final images = _DelayedFrames();
+        addTearDown(images.pixel.dispose);
+        final game =
+            HomeSceneGame(device: HomeSceneDevice.mobile, petImages: images)
+              ..setReducedMotion(initiallyReduced)
+              ..images = images
+              ..replacePetEntries(const [
+                HomeScenePetSeed(petId: 1, petType: 'cat', level: 1),
+              ]);
+        await tester.pumpWidget(
+          ProviderScope(
+            child: RiverpodAwareGameWidget<HomeSceneGame>(
+              key: GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>(),
+              game: game,
+            ),
           ),
-        ),
-      );
-      for (var i = 0; i < 12; i++) {
-        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-        await tester.pump(const Duration(milliseconds: 100));
-      }
-      expect(images.requests, contains(startsWith('images/pets/act/')));
-      expect(game.primaryPetRect(), isNotNull);
-      final active = game.debugCurrentPetPoseAssetPaths()[1]!;
-      images.allowFrames.complete();
-      await tester.pump();
-      final poses = images.requests.where((name) => name.contains('/grow/'));
-      expect(poses, [active]);
-      expect(
-        images.requests.where((name) => name.contains('/act/')),
-        HomeSceneGame.debugAnimationFrameAssetPathsForAsset(active),
-      );
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump(const Duration(seconds: 2));
-    });
-
+        );
+        for (var i = 0; i < 12; i++) {
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        if (initiallyReduced) {
+          expect(game.primaryPetRect(), isNotNull);
+          expect(
+            images.requests.where((path) => path.contains('/act/')),
+            isEmpty,
+          );
+          game.setReducedMotion(false);
+          await tester.pump();
+        }
+        expect(images.requests, contains(startsWith('images/pets/act/')));
+        expect(game.primaryPetRect(), isNotNull);
+        final active = game.debugCurrentPetPoseAssetPaths()[1]!;
+        images.allowFrames.complete();
+        await tester.pump();
+        final poses = images.requests.where((name) => name.contains('/grow/'));
+        expect(poses, [active]);
+        expect(
+          images.requests.where((name) => name.contains('/act/')),
+          HomeSceneGame.debugAnimationFrameAssetPathsForAsset(active),
+        );
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 2));
+      });
+    }
     test('loads homepage sprite positions from JSON using center points', () {
       final layout = HomeSceneLayout.fromJson(const <String, dynamic>{
         'profiles': <String, dynamic>{
@@ -614,6 +627,30 @@ void main() {
         expect(petRect.height, greaterThan(0));
       },
     );
+
+    test('保留服务器的正负分和零分，改名不会改变分值', () {
+      final game = HomeSceneGame(device: HomeSceneDevice.mobile);
+      for (final points in [-5, 0, 5]) {
+        game.replaceTaskEntries([
+          HomeSceneTaskSeed(title: '任务', points: points),
+        ]);
+        expect(game.taskPointsOf('任务'), points);
+        expect(
+          game.updateTaskItem(oldTaskLabel: '任务', newTaskLabel: '已改名'),
+          isTrue,
+        );
+        expect(game.taskPointsOf('已改名'), points);
+        expect(
+          game.updateTaskItem(
+            oldTaskLabel: '已改名',
+            newTaskLabel: '任务',
+            points: -5,
+          ),
+          isTrue,
+        );
+        expect(game.taskPointsOf('任务'), -5);
+      }
+    });
 
     test('caps replaced task entries at twelve', () {
       final game = HomeSceneGame(device: HomeSceneDevice.mobile);

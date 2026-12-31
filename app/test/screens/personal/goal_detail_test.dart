@@ -28,6 +28,8 @@ void main() {
                   'target': 3,
                   'can_undo': true,
                   'area': '饮食',
+                  'recorded_title': '接一杯水',
+                  'recorded_area': '日常',
                   'period': 'morning',
                 },
                 extended: true,
@@ -50,6 +52,8 @@ void main() {
 
     await press('打开');
     expect(find.textContaining('1 / 3'), findsOneWidget);
+    expect(find.textContaining('「接一杯水」'), findsOneWidget);
+    expect(find.textContaining('日常'), findsOneWidget);
     expect(find.text('下移'), findsOneWidget);
     expect(find.text('跳过今天'), findsOneWidget);
     await press('撤销上一次');

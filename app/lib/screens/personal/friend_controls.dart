@@ -333,6 +333,7 @@ class _FriendControlsState extends State<FriendControls> {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final incoming = friend['state'] == 'incoming';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -362,10 +363,7 @@ class _FriendControlsState extends State<FriendControls> {
             for (final action in [_Action.block, _Action.report])
               TextButton(
                 onPressed: () => choose(action),
-                child: Text(
-                  action.label,
-                  style: const TextStyle(color: PersonalPalette.muted),
-                ),
+                child: Text(action.label, style: TextStyle(color: tones.muted)),
               ),
           ],
         ),

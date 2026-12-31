@@ -3,6 +3,9 @@ import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/auth_provider.dart';
+import 'personal_input.dart';
+
+export 'personal_input.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -130,21 +133,39 @@ class PersonalService {
     await dio.put('/api/personal/goals/$id', data: data, options: options());
   }
 
-  Future<JournalSnapshot> moods(String proof, {String? journalKey}) async {
+  Future<JournalSnapshot> moods(
+    String proof, {
+    String? journalKey,
+    String? companionId,
+  }) async {
     final response = await dio.get<List>(
       '/api/personal/moods',
-      options: options(proof, null, journalKey),
+      options: options(proof, null, journalKey, companionId),
     );
+    // Older servers may silently ignore the initiating companion header.
+    if (companionId != null &&
+        response.headers.value('X-Companion-Id') != companionId) {
+      return (entries: const <Json>[], key: null);
+    }
     return (
       entries: response.data!.cast<Json>(),
       key: response.headers.value('X-Journal-Space'),
     );
   }
 
-  Future<void> erase(String path, String proof, {String? journalKey}) async {
+  Future<void> saveMood(String proof, String companionId, Json entry) async {
+    await _post('/moods', entry, options(proof, null, null, companionId));
+  }
+
+  Future<void> erase(
+    String path,
+    String proof, {
+    String? journalKey,
+    String? companionId,
+  }) async {
     await dio.delete(
       '/api/personal$path',
-      options: options(proof, null, journalKey),
+      options: options(proof, null, journalKey, companionId),
     );
   }
 
@@ -160,6 +181,9 @@ class PersonalService {
 bool isPersonalConflict(Object error) =>
     error is DioException && error.response?.statusCode == 409;
 
+bool isPersonalValidationFailure(Object error) =>
+    error is DioException && error.response?.statusCode == 422;
+
 bool isPersonalConnectionFailure(Object? error) =>
     error is DioException &&
     switch (error.type) {
@@ -170,11 +194,40 @@ bool isPersonalConnectionFailure(Object? error) =>
       _ => false,
     };
 
+/// Parse only known request paths. Never display echoed input or raw
+/// validation messages, which can contain private journal text.
+String? _validationMessage(Object error, [PersonalInput? field]) {
+  if (error is! DioException || error.response?.statusCode != 422) return null;
+  final data = error.response?.data;
+  final detail = data is Map ? data['detail'] : null;
+  if (detail is! List) return null;
+  for (final issue in detail) {
+    if (issue is! Map) continue;
+    final (target, label) = switch (issue['loc']) {
+      ['body', 'name'] => (PersonalInput.name, null),
+      ['body', 'title'] => (PersonalInput.title, null),
+      ['body', 'first_goal', 'title'] => (PersonalInput.title, '第一件小事'),
+      ['body', 'area'] ||
+      ['body', 'first_goal', 'area'] => (PersonalInput.area, null),
+      ['body', 'note'] => (PersonalInput.note, null),
+      _ => (null, null),
+    };
+    if (target == null || (field != null && target != field)) continue;
+    return target.message(issue['type'], label: label);
+  }
+  return null;
+}
+
+String? personalFieldError(Object error, PersonalInput field) =>
+    _validationMessage(error, field);
+
 String personalError(Object error) {
   if (error is DioException) {
     final data = error.response?.data;
-    if (data is Map && data['detail'] is String) {
-      return data['detail'] as String;
+    final detail = data is Map ? data['detail'] : null;
+    if (detail is String && detail.trim().isNotEmpty) return detail;
+    if (error.response?.statusCode == 422) {
+      return _validationMessage(error) ?? '请检查填写内容后再试。';
     }
     return '连接未成功，请检查网络后重试。';
   }

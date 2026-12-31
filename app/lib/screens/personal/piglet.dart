@@ -8,6 +8,10 @@ import 'outfit_art.dart';
 const sproutExperience = 8;
 const bloomExperience = 24;
 
+enum PigletAction { pet, celebrate, reunion }
+
+enum PigletExercise { breathe, shoulders, open, rest }
+
 String growthStage(int experience) => switch (experience) {
   >= bloomExperience => '成年期',
   >= sproutExperience => '成长期',
@@ -29,6 +33,10 @@ class Piglet extends StatefulWidget {
     this.sleeping = false,
     this.animate = true,
     this.faceOnly = false,
+    this.action,
+    this.actionId,
+    this.exercise,
+    this.exerciseProgress = 0,
   });
 
   final double size;
@@ -36,29 +44,62 @@ class Piglet extends StatefulWidget {
   final String head, neck, coat;
   final bool happy, petted, away, sleeping, animate, faceOnly;
 
+  /// A new, non-null ID starts the gesture once, independently of idle motion.
+  final PigletAction? action;
+  final Object? actionId;
+
+  /// Guided poses follow the practice clock, including pauses and resumption.
+  final PigletExercise? exercise;
+  final double exerciseProgress;
+
   @override
   State<Piglet> createState() => _PigletState();
 }
 
 class _PigletState extends State<Piglet> with SingleTickerProviderStateMixin {
-  late final motion = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 4800),
-  )..addListener(blink);
+  late final motion =
+      AnimationController(
+          vsync: this,
+          duration: const Duration(milliseconds: 1200),
+        )
+        ..addListener(blink)
+        ..addStatusListener(_endAction);
   bool blinking = false;
+  Object? _seenAction;
+  bool _playing = false;
+  bool _enabled = false;
 
   void blink() {
-    final closed = motion.value >= .69 && motion.value < .725;
+    final closed = !_playing && motion.value >= .69 && motion.value < .725;
     if (blinking != closed) setState(() => blinking = closed);
   }
 
+  void _endAction(AnimationStatus status) {
+    if (!_playing || status != AnimationStatus.completed) return;
+    setState(_idle);
+  }
+
+  void _idle() {
+    _playing = false;
+    motion.reset();
+    if (_enabled) motion.repeat(period: const Duration(milliseconds: 4800));
+  }
+
   void syncMotion() {
-    if (widget.animate &&
+    final newAction = _seenAction != widget.actionId;
+    _seenAction = widget.actionId;
+    _enabled =
+        widget.animate &&
         !MediaQuery.disableAnimationsOf(context) &&
-        TickerMode.valuesOf(context).enabled) {
-      if (!motion.isAnimating) motion.repeat();
-    } else {
-      motion.reset();
+        TickerMode.valuesOf(context).enabled;
+    if (!_enabled) {
+      _idle();
+    } else if (newAction && widget.actionId != null && widget.action != null) {
+      _playing = true;
+      motion.forward(from: 0);
+    } else if (!motion.isAnimating ||
+        _playing && (widget.actionId == null || widget.action == null)) {
+      _idle();
     }
   }
 
@@ -71,7 +112,11 @@ class _PigletState extends State<Piglet> with SingleTickerProviderStateMixin {
   @override
   void didUpdateWidget(Piglet oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.animate != widget.animate) syncMotion();
+    if (oldWidget.actionId != widget.actionId ||
+        oldWidget.animate != widget.animate ||
+        oldWidget.action != widget.action) {
+      syncMotion();
+    }
   }
 
   @override
@@ -82,13 +127,17 @@ class _PigletState extends State<Piglet> with SingleTickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
-    final mood = widget.happy
-        ? '开心'
-        : widget.sleeping
-        ? '睡觉'
-        : widget.away
-        ? '旅行'
-        : '微笑';
+    final mood = switch (widget.actionId != null ? widget.action : null) {
+      PigletAction.pet => '眯眼蹭蹭你的手',
+      PigletAction.celebrate => '抬起前蹄为你庆祝',
+      PigletAction.reunion => '回来向你挥手',
+      _ when widget.exercise == PigletExercise.breathe => '一起呼吸',
+      _ when widget.exercise != null => '一起舒展',
+      _ when widget.happy => '开心',
+      _ when widget.sleeping => '睡觉',
+      _ when widget.away => '旅行',
+      _ => '微笑',
+    };
     return Semantics(
       image: true,
       textDirection: Directionality.maybeOf(context) ?? TextDirection.ltr,
@@ -104,12 +153,20 @@ class _PigletState extends State<Piglet> with SingleTickerProviderStateMixin {
               clipBehavior: Clip.none,
               delegate: _Breath(
                 motion,
-                widget.happy && !widget.petted,
+                _playing,
                 widget.away && !widget.sleeping,
                 widget.faceOnly,
               ),
               children: [
-                CustomPaint(painter: _PigletPainter(widget, motion, blinking)),
+                CustomPaint(
+                  painter: _PigletPainter(
+                    widget,
+                    motion,
+                    blinking,
+                    playing: _playing,
+                    still: !_enabled,
+                  ),
+                ),
               ],
             ),
           ],
@@ -119,22 +176,21 @@ class _PigletState extends State<Piglet> with SingleTickerProviderStateMixin {
   }
 }
 
-// Moving the cached drawing keeps the shadow still. Only a blink, outfit
-// change or walking stride needs fresh paths.
+// Idle breathing transforms the cached drawing, never its ground shadow.
 class _Breath extends FlowDelegate {
-  _Breath(this.motion, this.happy, this.walking, this.faceOnly)
-    : super(repaint: motion);
+  _Breath(this.motion, this.playing, this.walking, this.faceOnly)
+    : super(repaint: playing ? null : motion);
   final Animation<double> motion;
-  final bool happy, walking, faceOnly;
+  final bool playing, walking, faceOnly;
   @override
   void paintChildren(FlowPaintingContext context) {
+    if (playing) {
+      context.paintChild(0);
+      return;
+    }
     final phase = motion.value * 2 * math.pi;
     final inhale = 1 - math.cos(phase);
-    final lift = happy
-        ? 3.5 * (1 - math.cos(phase * 5))
-        : walking
-        ? 2.2 * (1 - math.cos(phase * 10))
-        : 0;
+    final lift = walking ? 2.2 * (1 - math.cos(phase * 10)) : 0;
     final scale = context.size.shortestSide / 200;
     final stretch = inhale * .007;
     final matrix = Matrix4.diagonal3Values(1, 1 + stretch, 1)
@@ -149,7 +205,7 @@ class _Breath extends FlowDelegate {
   @override
   bool shouldRepaint(_Breath old) =>
       motion != old.motion ||
-      happy != old.happy ||
+      playing != old.playing ||
       walking != old.walking ||
       faceOnly != old.faceOnly;
 }
@@ -173,15 +229,26 @@ class _Shadow extends CustomPainter {
 }
 
 class _PigletPainter extends CustomPainter {
-  _PigletPainter(this.pig, this.motion, this.blinking)
-    : super(repaint: pig.away && !pig.sleeping ? motion : null);
+  _PigletPainter(
+    this.pig,
+    this.motion,
+    this.blinking, {
+    required this.playing,
+    required this.still,
+  }) : super(repaint: playing || pig.away && !pig.sleeping ? motion : null);
   final Piglet pig;
   final Animation<double> motion;
-  final bool blinking;
+  final bool blinking, playing, still;
 
   @override
   bool shouldRepaint(_PigletPainter old) =>
       old.blinking != blinking ||
+      old.playing != playing ||
+      old.pig.action != pig.action ||
+      old.pig.actionId != pig.actionId ||
+      old.pig.exercise != pig.exercise ||
+      old.pig.exerciseProgress != pig.exerciseProgress ||
+      pig.action != null && old.still != still ||
       old.pig.experience != pig.experience ||
       old.pig.coat != pig.coat ||
       old.pig.head != pig.head ||
@@ -200,26 +267,60 @@ class _PigletPainter extends CustomPainter {
     canvas.translate(size.width / 2, size.height / 2);
     canvas.scale(size.shortestSide / (pig.faceOnly ? 166 : 200));
     canvas.translate(pig.faceOnly ? -94 : -100, pig.faceOnly ? -73 : -95);
-    final stride = math.sin(motion.value * 10 * math.pi);
-    _PigArt(canvas, pig, blinking, stride).draw();
+    final stride = playing ? 0.0 : math.sin(motion.value * 10 * math.pi);
+    final progress = playing
+        ? motion.value
+        : still
+        ? .5
+        : 1.0;
+    _PigArt(canvas, pig, blinking, stride, progress).draw();
     canvas.restore();
   }
 }
 
 class _PigArt {
-  _PigArt(this.c, this.pig, this.blinking, this.stride);
+  _PigArt(this.c, this.pig, this.blinking, this.stride, this.progress);
   final Canvas c;
   final Piglet pig;
   final bool blinking;
-  final double stride;
+  final double stride, progress;
   static const ink = 0xffa4524f;
   late final age = pig.experience >= bloomExperience
       ? 2
       : pig.experience >= sproutExperience
       ? 1
       : 0;
-  late final sleeping = pig.sleeping && !pig.happy;
-  late final walking = pig.away && !pig.sleeping;
+  late final action = pig.actionId != null ? pig.action : null;
+  late final sleeping = pig.sleeping && !pig.happy && action == null;
+  late final walking = pig.away && !sleeping;
+  late final pet = action == PigletAction.pet || pig.petted;
+  late final cheer = action == PigletAction.celebrate;
+  late final wave = action == PigletAction.reunion;
+  late final breathing = pig.exercise == PigletExercise.breathe;
+  late final inhale = breathing ? pig.exerciseProgress : 0.0;
+  late final reach = switch (pig.exercise) {
+    PigletExercise.open => pig.exerciseProgress,
+    PigletExercise.rest => 1 - pig.exerciseProgress,
+    _ => 0.0,
+  };
+  late final settle = pig.exercise == PigletExercise.rest
+      ? pig.exerciseProgress
+      : 0.0;
+  late final drop = pig.exercise == PigletExercise.shoulders
+      ? 1 - pig.exerciseProgress
+      : 0.0;
+
+  // Phase windows keep head, ears and hooves in sequence. A touch arriving
+  // between two strides always starts in the same pose.
+  double _ease(double from, double to) {
+    final t = ((progress - from) / (to - from)).clamp(0.0, 1.0);
+    return t * t * (3 - 2 * t);
+  }
+
+  late final lift = _ease(.19, .42) * (1 - _ease(.71, .99));
+  late final nod = cheer ? _ease(0, .16) * (1 - _ease(.16, .34)) : 0.0;
+  late final nuzzle = pet ? _ease(0, .35) * (1 - _ease(.64, 1)) : 0.0;
+  late final landing = wave ? 1 - _ease(0, .19) : 0.0;
   late final coat = switch (pig.coat) {
     'cream' => (light: 0xfffffbee, main: 0xffffebcb, shade: 0xffffc08b),
     'peach' => (light: 0xffffead8, main: 0xffffba8b, shade: 0xfffb8c6c),
@@ -289,6 +390,7 @@ class _PigArt {
       c.translate(0, 47);
       c.scale(1, .75);
     }
+    if (wave) c.translate(0, -5 * landing);
     tail(
       Path()
         ..moveTo(141, 158)
@@ -297,7 +399,7 @@ class _PigArt {
     );
     if (walking) backpack();
     for (final side in [-1.0, 1.0]) {
-      final step = walking ? stride * side : 0.0;
+      final step = walking ? stride * side : -side * landing;
       c.save();
       c.translate(
         94 + side * (29 + age * 3) + step * 9,
@@ -309,24 +411,28 @@ class _PigArt {
       c.restore();
     }
     glow(
-      oval(94, 133 - age * 3, 114 + age * 7, 90 + age * 3),
+      oval(
+        94,
+        133 - age * 3 - 2 * inhale,
+        114 + age * 7 + 9 * inhale,
+        90 + age * 3 + 4 * inhale,
+      ),
       coat.light,
       coat.main,
       coat.shade,
       ink,
     );
-    fill(oval(94, 151 - age * 2, 70 + age * 4, 46 + age * 2), 0x90fff4df);
+    fill(
+      oval(
+        94,
+        151 - age * 2 - 2 * inhale,
+        70 + age * 4 + 12 * inhale,
+        46 + age * 2 + 4 * inhale,
+      ),
+      0x90fff4df,
+    );
     for (final side in [-1.0, 1.0]) {
-      c.save();
-      c.translate(94 + side * (44 + age * 3), 135);
-      c.rotate(
-        pig.happy && !pig.petted
-            ? -side * 1.45
-            : side * .43 + (walking ? .66 * stride : 0),
-      );
-      glow(oval(0, 0, 26, 42), coat.light, coat.main, coat.shade, ink);
-      hoof(11, 9);
-      c.restore();
+      if (!cheer && !(wave && side > 0)) frontLeg(side);
     }
     c.save();
     c.translate(94, 172 - age * 4);
@@ -334,8 +440,67 @@ class _PigArt {
     paintCompanionOutfit(c, neck: pig.neck);
     c.restore();
     face();
+    if (cheer) frontLeg(-1);
+    if (cheer || wave) frontLeg(1);
     if (sleeping) snore();
-    if (pig.happy || pig.petted) heart();
+    if (cheer) {
+      sparkle();
+    } else if (wave) {
+      if (lift > 0) waveLines();
+    } else if (pig.happy || pet) {
+      heart();
+    }
+  }
+
+  void frontLeg(double side) {
+    final greeting = wave && side > 0;
+    final raised = cheer || greeting ? lift : reach;
+    final swing = greeting
+        ? math.sin((progress - .46) * 8 * math.pi) * lift
+        : 0.0;
+    final spread = 18 * raised + 7 * inhale - 18 * settle + 5 * swing;
+    final (height, rotation) = switch (action) {
+      PigletAction.reunion when greeting => (21.0, 2.86),
+      PigletAction.celebrate => (12.0, 2.39),
+      _ => (3.0, 1.95),
+    };
+    final rise = height * raised + 6 * inhale + 7 * drop - 9 * settle;
+    final angle = pig.happy && !pet && action == null
+        ? -1.45
+        : .43 - rotation * raised - .91 * inhale + .6 * settle;
+    c.save();
+    c.translate(94 + side * (44 + age * 3 + spread), 135 - rise);
+    c.rotate(side * angle + (walking ? .66 * stride : 0) + .46 * swing);
+    glow(oval(0, 0, 26, 42), coat.light, coat.main, coat.shade, ink);
+    hoof(11, 9);
+    c.restore();
+  }
+
+  void sparkle() {
+    c.save();
+    c.translate(177, 26 - 6 * lift);
+    c.rotate(.14 + .3 * lift);
+    c.scale(.78 + .22 * lift);
+    final star = Path()..moveTo(0, -15);
+    for (var i = 1; i <= 9; i++) {
+      final angle = math.pi * i / 5;
+      final radius = i.isOdd ? 8.0 : 15.0;
+      star.lineTo(radius * math.sin(angle), -radius * math.cos(angle));
+    }
+    star.close();
+    line(star, 0xfffffff4, 5);
+    fill(star, 0xffffd257, 0xffc77620, 2);
+    c.restore();
+  }
+
+  void waveLines() {
+    final rays = Path()
+      ..moveTo(181, 94)
+      ..lineTo(184, 94 - 8 * lift)
+      ..moveTo(187, 101)
+      ..lineTo(187 + 7 * lift, 101 - 5 * lift);
+    line(rays, 0xfffff9e8, 6 * lift);
+    line(rays, 0xffb96349, 2.6 * lift);
   }
 
   void hoof(double width, double y) {
@@ -427,16 +592,26 @@ class _PigArt {
 
   void face() {
     c.save();
-    c.translate(94, 78 - (pig.faceOnly ? 0 : age * 2));
-    c.rotate(
-      pig.petted
-          ? .13
-          : pig.happy
-          ? -.074
-          : sleeping
-          ? .095
-          : -.033,
+    c.translate(
+      94,
+      78 -
+          (pig.faceOnly ? 0 : age * 2) +
+          8 * nod +
+          3 * nuzzle -
+          5 * inhale -
+          3 * reach -
+          (cheer || wave ? 3 * lift : 0),
     );
+    c.rotate(switch (action) {
+      PigletAction.pet => .01 + .133 * nuzzle,
+      PigletAction.reunion => -.115 * lift,
+      PigletAction.celebrate => .035 * nod - .08 * lift,
+      _ when pig.exercise != null => .045 * (drop - settle),
+      _ when pig.petted => .13,
+      _ when pig.happy => -.074,
+      _ when sleeping => .095,
+      _ => -.033,
+    });
     if (!pig.faceOnly) c.scale(1 - age * .035, 1 - age * .034);
     c.translate(-94, -78);
     final head = Path()
@@ -495,7 +670,12 @@ class _PigArt {
     c.save();
     c.translate(94 + side * 30, 27);
     c.scale(side, 1);
-    c.rotate((side < 0 ? .08 : -.08) - age * .095);
+    final bounce = action == PigletAction.pet
+        ? .26 *
+              math.sin((progress + side * .03) * 4.5 * math.pi) *
+              (1 - progress)
+        : 0.0;
+    c.rotate((side < 0 ? .08 : -.08) - age * .095 + bounce - .09 * inhale);
     c.translate(-30, -27);
     glow(
       Path()
@@ -532,7 +712,7 @@ class _PigArt {
   }
 
   void expression(double x) {
-    if (sleeping || pig.petted || blinking && !pig.happy) {
+    if (sleeping || pet || breathing || blinking && !pig.happy) {
       line(
         Path()
           ..moveTo(x - 8, 80)
@@ -540,7 +720,7 @@ class _PigArt {
         0xff733633,
         3.8,
       );
-    } else if (pig.happy) {
+    } else if (cheer || pig.happy && !wave) {
       line(
         Path()
           ..moveTo(x - 8, 82)
@@ -554,7 +734,7 @@ class _PigArt {
   }
 
   void snout() {
-    if (pig.happy && !pig.petted) {
+    if ((pig.happy || cheer || wave) && !pet) {
       fill(oval(94, 111, 23, 23), 0xff8a3b40);
       fill(oval(94, 117, 16, 8), 0xfffa716b);
     } else if (!sleeping) {

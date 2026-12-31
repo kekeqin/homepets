@@ -7,96 +7,105 @@ import 'piglet.dart';
 
 /// Returns only the selected catalog index. The home screen owns entitlement
 /// checks and starts the journey after rechecking the active account.
-Future<int?> chooseDestination(BuildContext context, CompanionDay day) =>
-    showModalBottomSheet<int>(
-      context: context,
-      useRootNavigator: false,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: PersonalPalette.paper,
-      constraints: const BoxConstraints(maxWidth: 520),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
-      ),
-      builder: (context) => SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+Future<int?> chooseDestination(
+  BuildContext context,
+  CompanionDay day, {
+  int? preferred,
+}) => showModalBottomSheet<int>(
+  context: context,
+  useRootNavigator: false,
+  isScrollControlled: true,
+  useSafeArea: true,
+  constraints: const BoxConstraints(maxWidth: 520),
+  shape: const RoundedRectangleBorder(
+    borderRadius: BorderRadius.vertical(top: Radius.circular(30)),
+  ),
+  builder: (context) => SafeArea(
+    top: false,
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Semantics(
-                          header: true,
-                          child: const Text(
-                            '今天去哪里？',
-                            style: TextStyle(
-                              fontSize: 23,
-                              fontWeight: FontWeight.w800,
-                              color: PersonalPalette.ink,
-                            ),
-                          ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Semantics(
+                      header: true,
+                      child: const Text(
+                        '今天去哪里？',
+                        style: TextStyle(
+                          fontSize: 23,
+                          fontWeight: FontWeight.w800,
+                          color: PersonalPalette.ink,
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          day.trips.isEmpty
-                              ? '第一次旅行，出发后马上回来。'
-                              : '这趟旅行需要 30 分钟。',
-                          style: const TextStyle(color: PersonalPalette.muted),
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
-                  ExcludeSemantics(
-                    child: Piglet(
-                      faceOnly: true,
-                      size: 64,
-                      animate: false,
-                      coat: day.coat,
-                      experience: day.experience,
-                      head: day.slot('head'),
+                    const SizedBox(height: 4),
+                    Text(
+                      day.trips.isEmpty ? '第一次旅行，出发后马上回来。' : '这趟旅行需要 30 分钟。',
+                      style: TextStyle(
+                        color: PersonalSurfaces.of(context).muted,
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              for (final place in [0, 1])
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: _Destination(
-                    index: place,
-                    member: day.home['premium'] == true,
-                  ),
+                  ],
                 ),
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('取消'),
+              ),
+              ExcludeSemantics(
+                child: Piglet(
+                  faceOnly: true,
+                  size: 64,
+                  animate: false,
+                  coat: day.coat,
+                  experience: day.experience,
+                  head: day.slot('head'),
+                ),
               ),
             ],
           ),
-        ),
+          const SizedBox(height: 16),
+          for (final place in preferred == 1 ? const [1, 0] : const [0, 1])
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: _Destination(
+                index: place,
+                selected: preferred == place,
+                member: day.home['premium'] == true,
+              ),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+        ],
       ),
-    );
+    ),
+  ),
+);
 
 class _Destination extends StatelessWidget {
-  const _Destination({required this.index, required this.member});
+  const _Destination({
+    required this.index,
+    required this.member,
+    required this.selected,
+  });
   final int index;
-  final bool member;
+  final bool member, selected;
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final seaside = index == 1;
     final locked = seaside && !member;
     final title = seaside ? '潮汐书屋' : '雨后庭院';
     void select() => Navigator.pop(context, index);
     return Semantics(
       button: true,
-      label: locked ? '$title，主题会员，查看会员' : '$title，选择目的地',
+      selected: selected,
+      label: locked ? '$title，主题会员，查看会员' : '$title，确认出发',
       onTap: select,
       excludeSemantics: true,
       child: ClipRRect(
@@ -104,6 +113,7 @@ class _Destination extends StatelessWidget {
         child: Material(
           child: InkWell(
             onTap: select,
+            enableFeedback: false,
             child: Stack(
               children: [
                 Positioned.fill(
@@ -120,7 +130,7 @@ class _Destination extends StatelessWidget {
                       alignment: Alignment.bottomLeft,
                       child: DecoratedBox(
                         decoration: BoxDecoration(
-                          color: const Color(0xfaffffff),
+                          color: tones.surface.withAlpha(0xfa),
                           borderRadius: BorderRadius.circular(16),
                         ),
                         child: Padding(
@@ -145,11 +155,20 @@ class _Destination extends StatelessWidget {
                                         fontSize: 17,
                                       ),
                                     ),
+                                    if (selected)
+                                      Text(
+                                        '已选地点',
+                                        style: TextStyle(
+                                          color: tones.pine,
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 13,
+                                        ),
+                                      ),
                                     if (seaside)
-                                      const Text(
+                                      Text(
                                         '主题会员',
                                         style: TextStyle(
-                                          color: PersonalPalette.amber,
+                                          color: tones.amber,
                                           fontWeight: FontWeight.w600,
                                           fontSize: 12,
                                         ),
@@ -162,7 +181,7 @@ class _Destination extends StatelessWidget {
                                 locked
                                     ? Icons.lock_outline_rounded
                                     : Icons.arrow_forward_rounded,
-                                color: PersonalPalette.pine,
+                                color: tones.pine,
                                 size: 19,
                               ),
                             ],

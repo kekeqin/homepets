@@ -6,39 +6,32 @@ import 'companion_scene.dart';
 import 'personal_theme.dart';
 import 'piglet.dart';
 
-class WardrobeCoats extends StatefulWidget {
+class WardrobeCoats extends StatelessWidget {
   const WardrobeCoats({
     super.key,
     required this.home,
     required this.scene,
+    required this.choice,
+    required this.onPreview,
     required this.onSave,
   });
   final Json home;
   final Widget Function(Json home, Json? item) scene;
+  final String? choice;
+  final ValueChanged<String> onPreview;
   final ValueChanged<String>? onSave;
 
-  @override
-  State<WardrobeCoats> createState() => _WardrobeCoatsState();
-}
-
-class _WardrobeCoatsState extends State<WardrobeCoats> {
   static const names = {'rose': '奶莓粉', 'cream': '奶油白', 'peach': '蜜桃橘'};
-  String? choice;
-
-  @override
-  void didUpdateWidget(WardrobeCoats oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.home['coat'] != oldWidget.home['coat']) choice = null;
-  }
 
   @override
   Widget build(BuildContext context) {
-    final current = CompanionDay(widget.home).coat;
+    final tones = PersonalSurfaces.of(context);
+    final current = CompanionDay(home).coat;
     final selected = choice ?? current;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        widget.scene({...widget.home, 'coat': selected}, null),
+        scene({...home, 'coat': selected}, null),
         const SizedBox(height: 16),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -48,15 +41,13 @@ class _WardrobeCoatsState extends State<WardrobeCoats> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 3),
                   child: Material(
-                    color: item.key == selected
-                        ? PersonalPalette.sage
-                        : PersonalPalette.surface,
+                    color: item.key == selected ? tones.sage : tones.surface,
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(16),
                       side: BorderSide(
                         width: 2,
                         color: item.key == selected
-                            ? PersonalPalette.pine
+                            ? tones.pine
                             : Colors.transparent,
                       ),
                     ),
@@ -65,7 +56,7 @@ class _WardrobeCoatsState extends State<WardrobeCoats> {
                       button: true,
                       selected: item.key == selected,
                       child: InkWell(
-                        onTap: () => setState(() => choice = item.key),
+                        onTap: () => onPreview(item.key),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
                             vertical: 10,
@@ -100,16 +91,16 @@ class _WardrobeCoatsState extends State<WardrobeCoats> {
           ],
         ),
         const SizedBox(height: 12),
-        const Text(
+        Text(
           '三种配色都免费，随时可以换回来。',
           textAlign: TextAlign.center,
-          style: TextStyle(color: PersonalPalette.muted),
+          style: TextStyle(color: tones.muted),
         ),
         const SizedBox(height: 12),
         FilledButton(
-          onPressed: selected == current || widget.onSave == null
+          onPressed: selected == current || onSave == null
               ? null
-              : () => widget.onSave!(selected),
+              : () => onSave!(selected),
           child: Text(
             selected == current
                 ? '正在使用${names[current]}'
@@ -122,26 +113,27 @@ class _WardrobeCoatsState extends State<WardrobeCoats> {
   }
 }
 
-class WardrobeTravel extends StatefulWidget {
+class WardrobeTravel extends StatelessWidget {
   const WardrobeTravel({
     super.key,
     required this.home,
+    required this.place,
+    required this.onPreview,
     required this.onTravel,
     required this.onPay,
   });
   final Json home;
-  final VoidCallback? onTravel, onPay;
+  final int place;
+  final ValueChanged<int> onPreview;
+  final ValueChanged<int>? onTravel;
+  final VoidCallback? onPay;
 
-  @override
-  State<WardrobeTravel> createState() => _WardrobeTravelState();
-}
-
-class _WardrobeTravelState extends State<WardrobeTravel> {
-  bool seaside = false;
   @override
   Widget build(BuildContext context) {
-    final day = CompanionDay(widget.home);
-    final locked = seaside && widget.home['premium'] != true;
+    final tones = PersonalSurfaces.of(context);
+    final day = CompanionDay(home);
+    final seaside = place == 1;
+    final locked = seaside && home['premium'] != true;
     final canStart = !day.paused && !day.departed && !day.underway;
     final goal = canStart && day.needsEnergy;
     return Column(
@@ -150,6 +142,7 @@ class _WardrobeTravelState extends State<WardrobeTravel> {
         TickerMode(
           enabled: false,
           child: CompanionScene(
+            night: tones.softNight,
             name: day.name,
             experience: day.experience,
             coat: day.coat,
@@ -170,7 +163,7 @@ class _WardrobeTravelState extends State<WardrobeTravel> {
                 label: Text(bookshop ? '潮汐书屋' : '雨后庭院'),
                 selected: seaside == bookshop,
                 showCheckmark: false,
-                onSelected: (_) => setState(() => seaside = bookshop),
+                onSelected: (_) => onPreview(bookshop ? 1 : 0),
                 avatar: Icon(
                   bookshop ? Icons.menu_book_rounded : Icons.park_rounded,
                   size: 18,
@@ -190,20 +183,24 @@ class _WardrobeTravelState extends State<WardrobeTravel> {
               : goal
               ? '还差 ${day.needed - day.energy} 点能量，在今天完成小事就能出发。'
               : canStart
-              ? '能量已满，回到今天选好地点再出发。'
+              ? '能量已满，确认地点后再出发。'
               : '回到今天查看小猪的旅行安排。',
-          style: const TextStyle(color: PersonalPalette.muted),
+          style: TextStyle(color: tones.muted),
         ),
         const SizedBox(height: 16),
         FilledButton(
-          onPressed: locked ? widget.onPay : widget.onTravel,
+          onPressed: locked
+              ? onPay
+              : onTravel == null
+              ? null
+              : () => onTravel!(seaside ? 1 : 0),
           child: Text(
             locked
                 ? '查看会员'
                 : goal
                 ? '去今天攒能量'
                 : canStart
-                ? '去今天选地点'
+                ? '确认旅行地点'
                 : '回到今天',
           ),
         ),

@@ -4,6 +4,108 @@ import 'package:pickstarpet/screens/home/guide/home_guide_controller.dart';
 import 'package:pickstarpet/screens/home/guide/home_guide_overlay.dart';
 
 void main() {
+  for (final (size, step, target) in const [
+    (
+      Size(320, 568),
+      HomeGuideStep.familyFrame,
+      Rect.fromLTWH(270, 199, 48, 47),
+    ),
+    (Size(390, 844), HomeGuideStep.taskSticker, Rect.fromLTWH(0, 78, 60, 62)),
+    (
+      Size(844, 390),
+      HomeGuideStep.familyFrame,
+      Rect.fromLTWH(788, 112, 54, 50),
+    ),
+    (Size(568, 320), HomeGuideStep.petArea, Rect.fromLTWH(206, 206, 90, 80)),
+  ]) {
+    testWidgets('大字引导的手势与说明避开边缘和跳过按钮 $size', (tester) async {
+      _setSurface(tester, size);
+      tester.view.padding = const FakeViewPadding(top: 26, bottom: 12);
+      addTearDown(tester.view.resetPadding);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.7;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      var opened = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HomeGuideOverlay(
+              step: step,
+              screenSize: size,
+              anchorRect: target,
+              onHotspotTap: () {
+                opened = true;
+              },
+              onSkip: () {},
+            ),
+          ),
+        ),
+      );
+      final message = find.byKey(const ValueKey('home_guide_bubble_message'));
+      final label = tester.widget<RichText>(message);
+      expect(label.textScaler.scale(16), greaterThan(25));
+      final hand = tester.getRect(
+        find.byKey(const ValueKey('home_guide_finger')),
+      );
+      final bubble = tester.getRect(
+        find.byKey(const ValueKey('home_guide_bubble')),
+      );
+      final skip = find.text('跳过引导');
+      for (final r in [hand, bubble]) {
+        expect(r.top, greaterThanOrEqualTo(26));
+        expect(r.left, greaterThanOrEqualTo(0));
+        expect(r.bottom, lessThanOrEqualTo(size.height - 12));
+        expect(r.right, lessThanOrEqualTo(size.width));
+        expect(r.overlaps(tester.getRect(skip)), isFalse);
+      }
+      expect(bubble.overlaps(hand), isFalse);
+      expect(bubble.contains(target.center), isFalse);
+      final palm = find.descendant(
+        of: find.byKey(const ValueKey('home_guide_finger')),
+        matching: find.byType(Image),
+      );
+      final art = tester.renderObject<RenderBox>(palm);
+      final tip = art.localToGlobal(
+        Offset(art.size.width * .235, art.size.height * .207),
+      );
+      expect(target.inflate(3).contains(tip), isTrue, reason: '$tip / $target');
+      await tester.tapAt(target.center);
+      expect(opened, isTrue);
+      expect(skip.hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+  testWidgets('减少动态后手势静止且保留静态提示', (tester) async {
+    _setSurface(tester, const Size(390, 720));
+    Widget build(bool reduce) => MaterialApp(
+      home: Scaffold(
+        body: MediaQuery(
+          data: MediaQueryData(
+            size: const Size(390, 720),
+            disableAnimations: reduce,
+          ),
+          child: HomeGuideOverlay(
+            step: HomeGuideStep.taskSticker,
+            screenSize: const Size(390, 720),
+            anchorRect: const Rect.fromLTWH(40, 80, 80, 72),
+            onHotspotTap: () {},
+            onSkip: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(build(false));
+    final animation = find.descendant(
+      of: find.byKey(const ValueKey('home_guide_finger')),
+      matching: find.byType(AnimatedBuilder),
+    );
+    expect(animation, findsOneWidget);
+    await tester.pumpWidget(build(true));
+    expect(animation, findsNothing);
+    expect(find.byKey(const ValueKey('home_guide_finger')), findsOneWidget);
+    expect(find.bySemanticsLabel('打开任务面板'), findsOneWidget);
+    await tester.pumpWidget(build(false));
+    expect(animation, findsOneWidget);
+  });
   testWidgets('renders lightweight task guide without preview content', (
     tester,
   ) async {
@@ -88,6 +190,30 @@ void main() {
     expect(bubbleMessage.softWrap, isFalse);
     expect(bubbleMessage.overflow, TextOverflow.visible);
     expect(skipped, isFalse);
+    expect(find.bySemanticsLabel('打开任务面板'), findsOneWidget);
+    await tester.tap(find.text('跳过引导'));
+    expect(skipped, isTrue);
+  });
+
+  testWidgets('目标还没加载完成时仍可跳过引导', (tester) async {
+    var skipped = false;
+    _setSurface(tester, const Size(320, 568));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HomeGuideOverlay(
+            step: HomeGuideStep.familyFrame,
+            anchorRect: null,
+            screenSize: const Size(320, 568),
+            onHotspotTap: () => fail('没有锚点时不应触发热点'),
+            onSkip: () => skipped = true,
+          ),
+        ),
+      ),
+    );
+    expect(find.byKey(const ValueKey('home_guide_hotspot')), findsNothing);
+    await tester.tap(find.text('跳过引导'));
+    expect(skipped, isTrue);
   });
 
   testWidgets('taps highlighted family hotspot without family preview', (
@@ -416,6 +542,8 @@ void main() {
       );
 
       expect(bubbleRect.width, lessThanOrEqualTo(224));
+      expect(fingerRect.right, lessThanOrEqualTo(360));
+      expect(familyAnchor.contains(_fingerTipFor(fingerRect)), isTrue);
       expect(bubbleRect.right, lessThan(fingerRect.left));
       expect(bubbleRect.contains(familyAnchor.center), isFalse);
       expect(

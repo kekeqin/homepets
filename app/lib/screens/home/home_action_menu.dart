@@ -15,7 +15,8 @@ Future<T?> showHomeActionMenu<T extends Enum>(
   required List<(double, String, String, T)> rows,
   bool showBackButton = false,
 }) {
-  final height = showBackButton ? 620.0 : 512.0;
+  final tall = rows.length > 3;
+  final height = tall ? 620.0 : 512.0;
   return showAppModalDialog<T>(
     context: context,
     useRootNavigator: useRootNavigator,
@@ -28,12 +29,12 @@ Future<T?> showHomeActionMenu<T extends Enum>(
       layout: AppModalLayout(
         mobileWidthFactor: 1,
         mobileMaxWidth: 430,
-        mobileHeightFactor: showBackButton ? 0.90 : 0.86,
-        mobileMaxHeight: showBackButton ? 680 : 560,
+        mobileHeightFactor: tall ? 0.90 : 0.86,
+        mobileMaxHeight: tall ? 680 : 560,
         tabletWidthFactor: 0.44,
         tabletMaxWidth: 540,
-        tabletHeightFactor: showBackButton ? 0.84 : 0.80,
-        tabletMaxHeight: showBackButton ? 760 : 660,
+        tabletHeightFactor: tall ? 0.84 : 0.80,
+        tabletMaxHeight: tall ? 760 : 660,
         contentAspectRatio: _width / height,
       ),
       clipChild: false,
@@ -110,7 +111,9 @@ Future<T?> showHomeActionMenu<T extends Enum>(
                 _SettingsActionTile(
                   top: top,
                   title: label,
-                  iconAsset: 'assets/images/ui/setup/$icon.webp',
+                  iconAsset: icon.startsWith('assets/')
+                      ? icon
+                      : 'assets/images/ui/setup/$icon.webp',
                   onTap: () => Navigator.of(dialogContext).pop(action),
                 ),
             ],
@@ -144,6 +147,8 @@ class _SettingsActionTile extends StatelessWidget {
       child: Semantics(
         button: true,
         label: title,
+        excludeSemantics: true,
+        onTap: onTap,
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(

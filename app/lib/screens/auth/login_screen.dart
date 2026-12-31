@@ -38,14 +38,19 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   bool _fromPreview = false;
   final _phoneController = TextEditingController();
   final _codeController = TextEditingController();
-  Timer? _resendTimer;
+  // These numbers live only for the lifetime of this login screen.
+  final _sendingTo = <String, Object>{};
+  final _cooldowns = <String, int>{};
+  final _timers = <Timer>{};
+  String _phone = '';
+  int _phoneVersion = 0;
   String? _localError;
   String? _localNotice;
   bool _hideAuthErrorAfterEdit = false;
-  bool _isSendingCode = false;
-  bool _hasSentCode = false;
   bool _appleSignInAvailable = false;
-  int _resendSeconds = 0;
+
+  bool get _isSendingCode => _sendingTo.containsKey(_phone);
+  int get _resendSeconds => _cooldowns[_phone] ?? 0;
 
   @override
   void initState() {
@@ -57,7 +62,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   @override
   void dispose() {
-    _resendTimer?.cancel();
+    _clearSmsState();
     _phoneController.removeListener(_handleInputChanged);
     _codeController.removeListener(_handleInputChanged);
     _phoneController.dispose();
@@ -65,8 +70,23 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     super.dispose();
   }
 
+  void _clearSmsState() {
+    for (final timer in _timers) {
+      timer.cancel();
+    }
+    _timers.clear();
+    _sendingTo.clear();
+    _cooldowns.clear();
+    _phoneVersion++;
+  }
+
   void _handleInputChanged() {
-    if (_localError == null &&
+    final number = _phoneController.text.trim();
+    if (number != _phone) {
+      _phone = number;
+      _phoneVersion++;
+      if (_codeController.text.isNotEmpty) _codeController.clear();
+    } else if (_localError == null &&
         _localNotice == null &&
         _hideAuthErrorAfterEdit) {
       return;
@@ -101,6 +121,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   }
 
   Future<void> _sendCode() async {
+    if (_isSendingCode || _resendSeconds > 0) return;
     final phoneError = _phoneErrorMessage();
     if (phoneError != null) {
       setState(() {
@@ -111,44 +132,51 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       return;
     }
 
+    final sentTo = _phone;
+    final request = Object();
+    bool pending() => mounted && _sendingTo[sentTo] == request;
+    final version = _phoneVersion;
+    final originalCode = _codeController.text;
+    bool stillEditing() =>
+        mounted && _step == _Step.verify && _phoneVersion == version;
+
     setState(() {
       _localError = null;
       _localNotice = null;
       _hideAuthErrorAfterEdit = false;
-      _isSendingCode = true;
+      _sendingTo[sentTo] = request;
     });
     FocusScope.of(context).unfocus();
 
-    final sentTo = _phoneController.text.trim();
-    final sendResult = await ref
+    final result = await ref
         .read(authProvider.notifier)
-        .sendSmsCode(sentTo);
-    if (!mounted) {
+        .sendSmsCode(
+          sentTo,
+          stillEditing: stillEditing,
+          onCooldown: (seconds) {
+            if (pending()) _startCountdown(sentTo, seconds);
+          },
+        );
+    if (!pending()) return;
+    _sendingTo.remove(sentTo);
+    if (!stillEditing()) {
+      // After switching away and back the countdown still belongs here.
+      if (_phone == sentTo) setState(() {});
       return;
     }
 
-    if (_step != _Step.verify || _phoneController.text.trim() != sentTo) {
-      setState(() => _isSendingCode = false);
-      return;
-    }
-    final devCode = sendResult?.devCode;
-    if (devCode != null) {
+    final devCode = result?.devCode;
+    if (devCode != null && _codeController.text == originalCode) {
       _codeController.text = devCode;
     }
-
     setState(() {
-      _isSendingCode = false;
       _localNotice = devCode != null
           ? '开发验证码：$devCode'
-          : sendResult == null
+          : result == null
           ? null
           : '验证码已发送到尾号 ${sentTo.substring(7)} 的手机';
       _hideAuthErrorAfterEdit = false;
     });
-
-    if (sendResult != null) {
-      _startCountdown(sendResult.cooldownSeconds);
-    }
   }
 
   Future<void> _login() async {
@@ -191,32 +219,20 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     setState(() => _appleSignInAvailable = available);
   }
 
-  void _startCountdown(int seconds) {
-    _resendTimer?.cancel();
-    if (seconds <= 0) {
-      setState(() {
-        _hasSentCode = true;
-        _resendSeconds = 0;
-      });
-      return;
-    }
-
-    setState(() {
-      _hasSentCode = true;
-      _resendSeconds = seconds;
-    });
-    _resendTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (!mounted) {
-        timer.cancel();
-        return;
-      }
-      if (_resendSeconds <= 1) {
-        timer.cancel();
-        setState(() => _resendSeconds = 0);
-        return;
-      }
-      setState(() => _resendSeconds--);
-    });
+  void _startCountdown(String number, int seconds) {
+    _cooldowns[number] = math.max(0, seconds);
+    if (seconds <= 0) return;
+    _timers.add(
+      Timer.periodic(const Duration(seconds: 1), (timer) {
+        final left = math.max(0, seconds - timer.tick);
+        if (left == 0) {
+          timer.cancel();
+          _timers.remove(timer);
+        }
+        _cooldowns[number] = left;
+        if (_phone == number) setState(() {});
+      }),
+    );
   }
 
   void _verify({required bool preview}) {
@@ -245,6 +261,22 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(authProvider.select((state) => state.needsLogoutRetry), (
+      _,
+      failed,
+    ) {
+      if (!failed) return;
+      _clearSmsState();
+      _phoneController.clear();
+      _codeController.clear();
+      ref.invalidate(pigChoiceProvider);
+      setState(() {
+        _step = _Step.welcome;
+        _fromPreview = false;
+        _localNotice = null;
+        _localError = null;
+      });
+    });
     final auth = ref.watch(authProvider);
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
     final loginTheme = personalTheme(Theme.of(context));
@@ -287,6 +319,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 math.min(940.0, viewport.maxWidth * 1.5),
               );
               final height = switch (_step) {
+                _ when auth.needsLogoutRetry => (room - 400).clamp(88.0, sky),
                 _Step.welcome => (room - 324).clamp(212.0, sky),
                 _Step.preview => (room - 414).clamp(200.0, sky * .92),
                 _Step.verify when keyboardOpen => 64.0,
@@ -431,7 +464,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           ),
         ),
         const SizedBox(height: 24),
-        if (_step == _Step.verify)
+        if (auth.needsLogoutRetry)
+          _logoutWarning(auth)
+        else if (auth.isClearingCredentials)
+          const Text('正在确认本机退出…', textAlign: TextAlign.center)
+        else if (_step == _Step.verify)
           _loginPanel(auth)
         else ...[
           if (_step == _Step.preview) ...[
@@ -494,6 +531,71 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           ],
         ),
       ],
+    );
+  }
+
+  Widget _logoutWarning(AuthState auth) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: PersonalPalette.blush,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          children: [
+            Semantics(
+              liveRegion: true,
+              child: const Text(
+                '本机退出未完成，请重试',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xff99382e),
+                ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              '重启应用不一定能退出。确认退出前，请不要把设备交给他人。',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 8,
+              children: [
+                FilledButton(
+                  onPressed: auth.isClearingCredentials
+                      ? null
+                      : ref.read(authProvider.notifier).logout,
+                  child: Text(auth.isClearingCredentials ? '正在退出…' : '重试退出'),
+                ),
+                TextButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    builder: (dialog) => AlertDialog(
+                      scrollable: true,
+                      title: const Text('如何安全退出'),
+                      content: const SelectableText(
+                        '请先自己保管设备，稍后再点「重试退出」。如果仍然失败，请联系 ${SupportLinks.supportEmail}。请勿发送验证码。',
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(dialog),
+                          child: const Text('知道了'),
+                        ),
+                      ],
+                    ),
+                  ),
+                  child: const Text('获取帮助'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -691,7 +793,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     if (_resendSeconds > 0) {
       return '${_resendSeconds}s';
     }
-    return _hasSentCode
+    return _cooldowns.containsKey(_phone)
         ? '\u91cd\u65b0\u53d1\u9001'
         : '\u83b7\u53d6\u9a8c\u8bc1\u7801';
   }

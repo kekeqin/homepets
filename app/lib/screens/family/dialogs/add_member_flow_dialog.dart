@@ -1,9 +1,14 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/api_error_helper.dart';
 import '../../../core/ui/sprite_atlas.dart';
 import '../../../models/pet_artwork.dart';
+import '../../../providers/auth_provider.dart';
+import '../../../providers/family_creation_provider.dart';
+import '../../../services/family_service.dart';
 import '../../../widgets/app_modal_shell.dart';
 import '../../../widgets/pickstarpet_button.dart';
 import '../../home/task_panel_sprite_catalog.dart';
@@ -28,11 +33,42 @@ class SelectPetFlowResult {
   final String petName;
 }
 
-Future<AddMemberFlowResult?> showAddMemberFlowDialog(BuildContext context) {
+typedef FamilyEditorOwner = ({int? actor, int? family});
+
+Widget _guardEditor(FamilyEditorOwner? owner, Widget editor) {
+  if (owner == null) return editor;
+  return Consumer(
+    builder: (context, ref, _) {
+      ref.listen(
+        authProvider.select(
+          (s) => (s.user?.id, s.user?.familyId, s.user?.isAdmin),
+        ),
+        (_, current) {
+          if (current == (owner.actor, owner.family, true)) return;
+          final route = ModalRoute.of(context);
+          if (route != null && route.isActive) {
+            Navigator.of(context).removeRoute(route);
+          }
+        },
+      );
+      return editor;
+    },
+  );
+}
+
+Future<AddMemberFlowResult?> showAddMemberFlowDialog(
+  BuildContext context, {
+  FamilyEditorOwner? owner,
+  FamilyCreationDraft? creation,
+  Future<bool> Function(AddMemberFlowResult)? onSave,
+}) {
   return showDialog<AddMemberFlowResult>(
     context: context,
     barrierColor: const Color(0x4D5A3A21),
-    builder: (_) => const AddMemberFlowDialog(),
+    builder: (_) => _guardEditor(
+      owner,
+      AddMemberFlowDialog(creation: creation, onSave: onSave),
+    ),
   );
 }
 
@@ -66,23 +102,31 @@ Future<void> precacheAddMemberFlowAssets(BuildContext context) async {
 Future<SelectPetFlowResult?> showSelectPetFlowDialog(
   BuildContext context, {
   required String memberName,
+  FamilyEditorOwner? owner,
+  Future<void> Function(SelectPetFlowResult)? onSave,
 }) {
   return showDialog<SelectPetFlowResult>(
     context: context,
     barrierColor: const Color(0x4D5A3A21),
-    builder: (_) => SelectPetFlowDialog(memberName: memberName),
+    builder: (_) => _guardEditor(
+      owner,
+      SelectPetFlowDialog(memberName: memberName, onSave: onSave),
+    ),
   );
 }
 
 class AddMemberFlowDialog extends StatefulWidget {
-  const AddMemberFlowDialog({super.key});
+  const AddMemberFlowDialog({super.key, this.creation, this.onSave});
+  final FamilyCreationDraft? creation;
+  final Future<bool> Function(AddMemberFlowResult)? onSave;
 
   @override
   State<AddMemberFlowDialog> createState() => _MemberPetDialogState();
 }
 
 class SelectPetFlowDialog extends StatefulWidget {
-  const SelectPetFlowDialog({super.key, required this.memberName});
+  const SelectPetFlowDialog({super.key, required this.memberName, this.onSave});
+  final Future<void> Function(SelectPetFlowResult)? onSave;
 
   final String memberName;
 
@@ -96,7 +140,17 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
     _ => null,
   };
   bool get _addingMember => _memberName == null;
+  FamilyCreationDraft? get _creation => switch (widget) {
+    AddMemberFlowDialog(:final creation) => creation,
+    _ => null,
+  };
 
+  bool _saving = false;
+  bool _reviewOnly = false;
+  String? _saveError;
+  final _saveFailure = GlobalKey();
+  final _nicknameField = GlobalKey();
+  final _petNameField = GlobalKey();
   final _petNameFocusNode = FocusNode();
   late final _nicknameController = _addingMember
       ? TextEditingController()
@@ -146,7 +200,10 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
     });
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    if (_saving || _reviewOnly || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
     final nickname = _nicknameController?.text.trim();
     final petName = _petNameController.text.trim();
     if (nickname == '' || petName.isEmpty) {
@@ -154,21 +211,91 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
         _nicknameError = nickname == '' ? '成员昵称不能为空' : null;
         _petNameError = petName.isEmpty ? '宠物名字不能为空' : null;
       });
+      final focus = nickname == '' ? _nicknameFocusNode : _petNameFocusNode;
+      focus?.requestFocus();
+      _revealFocusedField(force: true);
       return;
     }
 
-    if (nickname == null) {
-      Navigator.of(
-        context,
-      ).pop(SelectPetFlowResult(petType: _selectedPetType, petName: petName));
+    if (widget case SelectPetFlowDialog(:final onSave)) {
+      await _save<SelectPetFlowResult>(
+        SelectPetFlowResult(petType: _selectedPetType, petName: petName),
+        onSave == null
+            ? null
+            : (result) async {
+                await onSave(result);
+                return true;
+              },
+      );
     } else {
-      Navigator.of(context).pop(
+      await _save(
         AddMemberFlowResult(
-          nickname: nickname,
+          nickname: nickname!,
           petType: _selectedPetType,
           petName: petName,
         ),
+        (widget as AddMemberFlowDialog).onSave,
       );
+    }
+  }
+
+  Future<void> _save<R extends Object>(
+    R result,
+    Future<bool> Function(R)? save,
+  ) async {
+    if (save != null) {
+      FocusScope.of(context).unfocus();
+      setState(() {
+        _saving = true;
+        _saveError = null;
+      });
+      try {
+        if (!await save(result)) {
+          if (!mounted) return;
+          if (_creation?.reviewRequested == true) {
+            Navigator.of(context).pop();
+            return;
+          }
+          setState(() {
+            _saving = false;
+            _reviewOnly = _creation?.requiresReview == true;
+          });
+          return;
+        }
+      } catch (error) {
+        debugPrint('保存家庭成员或宠物失败：${error.runtimeType}');
+        if (!mounted) return;
+        final message = friendlyApiErrorMessage(
+          error,
+          fallbackMessage: '请稍后重试',
+        );
+        setState(() {
+          _saving = false;
+          _reviewOnly = _creation?.requiresReview == true;
+          _saveError = _reviewOnly
+              ? '暂未收到确认，请先核对成员清单'
+              : FamilyService.saveUnconfirmed(error)
+              ? _addingMember
+                    ? '暂未收到确认，可重试或返回核对'
+                    : '暂未收到确认，请先核对家庭成员'
+              : '未保存 · $message';
+        });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final failure = _saveFailure.currentContext;
+          if (failure != null && failure.mounted) {
+            Scrollable.ensureVisible(failure);
+          }
+        });
+        return;
+      }
+    }
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isActive) return;
+    if (route.isCurrent) {
+      Navigator.of(context).pop(result);
+    } else {
+      Navigator.of(context).removeRoute(route);
     }
   }
 
@@ -180,22 +307,29 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
     if (_keyboardInset != previousInset) _revealFocusedField();
   }
 
-  void _revealFocusedField() {
-    if (_keyboardInset == 0) return;
+  void _revealFocusedField({bool force = false}) {
+    if (_keyboardInset == 0 && !force) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final nicknameFocused = _nicknameFocusNode?.hasFocus ?? false;
       final focus = nicknameFocused ? _nicknameFocusNode : _petNameFocusNode;
       if (focus == null || !focus.hasFocus) return;
-      final field = focus.context;
+      // Include validation text below the editable rectangle.
+      final field =
+          (nicknameFocused ? _nicknameField : _petNameField).currentContext;
       if (field == null || !field.mounted) return;
-      // 宠物名字框略靠上，给下方的确认按钮留出空间。
-      Scrollable.ensureVisible(field, alignment: nicknameFocused ? 0.5 : 0.25);
+      Scrollable.ensureVisible(field, alignment: nicknameFocused ? .9 : .5);
     });
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(builder: _buildDialog);
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_saving,
+    child: AbsorbPointer(
+      absorbing: _saving,
+      child: LayoutBuilder(builder: _buildDialog),
+    ),
+  );
 
   Widget _buildDialog(BuildContext context, BoxConstraints constraints) {
     final viewportHeight = MediaQuery.sizeOf(context).height;
@@ -204,7 +338,11 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
     final dialogWidth = dense ? 388.0 : 420.0;
     final heightFraction = dense && viewportHeight >= 600 ? 0.84 : 0.88;
     final availableHeight = constraints.maxHeight - _keyboardInset;
-    final scrollTitle = availableHeight < 180;
+    final scrollTitle =
+        availableHeight < 270 ||
+        (availableHeight < 360 &&
+            MediaQuery.textScalerOf(context).scale(16) > 20);
+    final pinActions = availableHeight >= 180;
     final contentPadding = dense
         ? const EdgeInsets.symmetric(horizontal: 16, vertical: 24)
         : const EdgeInsets.fromLTRB(22, 30, 22, 28);
@@ -247,7 +385,11 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
             _FamilyPageDialogBackground(
               child: Padding(
                 padding: scrollTitle
-                    ? const EdgeInsets.symmetric(horizontal: 16)
+                    ? EdgeInsets.symmetric(
+                        horizontal: 16,
+                        // Leave the transparent margin outside the scrollable form.
+                        vertical: pinActions ? maxDialogHeight * .05 : 0,
+                      )
                     : contentPadding,
                 child: Column(
                   mainAxisSize: keyboardOpen
@@ -260,13 +402,14 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
                       child: _buildForm(
                         dense,
                         scrollTitle ? heading : const [],
+                        pinActions,
                       ),
                     ),
                   ],
                 ),
               ),
             ),
-            if (_addingMember)
+            if (_addingMember && !_saving)
               Positioned(
                 top: 6,
                 right: 8,
@@ -282,88 +425,119 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
     );
   }
 
-  Widget _buildForm(bool dense, List<Widget> heading) {
-    return SingleChildScrollView(
+  Widget _buildForm(bool dense, List<Widget> heading, bool pinActions) {
+    final actions = Padding(
+      padding: EdgeInsets.symmetric(vertical: dense ? 6 : 8),
+      child: Center(child: _buildActions(dense)),
+    );
+    return Column(
       key: _addingMember
           ? const Key('family_add_member_content_scroll')
           : const Key('family_select_pet_content_scroll'),
-      physics: const ClampingScrollPhysics(),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          ...heading,
-          if (_addingMember) ...[
-            _SectionLabel(text: '成员名称', dense: dense),
-            SizedBox(height: dense ? 5 : 8),
-            _DialogFormControl(
-              dense: dense,
-              child: TextField(
-                key: const Key('family_add_member_nickname_field'),
-                controller: _nicknameController,
-                maxLength: 20,
-                focusNode: _nicknameFocusNode,
-                textInputAction: TextInputAction.next,
-                style: _addMemberInputTextStyle,
-                onChanged: (_) {
-                  if (_nicknameError != null) {
-                    setState(() => _nicknameError = null);
-                  }
-                },
-                decoration: _addMemberInputDecoration(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: SingleChildScrollView(
+            physics: const ClampingScrollPhysics(),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ...heading,
+                if (_addingMember) ...[
+                  _SectionLabel(text: '成员名称', dense: dense),
+                  SizedBox(height: dense ? 5 : 8),
+                  _DialogFormControl(
+                    key: _nicknameField,
+                    dense: dense,
+                    child: TextField(
+                      key: const Key('family_add_member_nickname_field'),
+                      controller: _nicknameController,
+                      maxLength: 20,
+                      focusNode: _nicknameFocusNode,
+                      textInputAction: TextInputAction.next,
+                      style: _addMemberInputTextStyle,
+                      onChanged: (_) {
+                        if (_nicknameError != null) {
+                          setState(() => _nicknameError = null);
+                        }
+                      },
+                      decoration: _addMemberInputDecoration(
+                        dense: dense,
+                        hintText: '小宝',
+                        errorText: _nicknameError,
+                      ),
+                    ),
+                  ),
+                  _DashedDivider(dense: dense),
+                  _SectionLabel(text: '选择宠物', dense: dense),
+                  SizedBox(height: dense ? 6 : 10),
+                ],
+                _PetOptionGrid(
                   dense: dense,
-                  hintText: '小宝',
-                  errorText: _nicknameError,
+                  selectedPetType: _selectedPetType,
+                  onSelect: _selectPetType,
                 ),
-              ),
+                SizedBox(height: dense ? 12 : 18),
+                _DashedDivider(dense: dense),
+                _SectionLabel(text: '宠物名字', dense: dense),
+                SizedBox(height: dense ? 5 : 8),
+                _DialogFormControl(
+                  key: _petNameField,
+                  dense: dense,
+                  child: TextField(
+                    key: _addingMember
+                        ? const Key('family_add_member_pet_name_field')
+                        : const Key('family_select_pet_name_field'),
+                    controller: _petNameController,
+                    focusNode: _petNameFocusNode,
+                    maxLength: 20,
+                    autofocus: !_addingMember,
+                    textInputAction: TextInputAction.done,
+                    style: _addMemberInputTextStyle,
+                    onChanged: (_) {
+                      if (_petNameError != null) {
+                        setState(() => _petNameError = null);
+                      }
+                    },
+                    onSubmitted: (_) => _submit(),
+                    decoration: _addMemberInputDecoration(
+                      dense: dense,
+                      hintText: '团团',
+                      errorText: _petNameError,
+                    ),
+                  ),
+                ),
+                if (_saveError case final message?)
+                  Semantics(
+                    key: _saveFailure,
+                    liveRegion: true,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        message,
+                        style: const TextStyle(
+                          color: Color(0xff952D20),
+                          fontFamily: 'sans-serif',
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                  ),
+                if (!pinActions) actions,
+              ],
             ),
-            _DashedDivider(dense: dense),
-            _SectionLabel(text: '选择宠物', dense: dense),
-            SizedBox(height: dense ? 6 : 10),
-          ],
-          _PetOptionGrid(
-            dense: dense,
-            selectedPetType: _selectedPetType,
-            onSelect: _selectPetType,
           ),
-          SizedBox(height: dense ? 12 : 18),
-          _DashedDivider(dense: dense),
-          _SectionLabel(text: '宠物名字', dense: dense),
-          SizedBox(height: dense ? 5 : 8),
-          _DialogFormControl(
-            dense: dense,
-            child: TextField(
-              key: _addingMember
-                  ? const Key('family_add_member_pet_name_field')
-                  : const Key('family_select_pet_name_field'),
-              controller: _petNameController,
-              focusNode: _petNameFocusNode,
-              maxLength: 20,
-              autofocus: !_addingMember,
-              textInputAction: TextInputAction.done,
-              style: _addMemberInputTextStyle,
-              onChanged: (_) {
-                if (_petNameError != null) {
-                  setState(() => _petNameError = null);
-                }
-              },
-              onSubmitted: (_) => _submit(),
-              decoration: _addMemberInputDecoration(
-                dense: dense,
-                hintText: '团团',
-                errorText: _petNameError,
-              ),
-            ),
-          ),
-          SizedBox(height: dense ? 8 : 18),
-          Center(child: _buildActions(dense)),
-        ],
-      ),
+        ),
+        if (pinActions) actions,
+      ],
     );
   }
 
   Widget _buildActions(bool dense) {
-    final cancelWidth = dense ? 96 : 112;
+    final cancelWidth = _addingMember
+        ? (dense ? 96 : 112)
+        : (dense ? 126 : 148);
     final submitWidth = dense ? 150 : 174;
     final height = dense ? 42.0 : 50.0;
     final submit = PickStarPetButton(
@@ -372,10 +546,17 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
           : const Key('family_select_pet_submit_button'),
       width: submitWidth.toDouble(),
       height: height,
-      label: _addingMember ? '确认添加' : '确认领养',
-      onPressed: _submit,
+      label: _saving
+          ? '保存中…'
+          : _reviewOnly
+          ? '回清单核对'
+          : (_addingMember ? '确认添加' : '确认领养'),
+      onPressed: _saving
+          ? null
+          : _reviewOnly
+          ? () => Navigator.of(context).pop()
+          : _submit,
     );
-    if (!_addingMember) return submit;
 
     return Row(
       mainAxisSize: MainAxisSize.min,
@@ -385,9 +566,9 @@ class _MemberPetDialogState<T extends StatefulWidget> extends State<T> {
           child: PickStarPetButton(
             width: cancelWidth.toDouble(),
             height: height,
-            label: '取消',
+            label: _addingMember ? '取消' : '稍后选择',
             variant: PickStarPetButtonVariant.secondary,
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: _saving ? null : () => Navigator.of(context).pop(),
           ),
         ),
         SizedBox(width: dense ? 10 : 12),
@@ -441,7 +622,11 @@ class _FamilyPageDialogBackground extends StatelessWidget {
 }
 
 class _DialogFormControl extends StatelessWidget {
-  const _DialogFormControl({required this.dense, required this.child});
+  const _DialogFormControl({
+    super.key,
+    required this.dense,
+    required this.child,
+  });
 
   final bool dense;
   final Widget child;
@@ -479,10 +664,11 @@ InputDecoration _addMemberInputDecoration({
   return InputDecoration(
     hintText: hintText,
     errorText: errorText,
+    errorMaxLines: 2,
     counterText: '',
     isDense: true,
     hintStyle: TextStyle(
-      color: _AddMemberPalette.ink.withValues(alpha: 0.38),
+      color: const Color(0xff78583F),
       fontSize: dense ? 15 : 16,
       fontWeight: FontWeight.w900,
     ),
@@ -551,8 +737,8 @@ class _DialogTitle extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              color: _AddMemberPalette.ink.withValues(alpha: 0.68),
-              fontSize: dense ? 9.5 : 11,
+              color: _AddMemberPalette.ink,
+              fontSize: dense ? 12 : 13,
               fontWeight: FontWeight.w800,
               height: 1.1,
             ),
@@ -661,7 +847,9 @@ class _PetOptionCard extends StatelessWidget {
             clipBehavior: Clip.none,
             children: [
               AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : const Duration(milliseconds: 180),
                 curve: Curves.easeOutCubic,
                 width: width,
                 height: height,

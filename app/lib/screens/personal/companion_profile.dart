@@ -24,34 +24,45 @@ class CompanionProfile extends StatefulWidget {
 }
 
 class _CompanionProfileState extends State<CompanionProfile> {
+  static const name = PersonalInput.name;
   late String draft = widget.name;
   bool editing = false;
   bool saving = false;
   bool conflict = false;
   String? error;
+  String? nameError;
+
+  bool get canSave =>
+      !saving &&
+      !conflict &&
+      name.error(draft) == null &&
+      name.normalize(draft) != widget.name;
 
   Future<void> save() async {
     final rename = widget.onRename;
-    if (saving || conflict || rename == null || draft.trim().isEmpty) return;
+    if (!canSave || rename == null) return;
     setState(() {
       saving = true;
       error = null;
+      nameError = null;
     });
     try {
-      await rename(draft.trim());
+      await rename(name.normalize(draft));
       if (mounted) Navigator.of(context).pop();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         saving = false;
         conflict = isPersonalConflict(e);
-        error = personalError(e);
+        nameError = personalFieldError(e, name);
+        if (nameError == null) error = personalError(e);
       });
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final firstDay = widget.adoptedOn;
     final text = Theme.of(context).textTheme;
     return PopScope(
@@ -70,10 +81,7 @@ class _CompanionProfileState extends State<CompanionProfile> {
               child: const Text('取消'),
             ),
             FilledButton(
-              onPressed:
-                  saving || draft.trim().isEmpty || draft.trim() == widget.name
-                  ? null
-                  : save,
+              onPressed: canSave ? save : null,
               child: Text(saving ? '保存中' : '保存名字'),
             ),
           ] else
@@ -88,14 +96,22 @@ class _CompanionProfileState extends State<CompanionProfile> {
               initialValue: widget.name,
               autofocus: true,
               readOnly: saving || conflict,
-              maxLength: 24,
-              onChanged: (value) => setState(() => draft = value),
-              decoration: personalFieldDecoration(labelText: '伙伴名字'),
+              onChanged: (value) => setState(() {
+                draft = value;
+                error = null;
+                nameError = null;
+              }),
+              decoration: personalFieldDecoration(context, labelText: '伙伴名字')
+                  .copyWith(
+                    counterText: name.counter(draft),
+                    errorText: name.error(draft) ?? nameError,
+                    errorMaxLines: 8,
+                  ),
             )
           else ...[
             DecoratedBox(
               decoration: BoxDecoration(
-                color: PersonalPalette.sage,
+                color: tones.sage,
                 borderRadius: BorderRadius.circular(16),
               ),
               child: Column(
@@ -106,9 +122,7 @@ class _CompanionProfileState extends State<CompanionProfile> {
                     child: Text(
                       widget.growth,
                       textAlign: TextAlign.center,
-                      style: text.titleSmall?.copyWith(
-                        color: PersonalPalette.pine,
-                      ),
+                      style: text.titleSmall?.copyWith(color: tones.pine),
                     ),
                   ),
                 ],
@@ -119,9 +133,7 @@ class _CompanionProfileState extends State<CompanionProfile> {
                 padding: const EdgeInsets.only(top: 16),
                 child: Text(
                   '我们相遇在 ${firstDay.year}年${firstDay.month}月${firstDay.day}日',
-                  style: text.bodyMedium?.copyWith(
-                    color: PersonalPalette.muted,
-                  ),
+                  style: text.bodyMedium?.copyWith(color: tones.muted),
                 ),
               ),
           ],

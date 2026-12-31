@@ -119,6 +119,12 @@ void main() {
     expect(notifier.state.isAuthenticated, isFalse);
     expect(notifier.state.user, isNull);
     expect(notifier.state.error, contains('本机登录信息'));
+    await notifier.sendSmsCode('13800000001');
+    expect(notifier.state.error, contains('本机登录信息'));
+    authService.failLogout = false;
+    await notifier.logout();
+    expect(notifier.state.error, isNull);
+    expect(authService.logoutCalls, 2);
   });
 
   test('服务端已注销后即使本地退出报错仍能正常结束并清理旧账号', () async {

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -48,6 +49,8 @@ class AuthState {
   final bool isInitialized;
   final User? user;
   final String? error;
+  final bool isClearingCredentials;
+  final bool needsLogoutRetry;
   final bool viewOnly;
 
   const AuthState({
@@ -56,6 +59,8 @@ class AuthState {
     this.isInitialized = false,
     this.user,
     this.error,
+    this.isClearingCredentials = false,
+    this.needsLogoutRetry = false,
     this.viewOnly = false,
   });
 
@@ -65,6 +70,7 @@ class AuthState {
     bool? isInitialized,
     Object? user = _unset,
     Object? error = _unset,
+    bool? isClearingCredentials,
     bool? viewOnly,
   }) {
     return AuthState(
@@ -73,6 +79,9 @@ class AuthState {
       isInitialized: isInitialized ?? this.isInitialized,
       user: identical(user, _unset) ? this.user : user as User?,
       error: identical(error, _unset) ? this.error : error as String?,
+      isClearingCredentials:
+          isClearingCredentials ?? this.isClearingCredentials,
+      needsLogoutRetry: needsLogoutRetry,
       viewOnly: viewOnly ?? this.viewOnly,
     );
   }
@@ -114,6 +123,11 @@ class AuthNotifier extends StateNotifier<AuthState> {
         return;
       }
       expiresAt = await _authService.getTokenExpiresAt();
+    } on PendingLogout {
+      if (!_isAuthRequestActive(version)) return;
+      state = const AuthState(isInitialized: true, isClearingCredentials: true);
+      await _endSession();
+      return;
     } catch (error) {
       debugPrint('登录凭据读取失败：${error.runtimeType}');
       if (_isAuthRequestActive(version)) {
@@ -174,16 +188,56 @@ class AuthNotifier extends StateNotifier<AuthState> {
     }
   }
 
-  Future<SmsCodeSendResult?> sendSmsCode(String phone) async {
+  // SMS limits use integer seconds. Ignore malformed or unbounded delays.
+  static int? _retrySeconds(Object error) {
+    if (error is! DioException || error.response?.statusCode != 429) {
+      return null;
+    }
+    final response = error.response!;
+    final body = response.data;
+    final detail = body is Map ? body['detail'] : null;
+    final delay = detail is Map ? detail['retry_after_seconds'] : null;
+    final header = response.headers['retry-after']?.firstOrNull;
+    for (final value in [delay, header]) {
+      final seconds = value is int
+          ? value
+          : int.tryParse(value?.toString() ?? '');
+      if (seconds != null && seconds > 0 && seconds <= Duration.secondsPerDay) {
+        return seconds;
+      }
+    }
+    return null;
+  }
+
+  Future<SmsCodeSendResult?> sendSmsCode(
+    String phone, {
+    bool Function()? stillEditing,
+    void Function(int seconds)? onCooldown,
+  }) async {
+    if (state.needsLogoutRetry || state.isClearingCredentials) return null;
     final version = _authRequestVersion;
     final request = ++_smsVersion;
-    bool current() => _isAuthRequestActive(version) && request == _smsVersion;
+    bool current() => request == _smsVersion && (stillEditing?.call() ?? true);
+    void rememberLimit(int? seconds) {
+      // Failed sign-ins also advance the auth version. The SMS was sent
+      // regardless, so its resend limit stays with the original form.
+      if (seconds != null &&
+          mounted &&
+          !state.isAuthenticated &&
+          !state.needsLogoutRetry &&
+          !state.isClearingCredentials) {
+        onCooldown?.call(seconds);
+      }
+    }
+
     state = state.copyWith(error: null);
     try {
       final result = await _authService.sendSmsCode(phone: phone);
-      return current() ? result : null;
+      rememberLimit(result.cooldownSeconds);
+      return _isAuthRequestActive(version) && current() ? result : null;
     } catch (error) {
-      if (!current()) return null;
+      rememberLimit(_retrySeconds(error));
+      if (!_isAuthRequestActive(version) || !current()) return null;
       state = state.copyWith(
         isInitialized: true,
         error: friendlyApiErrorMessage(
@@ -209,7 +263,12 @@ class AuthNotifier extends StateNotifier<AuthState> {
   Future<bool> _login({({String phone, String code})? sms}) async {
     if (state.isLoading) return false;
     final version = ++_authRequestVersion;
-    state = state.copyWith(isLoading: true, isInitialized: true, error: null);
+    state = state.copyWith(
+      isLoading: true,
+      isInitialized: true,
+      isClearingCredentials: false,
+      error: null,
+    );
     try {
       if (sms != null) {
         await _authService.login(phone: sms.phone, code: sms.code);
@@ -286,19 +345,34 @@ class AuthNotifier extends StateNotifier<AuthState> {
     return manual;
   }
 
-  Future<void> logout() => _endSession();
+  Future<void> logout() =>
+      state.isClearingCredentials ? Future.value() : _endSession();
 
   Future<void> _endSession({String? errorMessage}) async {
     final version = ++_authRequestVersion;
+    if (state.isAuthenticated || state.needsLogoutRetry) {
+      // Hide private data immediately, even when the platform write stalls.
+      state = AuthState(
+        isInitialized: true,
+        isClearingCredentials: true,
+        needsLogoutRetry: state.needsLogoutRetry,
+        error: state.needsLogoutRetry ? state.error : null,
+      );
+    }
+    var failed = false;
     try {
       await _authService.logout();
     } catch (error) {
       debugPrint('本机登录凭据清理失败：${error.runtimeType}');
-      // Hide the account even if the device did not confirm durable removal.
-      errorMessage ??= '无法确认本机登录信息已清除，请暂时不要将设备交给他人。';
+      failed = true;
+      errorMessage = '无法确认本机登录信息已清除，请重试。确认退出前，请不要将设备交给他人。';
     }
     if (_isAuthRequestActive(version)) {
-      state = AuthState(isInitialized: true, error: errorMessage);
+      state = AuthState(
+        isInitialized: true,
+        error: errorMessage,
+        needsLogoutRetry: failed,
+      );
     }
   }
 

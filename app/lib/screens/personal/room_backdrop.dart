@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 
+import 'room_layout.dart';
 import 'scenery.dart';
 
-/// The window ledge is at y=134, the desk at y=117. Never paint decorations
-/// above the two display areas: these spots belong to the player's collection.
+/// Decorations stay clear of the two surfaces reserved for the collection.
 void paintRoom(
   Canvas c, {
+  required RoomLayout room,
   required bool night,
   required bool seaside,
   required Color floor,
@@ -16,76 +17,100 @@ void paintRoom(
   final wall = seaside ? s(0xffb9e8d8, 0xff5f7794) : s(0xffffe2b2, 0xff776482);
   final edge = s(0xffdb8e62, 0xff955e66);
   final wood = s(0xfff7b97c, 0xffbc786b);
-  final glow = s(0xfffff4d4, 0xfff9ca93);
-  a.box(0, 0, 400, 225, 0, wall);
-  for (var i = 0; i < 12; i++) {
-    a.box(8.0 + 34 * i, 0, 14, 158, 0, const Color(0x12ffffff));
+  final width = room.width, height = room.height, y = room.floorY;
+  a.box(0, 0, width, height, 0, wall);
+  for (var x = 8.0; x < width; x += 34) {
+    a.box(x, 0, 14, y, 0, const Color(0x12ffffff));
   }
-  a.box(0, 154, 400, 71, 0, floor);
-  a.box(0, 149, 400, 6, 0, trim);
-  a.box(0, 155, 400, 4, 0, wood);
-  for (final y in const [175.0, 197.0]) {
-    a.line(0, y, 400, y, 1.7, edge.withValues(alpha: .23));
+  a.box(0, y + 5, width, height - y - 5, 0, floor);
+  a.box(0, y, width, 6, 0, trim);
+  a.box(0, y + 6, width, 4, 0, wood);
+  for (var row = y + 26; row < height - 8; row += 22) {
+    a.line(0, row, width, row, 1.7, edge.withValues(alpha: .23));
   }
+  final sill = room.window + const Offset(38, 135);
   a.path(
     Path()
-      ..moveTo(38, 135)
-      ..lineTo(155, 135)
-      ..lineTo(256, 218)
-      ..lineTo(76, 218)
+      ..moveTo(sill.dx, sill.dy)
+      ..lineTo(sill.dx + 117, sill.dy)
+      ..lineTo(sill.dx + 218, height - 7)
+      ..lineTo(sill.dx + 38, height - 7)
       ..close(),
     const Color(0x33fff7d7),
   );
-
+  final desk = room.desk;
   if (seaside) {
-    _shelves(a, edge, wood, trim);
+    a.at(desk.dx, desk.dy, 1, () => _shelves(a, edge, wood, trim));
   } else {
-    // A hanging print with a leaf, offset so even a tall lamp has room.
-    a.stroke(
-      Path()
-        ..moveTo(275, 55)
-        ..lineTo(295, 40)
-        ..lineTo(315, 55),
-      edge,
-      2,
-    );
-    a.dot(295, 40, 3, edge);
-    a.box(273, 54, 44, 37, 5, wood);
-    a.box(277, 58, 36, 29, 3, trim);
-    a.line(290, 82, 300, 65, 2.2, s(0xff579879, 0xff6a797a));
-    a.at(
-      291,
-      74,
-      1,
-      () => a.oval(0, 0, 4, 7, s(0xff5cb87e, 0xff587875)),
-      turn: -.62,
-    );
-    a.at(
-      301,
-      73,
-      1,
-      () => a.oval(0, 0, 4, 8, s(0xff9bd383, 0xff759480)),
-      turn: .86,
-    );
-    a.dot(304, 64, 2.8, s(0xffffa258, 0xffffca8b));
-    a.stroke(
-      Path()
-        ..moveTo(185, -6)
-        ..quadraticBezierTo(219, 38, 268, -6),
-      edge,
-      1.6,
-    );
-    for (final (x, y) in const [
-      (196.0, 5.0),
-      (215.0, 14.0),
-      (235.0, 14.0),
-      (254.0, 5.0),
-    ]) {
-      a.dot(x, y, 7, const Color(0x34fffbb8));
-      a.dot(x, y, 4, const Color(0xfffffaaf));
-    }
+    a.at(desk.dx, desk.dy, 1, () => _print(a, edge, wood, trim));
+    a.at(room.extraWidth / 2, 0, 1, () => _lights(a, edge));
   }
-  _window(a, seaside, trim, wood, edge);
+  final window = room.window;
+  a.at(window.dx, window.dy, 1, () {
+    _window(a, seaside, trim, wood, edge);
+    if (window.dy > 1) {
+      a.line(0, 0, 172, 0, 5, edge);
+      a.dot(172, 0, 5, wood);
+    }
+  });
+  a.at(desk.dx, desk.dy, 1, () => _cabinet(a, edge, wood, trim));
+  final rug = room.carpet;
+  a.at(rug.dx, rug.dy, 1, () => _carpet(a, seaside, trim));
+}
+
+void _print(Scenery a, Color edge, Color wood, Color trim) {
+  final s = a.shade;
+  a.stroke(
+    Path()
+      ..moveTo(275, 55)
+      ..lineTo(295, 40)
+      ..lineTo(315, 55),
+    edge,
+    2,
+  );
+  a.dot(295, 40, 3, edge);
+  a.box(273, 54, 44, 37, 5, wood);
+  a.box(277, 58, 36, 29, 3, trim);
+  a.line(290, 82, 300, 65, 2.2, s(0xff579879, 0xff6a797a));
+  a.at(
+    291,
+    74,
+    1,
+    () => a.oval(0, 0, 4, 7, s(0xff5cb87e, 0xff587875)),
+    turn: -.62,
+  );
+  a.at(
+    301,
+    73,
+    1,
+    () => a.oval(0, 0, 4, 8, s(0xff9bd383, 0xff759480)),
+    turn: .86,
+  );
+  a.dot(304, 64, 2.8, s(0xffffa258, 0xffffca8b));
+}
+
+void _lights(Scenery a, Color edge) {
+  a.stroke(
+    Path()
+      ..moveTo(185, -6)
+      ..quadraticBezierTo(219, 38, 268, -6),
+    edge,
+    1.6,
+  );
+  for (final (x, y) in const [
+    (196.0, 5.0),
+    (215.0, 14.0),
+    (235.0, 14.0),
+    (254.0, 5.0),
+  ]) {
+    a.dot(x, y, 7, const Color(0x34fffbb8));
+    a.dot(x, y, 4, const Color(0xfffffaaf));
+  }
+}
+
+void _cabinet(Scenery a, Color edge, Color wood, Color trim) {
+  final s = a.shade;
+  final glow = s(0xfffff4d4, 0xfff9ca93);
   a.box(307, 147, 10, 21, 4, edge);
   a.box(378, 147, 10, 21, 4, edge);
   a.box(302, 116, 91, 43, 6, wood);
@@ -104,7 +129,7 @@ void paintRoom(
   a.box(298, 115, 99, 5, 2.5, wood);
   a.line(370, 93, 370, 113, 4, edge);
   a.box(360, 111, 20, 5, 2.5, edge);
-  a.dot(370, 93, 24, glow.withValues(alpha: night ? .32 : .16));
+  a.dot(370, 93, 24, glow.withValues(alpha: a.night ? .32 : .16));
   a.path(
     Path()
       ..moveTo(354, 99)
@@ -118,7 +143,10 @@ void paintRoom(
       ..close(),
     s(0xfffff2bb, 0xffffdd8e),
   );
+}
 
+void _carpet(Scenery a, bool seaside, Color trim) {
+  final s = a.shade;
   final carpet = seaside
       ? s(0xff5bc1bf, 0xff457589)
       : s(0xffffa88f, 0xffc4797b);

@@ -1,6 +1,7 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/screens/personal/outfit_art.dart';
@@ -42,6 +43,8 @@ void main() {
   late List<String> actions;
   late List<String?> writeSpaces;
   late void Function(Map<String, dynamic> change) refreshHome;
+  late VoidCallback failHome;
+  late ValueChanged<int?> updateDestination;
 
   Future<void> render(
     WidgetTester tester, {
@@ -52,8 +55,14 @@ void main() {
     String? companionId,
     double scale = 1,
     bool? shop,
+    WardrobeCategory? initial,
+    WardrobePreview? preview,
+    int? preferredDestination,
+    ValueChanged<int>? onPreviewDestination,
+    ValueChanged<int>? onDestination,
+    Size size = const Size(320, 570),
   }) async {
-    tester.view.physicalSize = const Size(320, 570);
+    tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     actions = [];
@@ -81,9 +90,15 @@ void main() {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final provider = StateProvider<AsyncValue<Json>>((_) => AsyncData(home));
-    refreshHome = (change) => container
-        .read(provider.notifier)
-        .update((previous) => AsyncData({...previous.requireValue, ...change}));
+    var latest = home;
+    refreshHome = (change) {
+      latest = {...latest, ...change};
+      container.read(provider.notifier).state = AsyncData(latest);
+    };
+    failHome = () => container.read(provider.notifier).state = AsyncError(
+      Exception('刷新失败'),
+      StackTrace.current,
+    );
     await tester.pumpWidget(
       UncontrolledProviderScope(
         container: container,
@@ -98,29 +113,38 @@ void main() {
             body: SingleChildScrollView(
               padding: const EdgeInsets.all(16),
               child: StatefulBuilder(
-                builder: (context, update) => PersonalWardrobe(
-                  homeProvider: provider,
-                  shelf: shelf,
-                  shop: shop,
-                  onCoat: (h, coat) async =>
-                      actions.add('${h['companion_id']}/$coat'),
-                  onEgg: (h, selection) async =>
-                      actions.add('${h['companion_id']}/$selection'),
-                  onTravel: () => actions.add('travel'),
-                  onShop: () => actions.add('shop'),
-                  onShelf: (next) => update(() => shelf = next),
-                  scene: (_, _) => const SizedBox(height: 250),
-                  onEquip: (item, wear, space) async {
-                    actions.add('equip/${item['id']}/$wear');
-                    writeSpaces.add(space);
-                  },
-                  onRedeem: (item, wear, space) async {
-                    actions.add('redeem/${item['id']}/$wear');
-                    writeSpaces.add(space);
-                  },
-                  onPay: () async => actions.add('member'),
-                  onStory: (_) async => actions.add('story'),
-                ),
+                builder: (context, update) {
+                  updateDestination = (next) =>
+                      update(() => preferredDestination = next);
+                  return PersonalWardrobe(
+                    homeProvider: provider,
+                    shelf: shelf,
+                    shop: shop,
+                    initialCategory: initial,
+                    preview: preview,
+                    preferredDestination: preferredDestination,
+                    onPreviewDestination: onPreviewDestination,
+                    onDestination: onDestination,
+                    onCoat: (h, coat) async =>
+                        actions.add('${h['companion_id']}/$coat'),
+                    onEgg: (h, selection) async =>
+                        actions.add('${h['companion_id']}/$selection'),
+                    onTravel: () => actions.add('travel'),
+                    onShop: () => actions.add('shop'),
+                    onShelf: (next) => update(() => shelf = next),
+                    scene: (_, _) => const SizedBox(height: 250),
+                    onEquip: (item, wear, space) async {
+                      actions.add('equip/${item['id']}/$wear');
+                      writeSpaces.add(space);
+                    },
+                    onRedeem: (item, wear, space) async {
+                      actions.add('redeem/${item['id']}/$wear');
+                      writeSpaces.add(space);
+                    },
+                    onPay: () async => actions.add('member'),
+                    onStory: (_) async => actions.add('story'),
+                  );
+                },
               ),
             ),
           ),
@@ -136,6 +160,32 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('矮横屏分类靠左，首件商品的价格和状态不依赖竖向滚动', (tester) async {
+    await render(tester, scale: 1.3, shop: true, size: const Size(568, 320));
+    await tester.pumpAndSettle();
+    final category = tester.getRect(find.text('家具'));
+    final product = tester.getRect(find.text('旅行软帽'));
+    expect(product.left, greaterThan(category.right));
+    expect(product.top, lessThan(54));
+    expect(tester.getBottomLeft(find.text('今日推荐')).dy, lessThanOrEqualTo(154));
+    await tapLabel(tester, '家具');
+    expect(tester.getTopLeft(find.text('陶土茶杯')).dy, lessThan(54));
+    await tapLabel(tester, '看装扮');
+    expect(find.text('收起预览'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('大字时从外部打开背包分类，当前分类完整可见', (tester) async {
+    await render(tester, scale: 2, shop: false, initial: WardrobeCategory.egg);
+    await tester.pumpAndSettle();
+    final selected = find.text('小伙伴').first;
+    expect(tester.getRect(selected).right, lessThanOrEqualTo(304));
+    expect(selected.hitTestable(), findsOneWidget);
+    await tapLabel(tester, '配色');
+    expect(tester.getRect(find.text('配色').first).right, lessThanOrEqualTo(304));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('窄屏大字可从空衣柜进入免费小铺，预览显示还差的星星', (tester) async {
     await render(tester, scale: 2);
     await tapLabel(tester, '逛逛免费小铺');
@@ -145,6 +195,32 @@ void main() {
     expect(tester.widget<FilledButton>(short).onPressed, isNull);
     expect(actions, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('商店和背包点击试穿不触发系统音效或振动', (tester) async {
+    final feedback = <String>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemSound.play' ||
+          call.method == 'HapticFeedback.vibrate') {
+        feedback.add(call.method);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    for (final shop in [true, false]) {
+      await render(tester, shop: shop, owned: ['cap']);
+      await tapLabel(tester, '旅行软帽');
+      expect(find.byTooltip('结束预览'), findsOneWidget);
+      expect(actions, isEmpty);
+      expect(feedback, isEmpty, reason: '点击预览');
+      await tester.tap(find.byTooltip('结束预览'));
+      await tester.pumpAndSettle();
+      expect(feedback, isEmpty, reason: '关闭预览');
+      await tester.pumpWidget(const SizedBox());
+    }
   });
 
   testWidgets('试穿能看清会换下哪件，也可以一次兑换并应用', (tester) async {
@@ -255,6 +331,48 @@ void main() {
     }
   });
 
+  testWidgets('小屏大字第一屏可看清商品、价格与状态，分类不落单', (tester) async {
+    await render(tester, shop: true, stars: 0, companionId: 'one', scale: 1.6);
+    final bottom = tester.getBottomLeft(find.text('8 颗星星')).dy;
+    expect(bottom, lessThan(360));
+    for (final label in ['旅行软帽', '今日推荐', '还差 8 颗']) {
+      expect(tester.getBottomLeft(find.text(label)).dy, lessThan(360));
+    }
+    expect(
+      tester.getTopLeft(find.text('旅行')).dy,
+      tester.getTopLeft(find.text('家具')).dy,
+    );
+    await tapLabel(tester, '旅行软帽');
+    expect(find.text('还差 8 颗星星'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('货架分别展示推荐、星星差额、会员和已拥有状态', (tester) async {
+    await render(tester, shop: true, stars: 0, companionId: 'one', scale: 1.6);
+    expect(find.text('今日推荐'), findsOneWidget);
+    expect(find.text('今日可换'), findsNothing);
+    expect(find.text('还差 8 颗'), findsOneWidget);
+    expect(find.text('会员专享'), findsOneWidget);
+    refreshHome({'stars': 7});
+    await tester.pump();
+    expect(find.text('还差 1 颗'), findsOneWidget);
+    refreshHome({'stars': 8});
+    await tester.pump();
+    expect(find.text('可兑换'), findsOneWidget);
+    refreshHome({'premium': true, 'stars': 12});
+    await tester.pump();
+    expect(find.text('可兑换'), findsNWidgets(2));
+    refreshHome({
+      'premium': false,
+      'owned': ['cap'],
+    });
+    await tester.pump();
+    expect(find.text('已收藏'), findsOneWidget);
+    expect(find.text('会员专享'), findsOneWidget);
+    expect(find.text('可兑换'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('商店可免费预览配色、查看会员旅程，未确认前不消耗星星', (tester) async {
     await render(tester, shop: true, scale: 2, companionId: 'one', stars: 12);
     expect(find.text('今日推荐'), findsOneWidget);
@@ -277,6 +395,168 @@ void main() {
     await tapLabel(tester, '去今天攒能量');
     expect(actions.last, 'travel');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('旅行预览随横竖屏和分类保留，换伙伴或跨日后回到庭院', (tester) async {
+    await render(
+      tester,
+      shop: true,
+      companionId: 'first',
+      initial: WardrobeCategory.travel,
+      size: const Size(390, 844),
+    );
+    await tapLabel(tester, '潮汐书屋');
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pumpAndSettle();
+    expect(find.text('查看会员'), findsOneWidget);
+    await tapLabel(tester, '家具');
+    await tapLabel(tester, '旅行');
+    expect(find.text('查看会员'), findsOneWidget);
+    refreshHome({'premium': true, 'energy': 1});
+    await tester.pumpAndSettle();
+    expect(find.text('确认旅行地点'), findsOneWidget);
+    expect(find.textContaining('海边书屋'), findsOneWidget);
+    refreshHome({'companion_id': 'second'});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('院子里'), findsOneWidget);
+    await tapLabel(tester, '潮汐书屋');
+    refreshHome({'day': '2026-12-29'});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('院子里'), findsOneWidget);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('会员页返回后刷新失败，重试恢复原来的旅行预览和未提交的配色', (tester) async {
+    await render(tester, shop: true, preview: WardrobePreview());
+    await tapLabel(tester, '配色');
+    await tapLabel(tester, '蜜桃橘');
+    await tapLabel(tester, '旅行');
+    await tapLabel(tester, '潮汐书屋');
+    await tapLabel(tester, '查看会员');
+    failHome();
+    await tester.pumpAndSettle();
+    expect(find.text('旅行'), findsNothing);
+    refreshHome({'premium': true, 'energy': 1});
+    await tester.pumpAndSettle();
+    expect(find.textContaining('海边书屋'), findsOneWidget);
+    expect(find.text('确认旅行地点'), findsOneWidget);
+    await tapLabel(tester, '配色');
+    expect(find.text('使用蜜桃橘'), findsOneWidget);
+    failHome();
+    await tester.pumpAndSettle();
+    refreshHome({'coat': 'cream'});
+    await tester.pumpAndSettle();
+    expect(find.text('正在使用奶油白'), findsOneWidget);
+    expect(actions, ['member']);
+  });
+
+  testWidgets('刷新失败后换伙伴或跨日，旧分类和未保存的试色都不会恢复', (tester) async {
+    await render(
+      tester,
+      shop: false,
+      companionId: 'first',
+      initial: WardrobeCategory.egg,
+      preview: WardrobePreview(),
+    );
+    for (final change in [
+      {'companion_id': 'second'},
+      {'day': '2026-12-29'},
+    ]) {
+      expect(find.text('小伙伴的蛋'), findsOneWidget);
+      await tapLabel(tester, '配色');
+      expect(find.text('正在使用奶莓粉'), findsOneWidget);
+      await tapLabel(tester, '蜜桃橘');
+      failHome();
+      await tester.pumpAndSettle();
+      refreshHome(change);
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('小伙伴的蛋'), findsOneWidget);
+    await tapLabel(tester, '配色');
+    expect(find.text('正在使用奶莓粉'), findsOneWidget);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('同日切换账号时，缺少伙伴编号的旧数据也不会沿用上个账号的试色或地点', (tester) async {
+    final preview = WardrobePreview();
+    await render(
+      tester,
+      shop: true,
+      initial: WardrobeCategory.travel,
+      preview: preview,
+    );
+    await tapLabel(tester, '潮汐书屋');
+    await tapLabel(tester, '配色');
+    await tapLabel(tester, '奶油白');
+    await render(
+      tester,
+      shop: true,
+      initial: WardrobeCategory.travel,
+      preview: preview,
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('院子里'), findsOneWidget);
+    await tapLabel(tester, '配色');
+    expect(find.text('正在使用奶莓粉'), findsOneWidget);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('确认页改选地点后同步预览，只有明确点击才打开会员或确认出发', (tester) async {
+    final previews = <int>[];
+    await render(
+      tester,
+      shop: true,
+      initial: WardrobeCategory.travel,
+      preferredDestination: 1,
+      onPreviewDestination: (place) {
+        previews.add(place);
+        updateDestination(place);
+      },
+      onDestination: (place) => actions.add('confirm/$place'),
+    );
+    refreshHome({'energy': 1});
+    await tester.pumpAndSettle();
+    expect(find.text('查看会员'), findsOneWidget);
+    await tapLabel(tester, '雨后庭院');
+    expect(previews, [0]);
+    expect(actions, isEmpty);
+    await tapLabel(tester, '确认旅行地点');
+    expect(actions, ['confirm/0']);
+    updateDestination(1);
+    await tester.pumpAndSettle();
+    expect(find.text('查看会员'), findsOneWidget);
+    expect(previews, [0]);
+    expect(actions, ['confirm/0']);
+    await tapLabel(tester, '查看会员');
+    refreshHome({'premium': true});
+    await tester.pumpAndSettle();
+    expect(actions, ['confirm/0', 'member']);
+    await tapLabel(tester, '确认旅行地点');
+    expect(actions, ['confirm/0', 'member', 'confirm/1']);
+    updateDestination(null);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('院子里'), findsOneWidget);
+    await tapLabel(tester, '潮汐书屋');
+    expect(previews, [0, 1]);
+    expect(actions, ['confirm/0', 'member', 'confirm/1']);
+  });
+
+  testWidgets('试色在旋转和切分类时保留，服务器上的配色变化会替换旧预览', (tester) async {
+    await render(tester, shop: true, companionId: 'first');
+    await tapLabel(tester, '配色');
+    await tapLabel(tester, '奶油白');
+    tester.view.physicalSize = const Size(844, 390);
+    await tester.pumpAndSettle();
+    expect(find.text('使用奶油白'), findsOneWidget);
+    await tapLabel(tester, '家具');
+    await tapLabel(tester, '配色');
+    expect(find.text('使用奶油白'), findsOneWidget);
+    await tapLabel(tester, '衣服');
+    refreshHome({'coat': 'peach'});
+    await tester.pumpAndSettle();
+    await tapLabel(tester, '配色');
+    expect(find.text('正在使用蜜桃橘'), findsOneWidget);
+    expect(actions, isEmpty);
   });
 
   testWidgets('背包只显示已拥有物品，保留换绑进度，孵出后可随行或休息', (tester) async {

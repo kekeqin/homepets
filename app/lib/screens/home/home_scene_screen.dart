@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../providers/auth_provider.dart';
 import '../../providers/family_provider.dart';
+import '../../services/companion_routine.dart';
 
 import 'game/home_scene_game.dart';
 import 'home_scene_flame_view.dart';
@@ -47,23 +48,33 @@ class _HomeSceneScreenState extends ConsumerState<HomeSceneScreen> {
     final household = ref.watch(
       authProvider.select((state) => (state.user?.id, state.user?.familyId)),
     );
-    final width = MediaQuery.sizeOf(context).width;
+    final media = MediaQuery.of(context);
+    final routine = ref
+        .watch(companionRoutineProvider(household.$1))
+        .valueOrNull;
+    final width = media.size.width;
     final device = width >= 900
         ? HomeSceneDevice.tablet
         : HomeSceneDevice.mobile;
 
     // Keep the floor and its tap targets clear of system navigation.
-    return ColoredBox(
-      color: const Color(0xFFE77F48),
-      child: SafeArea(
-        top: false,
-        maintainBottomViewPadding: true,
-        child: HomeSceneFlameView(
-          key: ValueKey(household),
-          device: device,
-          openTasksPanelOnStart: widget.openTasksPanelOnStart,
-          openFamilyPanelOnStart: widget.openFamilyPanelOnStart,
-          openShopPanelOnStart: widget.openShopPanelOnStart,
+    return MediaQuery(
+      data: media.copyWith(
+        disableAnimations:
+            media.disableAnimations || routine?.reducedMotion == true,
+      ),
+      child: ColoredBox(
+        color: const Color(0xFFE77F48),
+        child: SafeArea(
+          top: false,
+          maintainBottomViewPadding: true,
+          child: HomeSceneFlameView(
+            key: ValueKey(household),
+            device: device,
+            openTasksPanelOnStart: widget.openTasksPanelOnStart,
+            openFamilyPanelOnStart: widget.openFamilyPanelOnStart,
+            openShopPanelOnStart: widget.openShopPanelOnStart,
+          ),
         ),
       ),
     );

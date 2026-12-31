@@ -23,6 +23,7 @@ class MonthlyPostcard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final number = DateTime.tryParse('${month['month']}-01')?.month ?? 3;
     final prizes = (month['rewards'] as List).cast<Json>();
     final target = prizes.isEmpty ? 28 : prizes.last['target'] as int;
@@ -34,7 +35,7 @@ class MonthlyPostcard extends StatelessWidget {
       onTap: onOpen,
       excludeSemantics: true,
       child: Material(
-        color: PersonalPalette.surface,
+        color: tones.surface,
         borderRadius: BorderRadius.circular(24),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -77,9 +78,9 @@ class MonthlyPostcard extends StatelessWidget {
                     minHeight: 9,
                     color: scene.night && !stacked
                         ? PersonalPalette.energy
-                        : PersonalPalette.pine,
+                        : tones.pine,
                     backgroundColor: stacked
-                        ? PersonalPalette.sage
+                        ? tones.sage
                         : const Color(0xb3ffffff),
                     borderRadius: BorderRadius.circular(9),
                     stopIndicatorRadius: 0,
@@ -140,18 +141,15 @@ class MonthlyPostcard extends StatelessWidget {
                       children: [
                         Text(
                           '活动至 ${month['end']}',
-                          style: const TextStyle(
-                            color: PersonalPalette.muted,
-                            fontSize: 13,
-                          ),
+                          style: TextStyle(color: tones.muted, fontSize: 13),
                         ),
                         Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             if (ready > 0) ...[
-                              const Icon(
+                              Icon(
                                 Icons.redeem_rounded,
-                                color: PersonalPalette.pine,
+                                color: tones.pine,
                                 size: 20,
                               ),
                               const SizedBox(width: 5),
@@ -159,15 +157,15 @@ class MonthlyPostcard extends StatelessWidget {
                             Flexible(
                               child: Text(
                                 label,
-                                style: const TextStyle(
-                                  color: PersonalPalette.pine,
+                                style: TextStyle(
+                                  color: tones.pine,
                                   fontWeight: FontWeight.w800,
                                 ),
                               ),
                             ),
-                            const Icon(
+                            Icon(
                               Icons.chevron_right_rounded,
-                              color: PersonalPalette.pine,
+                              color: tones.pine,
                               size: 20,
                             ),
                           ],

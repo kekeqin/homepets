@@ -5,11 +5,62 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/services/auth_service.dart';
+import 'package:pickstarpet/screens/personal/personal_theme.dart';
+import 'package:pickstarpet/services/companion_routine.dart';
 import 'package:pickstarpet/screens/profile/legal_info_screen.dart';
 import 'package:pickstarpet/screens/home/delete_account_dialog.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final kind in [LegalInfoKind.privacy, LegalInfoKind.accountDelete]) {
+    testWidgets('当前个人账号的夜间柔光适用于 ${kind.name}，不影响家庭页', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final now = DateTime.now();
+      final time = now.hour * 60 + now.minute;
+      final settings = CompanionRoutine(
+        softNight: true,
+        bed: (time + 1320) % 1440,
+        wake: (time + 360) % 1440,
+      );
+      Widget page(bool personal) => ProviderScope(
+        overrides: [
+          authServiceProvider.overrideWithValue(_AccountService()),
+          companionRoutineProvider(8).overrideWith((_) async => settings),
+        ],
+        child: MaterialApp(
+          home: LegalInfoScreen(kind: kind, personal: personal),
+        ),
+      );
+      await tester.pumpWidget(page(true));
+      await tester.pumpAndSettle();
+      const night = PersonalSurfaces(softNight: true);
+      expect(
+        tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
+        night.paper,
+      );
+      expect(
+        tester.widget<AppBar>(find.byType(AppBar)).backgroundColor,
+        night.paper,
+      );
+      expect(
+        PersonalSurfaces.of(tester.element(find.byType(Card))).softNight,
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(page(false));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
+        const Color(0xfffdf6e3),
+      );
+      expect(
+        PersonalSurfaces.of(tester.element(find.byType(AppBar))).softNight,
+        isFalse,
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
 
   for (final personal in [false, true]) {
     testWidgets('${personal ? "个人" : "家庭"}入口核对专属 ID 和短信后注销并退出当前账号', (

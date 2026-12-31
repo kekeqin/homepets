@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pickstarpet/screens/personal/companion_backdrop.dart';
 import 'package:pickstarpet/screens/personal/companion_day.dart';
+import 'package:pickstarpet/screens/personal/journey_archive.dart';
 import 'package:pickstarpet/screens/personal/journey_story.dart';
 import 'package:pickstarpet/screens/personal/journey_tile.dart';
 import 'package:pickstarpet/screens/personal/personal_dialogs.dart';
@@ -24,6 +25,23 @@ final _trip = <String, dynamic>{
   'answers': ['听听它记住了什么', '把海螺轻轻放回岸边'],
   'answer': null,
 };
+
+const _journal = PrivateJournal(proof: 'owner-proof', companionId: 'companion');
+
+class _ArchiveApi extends Fake implements PersonalService {
+  final pages = <int>[];
+
+  @override
+  Future<Json> archive(int before) async {
+    pages.add(before);
+    return {
+      'journeys': [
+        {..._trip, 'id': before - 1, 'title': '故事$before', 'read': true},
+      ],
+      'next_before': before - 1,
+    };
+  }
+}
 
 class _JournalApi extends Fake implements PersonalService {
   final saved = <Json>[];
@@ -48,7 +66,12 @@ class _JournalApi extends Fake implements PersonalService {
   }
 
   @override
-  Future<JournalSnapshot> moods(String proof, {String? journalKey}) async {
+  Future<JournalSnapshot> moods(
+    String proof, {
+    String? journalKey,
+    String? companionId,
+  }) async {
+    expect(companionId, 'companion');
     expect(journalKey, reads == 0 ? null : currentKey);
     reads++;
     if (expired) throw expiredProof;
@@ -62,7 +85,13 @@ class _JournalApi extends Fake implements PersonalService {
   }
 
   @override
-  Future<void> erase(String path, String proof, {String? journalKey}) async {
+  Future<void> erase(
+    String path,
+    String proof, {
+    String? journalKey,
+    String? companionId,
+  }) async {
+    expect(companionId, 'companion');
     expect(journalKey, currentKey);
     if (expired) throw expiredProof;
     if (path == '/moods') {
@@ -73,10 +102,12 @@ class _JournalApi extends Fake implements PersonalService {
   }
 
   @override
-  Future<Json> post(String path, [Json? data, String? proof]) async {
-    expect(path, '/moods');
+  Future<void> saveMood(String proof, String companionId, Json data) async {
+    const path = '/moods';
+    expect(companionId, 'companion');
+    expect(data['journal_key'], currentKey);
     expect(proof, 'owner-proof');
-    attempts.add(data!);
+    attempts.add(data);
     if (rejectSave) {
       final request = RequestOptions(path: path);
       throw DioException(
@@ -98,7 +129,6 @@ class _JournalApi extends Fake implements PersonalService {
         type: DioExceptionType.receiveTimeout,
       );
     }
-    return {};
   }
 }
 
@@ -113,12 +143,88 @@ Widget _shell(Widget child, {double scale = 1}) => MaterialApp(
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
+  testWidgets('更早的旅行只读后不重载，等待故事时可翻页且忽略迟到的故事', (tester) async {
+    final api = _ArchiveApi();
+    final pending = Completer<void>();
+    final shown = <String>[];
+    var opened = 0;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [personalServiceProvider.overrideWithValue(api)],
+        child: MaterialApp(
+          home: JourneyArchive(
+            account: null,
+            before: 10,
+            onRead: (trip, changed, stillHere) async {
+              opened++;
+              if (opened == 1) await pending.future;
+              if (stillHere()) shown.add(trip['title']);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<void> press(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    await press('故事10');
+    await press('故事10');
+    expect(opened, 1);
+    await press('下一页');
+    await press('故事9');
+    expect(shown, ['故事9']);
+    await press('上一页');
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(shown, ['故事9']);
+    expect(api.pages, [10, 9, 10]);
+  });
+
+  for (final mode in ['已回应', '回执丢失', '冲突']) {
+    testWidgets('更早的旅行$mode时只重载当前页一次', (tester) async {
+      final api = _ArchiveApi();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [personalServiceProvider.overrideWithValue(api)],
+          child: MaterialApp(
+            home: JourneyArchive(
+              account: null,
+              before: 10,
+              onRead: (trip, changed, stillHere) async {
+                if (mode == '冲突') {
+                  final options = RequestOptions(path: '/read');
+                  throw DioException(
+                    requestOptions: options,
+                    response: Response(
+                      requestOptions: options,
+                      statusCode: 409,
+                    ),
+                  );
+                }
+                changed();
+                changed();
+                if (mode == '回执丢失') throw TimeoutException('回应超时');
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('故事10'));
+      await tester.pumpAndSettle();
+      expect(api.pages, [10, 10]);
+    });
+  }
+
   testWidgets('保存回执丢失时保留草稿，手动重试确认同一条心情', (tester) async {
     final api = _JournalApi()..loseReply = true;
     await tester.pumpWidget(
       ProviderScope(
         overrides: [personalServiceProvider.overrideWithValue(api)],
-        child: _shell(const PrivateJournal(proof: 'owner-proof')),
+        child: _shell(_journal),
       ),
     );
     await tester.pumpAndSettle();
@@ -140,26 +246,23 @@ void main() {
     expect(find.text('今晚的心情'), findsOneWidget);
   });
 
-  testWidgets('旧服务没有返回手记标识时，丢失回执后不会重复投递', (tester) async {
+  testWidgets('旧服务没有返回手记标识时，不展示正文，也不能保存或清空', (tester) async {
     final api = _JournalApi()
       ..currentKey = null
-      ..loseReply = true;
+      ..saved.add({'mood': '期待', 'note': '没有归属的文字'});
     await tester.pumpWidget(
       ProviderScope(
         overrides: [personalServiceProvider.overrideWithValue(api)],
-        child: _shell(const PrivateJournal(proof: 'owner-proof')),
+        child: _shell(_journal),
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('记心情'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('开心'));
-    await tester.pump();
-    await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
-    expect(api.attempts, hasLength(1));
-    expect(api.attempts.single.containsKey('submission_id'), isFalse);
-    expect(find.text('重试保存心情'), findsNothing);
+    expect(find.text('伙伴已更新，请重新打开手记'), findsOneWidget);
+    expect(find.text('没有归属的文字'), findsNothing);
+    expect(find.byTooltip('删除这条心情'), findsNothing);
+    expect(find.byTooltip('清空心情'), findsNothing);
+    expect(find.text('记心情'), findsNothing);
+    expect(api.attempts, isEmpty);
   });
 
   testWidgets('取消编辑或清空确认时保留已加载的心情', (tester) async {
@@ -167,7 +270,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [personalServiceProvider.overrideWithValue(api)],
-        child: _shell(const PrivateJournal(proof: 'owner-proof')),
+        child: _shell(_journal),
       ),
     );
     await tester.pumpAndSettle();
@@ -196,6 +299,7 @@ void main() {
             child: _shell(
               PrivateJournal(
                 proof: background ? 'owner-proof' : 'a.eyJleHAiOjF9.c',
+                companionId: 'companion',
               ),
             ),
           ),
@@ -219,7 +323,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [personalServiceProvider.overrideWithValue(api)],
-          child: _shell(const PrivateJournal(proof: 'owner-proof')),
+          child: _shell(_journal),
         ),
       );
       await tester.pumpAndSettle();
@@ -245,7 +349,7 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [personalServiceProvider.overrideWithValue(api)],
-          child: _shell(const PrivateJournal(proof: 'owner-proof')),
+          child: _shell(_journal),
         ),
       );
       await tester.pumpAndSettle();
@@ -267,7 +371,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [personalServiceProvider.overrideWithValue(api)],
-        child: _shell(const PrivateJournal(proof: 'owner-proof')),
+        child: _shell(_journal),
       ),
     );
     await tester.pumpAndSettle();
@@ -554,7 +658,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [personalServiceProvider.overrideWithValue(api)],
-        child: _shell(const PrivateJournal(proof: 'owner-proof')),
+        child: _shell(_journal),
       ),
     );
     await tester.pumpAndSettle();

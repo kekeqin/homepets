@@ -4,23 +4,88 @@ import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private var pendingStoryLink: String?
+  private var remindersChannel: FlutterMethodChannel?
+  private var companionAudio: CompanionAudio?
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    UNUserNotificationCenter.current().delegate = self
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  func rememberArrival(_ response: UNNotificationResponse) {
+    guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+          response.notification.request.identifier.hasPrefix("arrival_"),
+          let link = response.notification.request.content.userInfo["storyLink"] as? String,
+          !link.isEmpty, link != pendingStoryLink else { return }
+    pendingStoryLink = link
+    remindersChannel?.invokeMethod("arrivalTapped", arguments: nil)
+  }
+
+  private static func isReminder(_ request: UNNotificationRequest) -> Bool {
+    let id = request.identifier
+    return id.hasPrefix("arrival_") || id.hasPrefix("daily_") || id.hasPrefix("goal_")
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    if Self.isReminder(notification.request) {
+      completionHandler([])
+      return
+    }
+    super.userNotificationCenter(center, willPresent: notification, withCompletionHandler: completionHandler)
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    if Self.isReminder(response.notification.request) {
+      DispatchQueue.main.async {
+        self.rememberArrival(response)
+        completionHandler()
+      }
+      return
+    }
+    super.userNotificationCenter(center, didReceive: response, withCompletionHandler: completionHandler)
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "CompanionReminders") else { return }
+    companionAudio = CompanionAudio(registrar: registrar)
     let channel = FlutterMethodChannel(name: "pickstarpet/reminders", binaryMessenger: registrar.messenger())
-    channel.setMethodCallHandler { call, result in
+    remindersChannel = channel
+    channel.setMethodCallHandler { [weak self] call, result in
+      if call.method == "takeArrival" {
+        let link = self?.pendingStoryLink
+        self?.pendingStoryLink = nil
+        result(link)
+        return
+      }
       guard let args = call.arguments as? [String: Any], let id = args["id"] as? String else {
         result(FlutterError(code: "arguments", message: "提醒参数无效", details: nil))
         return
       }
       let center = UNUserNotificationCenter.current()
+      if call.method == "openSettings" {
+        let link: String
+        if #available(iOS 16.0, *) {
+          link = UIApplication.openNotificationSettingsURLString
+        } else {
+          link = UIApplication.openSettingsURLString
+        }
+        guard let url = URL(string: link) else { result(false); return }
+        UIApplication.shared.open(url, options: [:]) { result($0) }
+        return
+      }
       if call.method == "authorize" {
         center.requestAuthorization(options: [.alert, .sound]) { allowed, _ in
           DispatchQueue.main.async { result(allowed) }
@@ -47,6 +112,9 @@ import UserNotifications
         content.sound = .default
         let trigger: UNNotificationTrigger
         if let arrival = args["arrival"] as? NSNumber {
+          if id.hasPrefix("arrival_"), let link = args["storyLink"] as? String {
+            content.userInfo = ["storyLink": link]
+          }
           content.body = id.hasPrefix("goal_")
             ? "有一件小事等着你，方便时来看看吧。"
             : "伙伴回来啦，带回了一段旅行故事。"
@@ -61,6 +129,9 @@ import UserNotifications
           DispatchQueue.main.async { result(error == nil) }
         }
       }
+    }
+    if pendingStoryLink != nil {
+      channel.invokeMethod("arrivalTapped", arguments: nil)
     }
   }
 

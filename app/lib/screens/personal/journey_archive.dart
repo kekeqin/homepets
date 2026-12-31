@@ -17,7 +17,12 @@ class JourneyArchive extends ConsumerStatefulWidget {
   });
   final int before;
   final int? account;
-  final Future<void> Function(Json) onRead;
+  final Future<void> Function(
+    Json trip,
+    VoidCallback changed,
+    bool Function() stillHere,
+  )
+  onRead;
   @override
   ConsumerState<JourneyArchive> createState() => _ArchiveState();
 }
@@ -25,7 +30,7 @@ class JourneyArchive extends ConsumerStatefulWidget {
 class _ArchiveState extends ConsumerState<JourneyArchive> {
   late final cursors = [widget.before];
   late Future<Json> page;
-  bool opening = false;
+  Future<Json>? reading;
 
   @override
   void initState() {
@@ -37,30 +42,45 @@ class _ArchiveState extends ConsumerState<JourneyArchive> {
       ref.read(personalServiceProvider).archive(cursors.last);
 
   Future<void> open(Json trip) async {
-    if (opening) return;
-    setState(() => opening = true);
+    final source = page;
+    final route = ModalRoute.of(context);
+    bool stillHere() =>
+        mounted &&
+        identical(source, page) &&
+        route?.isCurrent != false &&
+        ref.read(authProvider).user?.id == widget.account;
+    if (identical(reading, source) || !stillHere()) return;
+    setState(() {
+      reading = source;
+    });
+    var changed = false;
     try {
-      await widget.onRead(trip);
-      if (mounted) setState(() => page = load());
+      await widget.onRead(trip, () => changed = true, stillHere);
     } catch (error) {
-      if (mounted && ref.read(authProvider).user?.id == widget.account) {
-        if (isPersonalConflict(error)) setState(() => page = load());
+      if (mounted && stillHere()) {
+        changed = changed || isPersonalConflict(error);
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(personalError(error))));
       }
     } finally {
-      if (mounted) setState(() => opening = false);
+      if (mounted && identical(reading, source)) {
+        setState(() {
+          reading = null;
+          if (changed && stillHere()) page = load();
+        });
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final account = ref.watch(authProvider.select((s) => s.user?.id));
     return Scaffold(
-      backgroundColor: PersonalPalette.paper,
+      backgroundColor: tones.paper,
       appBar: AppBar(
-        backgroundColor: PersonalPalette.paper,
+        backgroundColor: tones.paper,
         foregroundColor: PersonalPalette.ink,
         title: const Text('更早的旅行'),
       ),
@@ -77,7 +97,9 @@ class _ArchiveState extends ConsumerState<JourneyArchive> {
                   if (state.hasError) {
                     return Center(
                       child: TextButton(
-                        onPressed: () => setState(() => page = load()),
+                        onPressed: () => setState(() {
+                          page = load();
+                        }),
                         child: Text('${personalError(state.error!)} 重试'),
                       ),
                     );
@@ -96,7 +118,9 @@ class _ArchiveState extends ConsumerState<JourneyArchive> {
                       for (final trip in trips)
                         JourneyTile(
                           trip: trip,
-                          onTap: opening ? null : () => open(trip),
+                          onTap: identical(reading, page)
+                              ? null
+                              : () => open(trip),
                         ),
                       if (trips.isEmpty)
                         const JournalEmpty(message: '这一页没有更早的故事了。'),
@@ -107,23 +131,19 @@ class _ArchiveState extends ConsumerState<JourneyArchive> {
                         children: [
                           if (cursors.length > 1)
                             OutlinedButton.icon(
-                              onPressed: opening
-                                  ? null
-                                  : () => setState(() {
-                                      cursors.removeLast();
-                                      page = load();
-                                    }),
+                              onPressed: () => setState(() {
+                                cursors.removeLast();
+                                page = load();
+                              }),
                               icon: const Icon(Icons.arrow_back),
                               label: const Text('上一页'),
                             ),
                           if (data['next_before'] case final int next)
                             OutlinedButton.icon(
-                              onPressed: opening
-                                  ? null
-                                  : () => setState(() {
-                                      cursors.add(next);
-                                      page = load();
-                                    }),
+                              onPressed: () => setState(() {
+                                cursors.add(next);
+                                page = load();
+                              }),
                               icon: const Icon(Icons.arrow_forward),
                               label: const Text('下一页'),
                             ),

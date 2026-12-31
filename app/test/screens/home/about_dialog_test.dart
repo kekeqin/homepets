@@ -94,6 +94,7 @@ void main() {
       );
       final context = tester.element(find.byType(Scaffold));
       for (final entry in const <String, Enum>{
+        '我的记录': HomeSettingsAction.myRecords,
         '编辑资料': HomeSettingsAction.editProfile,
         '关于': HomeSettingsAction.about,
         '退出登录': HomeSettingsAction.logout,

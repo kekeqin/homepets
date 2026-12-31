@@ -18,18 +18,19 @@ import 'package:go_router/go_router.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/api_error_helper.dart';
-import '../../core/ui/sprite_atlas.dart';
 
 import '../../models/pet.dart';
 import '../../models/pet_artwork.dart';
+import '../../models/task_completion.dart';
 
 import '../../providers/auth_provider.dart';
+import '../../providers/family_creation_provider.dart';
 import '../../providers/family_provider.dart';
 import '../../providers/subscription_provider.dart';
+import '../../services/companion_routine.dart';
 import '../../widgets/app_modal_shell.dart';
 import '../../widgets/pickstarpet_button.dart';
 import '../../widgets/pickstarpet_dialog.dart';
-import '../../widgets/pickstarpet_select_field.dart';
 import '../../widgets/membership_top_notice.dart';
 import '../../widgets/source_scaled_rrect_border.dart';
 
@@ -46,11 +47,19 @@ import 'guide/home_guide_overlay.dart';
 import '../../core/support_links.dart';
 import 'about_dialog.dart';
 import 'edit_profile_dialog.dart';
+import 'home_scene_semantics.dart';
 import 'logout_confirm_dialog.dart';
+import 'pending_task_receipts_dialog.dart';
 import 'settings_dialog.dart';
+import 'task_completion_dialog.dart';
+import 'task_editor_dialog.dart';
+import 'task_panel_board.dart';
+import 'task_panel_row.dart';
 import 'task_panel_sprite_catalog.dart';
 
 enum _TaskPanelRowAction { edit, delete, complete }
+
+enum _TaskWrite { saved, unconfirmed }
 
 String _homeGuideAuthScopeSignature(AuthState state) {
   final user = state.user;
@@ -68,12 +77,6 @@ const String _taskContextMenuDeleteButtonAsset =
 
 const String _taskContextMenuCompleteButtonAsset =
     'assets/images/ui/task_context_menu_btn_cancel.webp';
-
-const int _taskTitleMaxLength = 200;
-
-const int _taskPointsMin = 1;
-
-const int _taskPointsMax = 1000;
 
 const String _taskPanelNoteAsset = 'assets/images/ui/task_note.webp';
 const String _membershipRequiredMessage = membershipRequiredMessage;
@@ -105,41 +108,9 @@ const Rect _taskDeleteMemberConfirmButtonRegion = Rect.fromLTWH(
 );
 const String _taskDialogPanelBackgroundAsset =
     TaskBoardReferenceAsset.dialogPanel;
-const String _completeMemberDialogAssetRoot =
-    'assets/images/ui/sprites/complete_member_dialog_parts';
-const double _completeMemberDialogDesignWidth = 436;
-const double _completeMemberFieldHeight = 65;
-const double _completeMemberOptionExtent = 55;
-const double _completeMemberTitleFontSize =
-    _completeMemberDialogDesignWidth * 0.075;
-const double _completeMemberLabelFontSize =
-    _completeMemberDialogDesignWidth * 0.048;
-const double _completeMemberFieldFontSize = _completeMemberFieldHeight * 0.44;
-const double _completeMemberOptionFontSize = _completeMemberOptionExtent * 0.44;
-const Size _completeMemberDialogDesignSize = Size(
-  _completeMemberDialogDesignWidth,
-  _completeMemberDialogDesignWidth /
-      TaskBoardReferenceAsset.dialogPanelAspectRatio,
-);
-const String _completeMemberDropdownArrowAsset =
-    '$_completeMemberDialogAssetRoot/complete_member_chevron_down_standalone.webp';
-const String _completeMemberCheckmarkAsset =
-    '$_completeMemberDialogAssetRoot/complete_member_checkmark_white_right.webp';
-const Color _completeMemberFieldFillColor = Color(0xFFFFFCF4);
-const Color _completeMemberFieldBorderColor = Color(0xFF76563E);
-const Color _completeMemberMenuFillColor = Color(0xFFFFF4E5);
-const Color _completeMemberOptionFillColor = Color(0xFFFBE3BD);
-const Color _completeMemberOptionSelectedColor = Color(0xFFD7E09A);
-const Color _taskEditorFieldFillColor = Color(0x6BFFFFFF);
-const Color _taskEditorFieldLineColor = Color(0xFF2F2218);
-const Color _taskEditorFieldInkColor = Color(0xFF5A3A21);
-const Color _taskEditorFieldHintColor = Color(0x615A3A21);
 const Color _taskDialogOuterBorderColor = Color(0xFF6A3D20);
-const Duration _taskCompletionFeedbackDuration = Duration(milliseconds: 650);
 const double _taskMutationDialogMaxWidth = 430;
 const double _taskMutationDialogHeightFactor = 0.76;
-const double _taskPanelBoardHeightRatio =
-    TaskBoardReferenceAsset.panelHeightRatio;
 const Duration _taskPanelTransitionDuration = Duration(milliseconds: 320);
 
 Size _taskMutationDialogSize(
@@ -197,7 +168,10 @@ class HomeSceneFlameView extends ConsumerStatefulWidget {
 }
 
 class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
+  int _backgroundEpoch = 0;
+  bool _routeCovered = false;
+  Object? _activeReceipt;
   late HomeSceneGame _game;
 
   late GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>> _gameKey;
@@ -209,7 +183,14 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       .map((member) => member.pet)
       .whereType<Pet>();
 
-  List<Map<String, dynamic>> _homeTasks = const <Map<String, dynamic>>[];
+  // The board and its modal route share the same rolling four-hour window.
+  final _taskSnapshot = ValueNotifier<AsyncValue<List<FamilyTask>>>(
+    const AsyncData([]),
+  );
+  List<FamilyTask> get _homeTasks =>
+      _taskSnapshot.value.valueOrNull ?? const [];
+  Map<int, Set<int>> _pendingRecipients = const {};
+  Timer? _taskExpiryTimer;
   bool _didRequestInitialTaskPanel = false;
   bool _didRequestInitialFamilyPanel = false;
   bool _didRequestInitialShopPanel = false;
@@ -225,14 +206,22 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   bool _taskPanelExpanded = false;
   bool _taskPanelClosing = false;
   bool _taskPanelBackdropInteractive = false;
-  int _taskPanelPageIndex = 0;
+  int _taskPanelFirstTask = 0;
   double _taskPanelHorizontalDragOffset = 0;
   Rect? _taskPanelOriginRect;
   Future<bool>? _taskAssetsLoading;
-  String? _taskPanelPressedInteractionKey;
-  int? _taskPanelCompletingTaskId;
+  ({int taskId, int points})? _taskPanelReward;
   bool _choosingCompletion = false;
+  _TaskWrite? _pendingTaskWrite;
+
+  bool get _canAddTask =>
+      _isAdmin &&
+      _pendingTaskWrite == null &&
+      !_taskSnapshot.value.hasError &&
+      !_taskSnapshot.value.isLoading;
   int _taskLoadVersion = 0;
+  int _lastReadTaskRevision = 0;
+  int _loadingTaskRevision = 0;
   int _accountVersion = 0;
   HomeGuideController? _homeGuideController;
   HomeGuideProgress? _homeGuideProgress;
@@ -240,10 +229,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   bool _advanceHomeGuideAfterTaskPanelClose = false;
   bool _homeGuideCompletionPaywallQueued = false;
   OverlayEntry? _topSnackBarEntry;
+  Timer? _topSnackBarTimer;
   bool _paywallDialogVisible = false;
   final math.Random _taskCompletionMessageRandom = math.Random();
-
-  static const int _taskPanelPageSize = 4;
 
   static const Duration _topSnackBarDuration = Duration(milliseconds: 1800);
 
@@ -270,6 +258,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   void initState() {
     super.initState();
 
+    WidgetsBinding.instance.addObserver(this);
     _game = _createGame();
 
     _gameKey = GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>();
@@ -372,6 +361,53 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     _maybeOpenInitialShopPanel();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final covered = ModalRoute.isCurrentOf(context) == false;
+    if (covered == _routeCovered) return;
+    _routeCovered = covered;
+    if (covered) {
+      _backgroundEpoch++;
+      _dismissReceipt();
+    }
+    _game.setSceneCovered(_sceneCovered);
+  }
+
+  // Keep refreshing the data, but never close a newly opened board or
+  // celebrate an old response over another activity.
+  void _dismissReceipt() {
+    _activeReceipt = null;
+    _taskPanelReward = null;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _backgroundEpoch++;
+  }
+
+  bool get _visible {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    return mounted &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+        ModalRoute.of(context)?.isCurrent == true;
+  }
+
+  Future<void> _onHotspotActivated() async {
+    if (!_visible || _taskPanelVisible || _sceneCovered) return;
+    final account = ref.read(authProvider).user?.id;
+    if (account == null ||
+        ref.read(companionRoutineProvider(account)).valueOrNull?.haptics !=
+            true) {
+      return;
+    }
+    try {
+      await HapticFeedback.selectionClick();
+    } catch (error) {
+      debugPrint('家庭操作触感不可用：${error.runtimeType}');
+    }
+  }
+
   HomeSceneGame _createGame() {
     return HomeSceneGame(
       device: widget.device,
@@ -393,11 +429,12 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         _openPetDetail(petId, avatarAssetPath);
       },
       onGuideAnchorLayoutChanged: _handleGuideAnchorLayoutChanged,
+      onHotspotActivated: _onHotspotActivated,
     )..setSceneCovered(_sceneCovered);
   }
 
   bool get _sceneCovered =>
-      _coveringDialogs > 0 || _taskPanelBackdropInteractive;
+      _routeCovered || _coveringDialogs > 0 || _taskPanelExpanded;
 
   Future<void> _whileCovered(Future<void> dialog) async {
     _coveringDialogs++;
@@ -411,9 +448,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   }
 
   void _handleGuideAnchorLayoutChanged() {
-    if (!_shouldShowHomeGuideOverlay) {
-      return;
-    }
     if (mounted) {
       setState(() {});
     }
@@ -480,6 +514,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     final familyState = ref.read(familyProvider);
     final authState = ref.read(authProvider);
     return HomeGuideSnapshot(
+      canManageMembers: _isAdmin,
       hasFamilyMembers: familyState.members.isNotEmpty,
       hasActiveTasks: _homeTasks.isNotEmpty,
       hasCurrentUserPet: _currentUserHasPet(authState, familyState),
@@ -645,7 +680,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       }
 
       await latestController.markCompletionPaywallShown();
-      if (!mounted) {
+      // Completing a first check-in can also finish the guide. Keep its
+      // receipt visible when the guide's deferred update arrives.
+      if (!mounted || _topSnackBarEntry != null) {
         return;
       }
       _showTopSnackBar('引导已完成，开始体验吧');
@@ -689,8 +726,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    _topSnackBarEntry?.remove();
-    _topSnackBarEntry = null;
+    _clearTopSnackBar();
     unawaited(_openPaywallDialog());
   }
 
@@ -756,6 +792,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       }
 
       switch (action) {
+        case HomeSettingsAction.myRecords:
+          await context.push<void>('/profile');
+          return;
         case HomeSettingsAction.editProfile:
           // Always allow opening edit profile so expired-trial users can still
           // view/copy their public_id. Paywall is enforced only when saving.
@@ -1044,22 +1083,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  int get _taskPanelPageCount => math.max(
-    1,
-    (_homeTasks.length + _taskPanelPageSize - 1) ~/ _taskPanelPageSize,
-  );
-
-  int get _taskPanelCurrentPageIndex => _taskPanelPageIndex
-      .clamp(0, math.max(0, _taskPanelPageCount - 1))
-      .toInt();
-
-  bool get _canGoToPreviousTaskPage =>
-      _taskPanelPageCount > 1 && _taskPanelCurrentPageIndex > 0;
-
-  bool get _canGoToNextTaskPage =>
-      _taskPanelPageCount > 1 &&
-      _taskPanelCurrentPageIndex < _taskPanelPageCount - 1;
-
   Rect _defaultTaskPanelOriginRect(Size size) {
     final width = math.min(size.width * 0.18, 118.0);
     final height = width * 1.16;
@@ -1077,38 +1100,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     );
   }
 
-  Rect _expandedTaskPanelRect(Size size) {
-    const visibleWidthRatio =
-        (TaskBoardReferenceAsset.panelWidth -
-            TaskBoardReferenceAsset.boardVisibleLeftInset -
-            TaskBoardReferenceAsset.boardVisibleRightInset) /
-        TaskBoardReferenceAsset.panelWidth;
-    final visibleWidthLimit = math.max(
-      0.0,
-      size.width - PickStarPetDialogGutter.large * 2,
-    );
-    final maxWidth = math.min(visibleWidthLimit / visibleWidthRatio, 452.0);
-    final maxHeight = size.height * 0.80;
-    final height = math.min(maxHeight, maxWidth * _taskPanelBoardHeightRatio);
-    final width = height / _taskPanelBoardHeightRatio;
-    final scaledLeftInset =
-        width *
-        TaskBoardReferenceAsset.boardVisibleLeftInset /
-        TaskBoardReferenceAsset.panelWidth;
-    final scaledRightInset =
-        width *
-        TaskBoardReferenceAsset.boardVisibleRightInset /
-        TaskBoardReferenceAsset.panelWidth;
-    return Rect.fromCenter(
-      center: Offset(
-        size.width * 0.5 + (scaledRightInset - scaledLeftInset) / 2,
-        size.height * 0.51,
-      ),
-      width: width,
-      height: height,
-    );
-  }
-
   Future<void> _handleTaskStickerTap({
     bool advanceHomeGuideAfterClose = false,
   }) async {
@@ -1116,8 +1107,12 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
+    final epoch = _backgroundEpoch;
     final spritesReady = await _ensureTaskPanelSpritesReady();
-    if (!mounted || _taskPanelVisible) {
+    if (!mounted ||
+        !_visible ||
+        epoch != _backgroundEpoch ||
+        _taskPanelVisible) {
       return;
     }
     if (!spritesReady) {
@@ -1142,38 +1137,61 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       _taskPanelExpanded = true;
       _taskPanelClosing = false;
       _taskPanelBackdropInteractive = false;
-      _taskPanelPressedInteractionKey = null;
-      _taskPanelPageIndex = _taskPanelPageIndex.clamp(
+      _taskPanelFirstTask = _taskPanelFirstTask.clamp(
         0,
-        math.max(0, _taskPanelPageCount - 1),
+        math.max(0, _homeTasks.length - 1),
       );
     });
 
-    await _taskPanelController.forward(from: 0);
+    _game.setSceneCovered(true);
+    // A prior GET may have completed before a queued POST, including one
+    // sent from a previous visit to this family.
+    final creations = ref.read(familyCreationProvider);
+    final loading = _taskSnapshot.value.isLoading;
+    final readRevision = loading ? _loadingTaskRevision : _lastReadTaskRevision;
+    final outdated = creations.taskRevision != readRevision;
+    if (outdated || (!loading && creations.hasPendingTasks)) {
+      // Supersede a GET started before a confirmed creation. Its result (or
+      // error) cannot undo the newer list because _taskLoadVersion advances.
+      if (outdated) _pendingTaskWrite = _TaskWrite.saved;
+      unawaited(_loadHomeTasks());
+    } else {
+      _scheduleTaskExpiry(onOpen: true);
+    }
+    unawaited(_syncPendingRecipients());
+    if (_game.reducedMotion) {
+      _taskPanelController.value = 1;
+    } else {
+      await _taskPanelController.forward(from: 0);
+    }
     if (!mounted || !_taskPanelVisible || !_taskPanelExpanded) {
       return;
     }
 
-    _game.setSceneCovered(true);
     setState(() => _taskPanelBackdropInteractive = true);
   }
 
-  Future<void> _hideTaskPanel() async {
+  Future<void> _hideTaskPanel({bool afterReceipt = false}) async {
     if (!_taskPanelVisible || _taskPanelClosing) {
       return;
     }
 
     final shouldAdvanceHomeGuide = _advanceHomeGuideAfterTaskPanelClose;
     setState(() {
+      if (!afterReceipt) _dismissReceipt();
       _taskPanelClosing = true;
       _taskPanelExpanded = false;
       _taskPanelBackdropInteractive = false;
     });
     _game.setSceneCovered(_sceneCovered);
 
-    await _taskPanelController.reverse(
-      from: _taskPanelController.value == 0 ? 1 : _taskPanelController.value,
-    );
+    if (_game.reducedMotion) {
+      _taskPanelController.value = 0;
+    } else {
+      await _taskPanelController.reverse(
+        from: _taskPanelController.value == 0 ? 1 : _taskPanelController.value,
+      );
+    }
     if (!mounted) {
       return;
     }
@@ -1184,7 +1202,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       _taskPanelBackdropInteractive = false;
       _advanceHomeGuideAfterTaskPanelClose = false;
       _taskPanelOriginRect = null;
-      _taskPanelPressedInteractionKey = null;
+      _taskExpiryTimer?.cancel();
     });
 
     if (shouldAdvanceHomeGuide) {
@@ -1195,34 +1213,12 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  void _setTaskPanelPageIndex(int pageIndex) {
-    final clampedPageIndex = pageIndex
-        .clamp(0, math.max(0, _taskPanelPageCount - 1))
-        .toInt();
-    if (clampedPageIndex == _taskPanelCurrentPageIndex) {
-      return;
-    }
-
+  void _setTaskPanelFirstTask(int first) {
+    if (_taskPanelFirstTask == first) return;
     setState(() {
-      _taskPanelPageIndex = clampedPageIndex;
-      _taskPanelPressedInteractionKey = null;
+      _dismissReceipt();
+      _taskPanelFirstTask = first;
     });
-  }
-
-  void _goToPreviousTaskPage() {
-    if (!_canGoToPreviousTaskPage) {
-      return;
-    }
-
-    _setTaskPanelPageIndex(_taskPanelCurrentPageIndex - 1);
-  }
-
-  void _goToNextTaskPage() {
-    if (!_canGoToNextTaskPage) {
-      return;
-    }
-
-    _setTaskPanelPageIndex(_taskPanelCurrentPageIndex + 1);
   }
 
   void _handleTaskPanelHorizontalDragStart(DragStartDetails details) {
@@ -1235,9 +1231,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
   void _handleTaskPanelHorizontalDragEnd(
     DragEndDetails details,
-    double panelWidth,
+    TaskBoardLayout layout,
   ) {
-    if (!_taskPanelBackdropInteractive || _taskPanelPageCount <= 1) {
+    if (!_taskPanelBackdropInteractive || layout.pageCount <= 1) {
       _taskPanelHorizontalDragOffset = 0;
       return;
     }
@@ -1246,16 +1242,23 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     final velocity = details.primaryVelocity ?? 0;
     _taskPanelHorizontalDragOffset = 0;
 
-    final distanceThreshold = math.min(96.0, math.max(44.0, panelWidth * 0.16));
+    final distanceThreshold = math.min(
+      96.0,
+      math.max(44.0, layout.bounds.width * 0.16),
+    );
     const velocityThreshold = 420.0;
 
     if (dragOffset <= -distanceThreshold || velocity <= -velocityThreshold) {
-      _goToNextTaskPage();
+      if (layout.hasNext) {
+        _setTaskPanelFirstTask(layout.start + layout.capacity);
+      }
       return;
     }
 
     if (dragOffset >= distanceThreshold || velocity >= velocityThreshold) {
-      _goToPreviousTaskPage();
+      if (layout.hasPrevious) {
+        _setTaskPanelFirstTask(layout.start - layout.capacity);
+      }
     }
   }
 
@@ -1288,9 +1291,8 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
 
     final title = taskLabel.trim();
-    List<Map<String, dynamic>> matches() => _homeTasks
-        .where((task) => task['title']?.toString().trim() == title)
-        .toList();
+    List<FamilyTask> matches() =>
+        _homeTasks.where((task) => task.title.trim() == title).toList();
     var tasks = matches();
     if (tasks.isEmpty) {
       await _loadHomeTasks();
@@ -1352,99 +1354,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     return curve.transform(normalized.toDouble());
   }
 
-  Widget _buildTaskPanelBoardLayer() {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final panelSize = constraints.biggest;
-        final boardTop =
-            panelSize.height *
-            (TaskBoardReferenceAsset.boardTopOffset /
-                TaskBoardReferenceAsset.panelHeight);
-        final boardHeight =
-            panelSize.height *
-            (TaskBoardReferenceAsset.boardSize.height /
-                TaskBoardReferenceAsset.panelHeight);
-        final boardWidth =
-            boardHeight *
-            (TaskBoardReferenceAsset.boardSize.width /
-                TaskBoardReferenceAsset.boardSize.height);
-        final clipWidth =
-            panelSize.width *
-            (TaskBoardReferenceAsset.clipSize.width /
-                TaskBoardReferenceAsset.panelWidth) *
-            0.76;
-        final clipHeight =
-            clipWidth *
-            (TaskBoardReferenceAsset.clipSize.height /
-                TaskBoardReferenceAsset.clipSize.width);
-
-        return Stack(
-          clipBehavior: Clip.none,
-          children: [
-            Positioned(
-              left: (panelSize.width - boardWidth) * 0.5,
-              top: boardTop,
-              width: boardWidth,
-              height: boardHeight,
-              child: const _InsetSampledAssetImage(
-                assetPath: TaskBoardReferenceAsset.board,
-                sampleInset: 1,
-              ),
-            ),
-            Positioned(
-              left: (panelSize.width - clipWidth) * 0.5,
-              top: 0,
-              width: clipWidth,
-              height: clipHeight,
-              child: Image.asset(
-                TaskBoardReferenceAsset.clip,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.high,
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
-  String _taskPanelTaskTitle(Map<String, dynamic> task) {
-    return (task['title'] ?? '\u672a\u547d\u540d\u4efb\u52a1').toString();
-  }
-
-  String _taskPanelTaskPointsLabel(Map<String, dynamic> task) {
-    final points = _asInt(task['points'], fallback: 10);
-    return '$points\u5206';
-  }
-
-  bool _taskPanelTaskCompleted(Map<String, dynamic> task) {
-    return task['is_completed'] == true ||
-        task['completed'] == true ||
-        task['done'] == true ||
-        task['completed_today'] == true ||
-        task['status'] == 'completed';
-  }
-
-  bool _taskPanelTaskCompleting(Map<String, dynamic> task) {
-    final taskId = _asInt(task['id'], fallback: -1);
-    return taskId > 0 && taskId == _taskPanelCompletingTaskId;
-  }
-
-  String _taskPanelInteractionKey(
-    Map<String, dynamic> task,
-    int index, {
-    required String area,
-  }) {
-    final taskId = _asInt(task['id'], fallback: -1);
-    final taskToken = taskId > 0
-        ? 'task_$taskId'
-        : 'page_${_taskPanelCurrentPageIndex}_${index}_${_taskPanelTaskTitle(task)}';
-    return '$area:$taskToken';
-  }
-
-  bool _isTaskPanelInteractionPressed(String key) =>
-      _taskPanelPressedInteractionKey == key;
-
   String _taskPanelRowAssetForIndex(int index) {
     return switch (index % 4) {
       0 => TaskBoardReferenceAsset.rowWarm,
@@ -1454,609 +1363,123 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     };
   }
 
-  void _setTaskPanelInteractionPressed(String key) {
-    if (!mounted || _taskPanelPressedInteractionKey == key) {
-      return;
-    }
-    setState(() => _taskPanelPressedInteractionKey = key);
-  }
-
-  void _clearTaskPanelInteractionPressed(String key, {bool delayed = false}) {
-    if (delayed) {
-      Future<void>.delayed(const Duration(milliseconds: 85), () {
-        if (!mounted || _taskPanelPressedInteractionKey != key) {
-          return;
-        }
-        setState(() => _taskPanelPressedInteractionKey = null);
-      });
-      return;
-    }
-
-    if (!mounted || _taskPanelPressedInteractionKey != key) {
-      return;
-    }
-    setState(() => _taskPanelPressedInteractionKey = null);
-  }
-
-  Widget _buildTaskPanelPointsText({
-    required String label,
-    required double width,
-    required double fontSize,
-    required bool completed,
-  }) {
-    final textColor = const Color(
-      0xFF846F59,
-    ).withValues(alpha: completed ? 0.56 : 0.82);
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: SizedBox(
-        width: width,
-        child: Padding(
-          padding: EdgeInsets.only(left: width * 0.04),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            textAlign: TextAlign.left,
-            style: TextStyle(
-              color: textColor,
-              fontSize: fontSize,
-              fontWeight: FontWeight.w600,
-              height: 1,
-              letterSpacing: 0,
-            ),
-          ),
-        ),
+  Widget? _taskSyncStatus() {
+    final status = _taskSnapshot.value;
+    final empty = _homeTasks.isEmpty;
+    final retry =
+        !status.isLoading && (status.hasError || _pendingTaskWrite != null);
+    if (!empty && !status.isLoading && !retry) return null;
+    final label = switch (_pendingTaskWrite) {
+      _TaskWrite.unconfirmed => status.isLoading ? '正在核对任务…' : '创建结果待核对',
+      _TaskWrite.saved when retry => '已保存，等待刷新',
+      _ when status.isLoading => empty ? '正在读取任务…' : '正在更新清单…',
+      _ when status.hasError => empty ? '没能读取任务' : '上次同步的任务',
+      _ => '今天还没有任务',
+    };
+    final message = Text(
+      label,
+      style: const TextStyle(
+        inherit: false,
+        fontFamily: 'sans-serif',
+        color: Color(0xff573720),
+        fontSize: 15,
+        fontWeight: FontWeight.w600,
       ),
     );
-  }
-
-  Widget _buildTaskPanelExpandedContent() {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final panelSize = constraints.biggest;
-        final titleTop = panelSize.height * 0.119;
-        final titleHeight = panelSize.height * 0.080;
-        final titleIconBoxWidth = panelSize.width * 0.170;
-        final titleIconVisualHeight = panelSize.height * 0.058;
-        final titleIconGap = panelSize.width * 0.010;
-        final rowWidth = panelSize.width * 0.858;
-        final rowHeight = panelSize.height * 0.094;
-        final rowLeft = (panelSize.width - rowWidth) * 0.5;
-        final rowsTop = panelSize.height * 0.260;
-        final rowGap = panelSize.height * 0.025;
-        final pageControlVisualSize = panelSize.width * 0.027;
-        final pageControlHitSize = panelSize.width * 0.064;
-        final pageControlsCenterY = panelSize.height * 0.765;
-        final pageControlGap = panelSize.width * 0.168;
-        final pageIndicatorWidth = panelSize.width * 0.120;
-        final pageIndicatorHeight = panelSize.height * 0.034;
-        final closeButtonVisualSize = panelSize.width * 0.116;
-        final closeButtonHitSize = closeButtonVisualSize * 1.12;
-        final boardTop =
-            panelSize.height *
-            (TaskBoardReferenceAsset.boardTopOffset /
-                TaskBoardReferenceAsset.panelHeight);
-        final addButtonWidth = panelSize.width * 0.460;
-        final addButtonHeight =
-            addButtonWidth / TaskBoardReferenceAsset.addTaskButtonAspectRatio;
-        final addButtonBottom = panelSize.height * 0.060;
-        final activeTasks = _homeTasks;
-        final pageCount = _taskPanelPageCount;
-        final currentPageIndex = _taskPanelCurrentPageIndex;
-        final visibleStart = currentPageIndex * _taskPanelPageSize;
-        final visibleTasks = visibleStart >= activeTasks.length
-            ? const <Map<String, dynamic>>[]
-            : activeTasks.sublist(
-                visibleStart,
-                math.min(visibleStart + _taskPanelPageSize, activeTasks.length),
-              );
-        final pageIndicatorLabel = '${currentPageIndex + 1}/$pageCount';
-
-        return Stack(
-          clipBehavior: Clip.none,
+    if (empty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 12),
+        child: Column(
           children: [
-            Positioned(
-              left: panelSize.width * 0.08,
-              right: panelSize.width * 0.08,
-              top: titleTop,
-              height: titleHeight,
-              child: Center(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    SizedBox(
-                      width: titleIconBoxWidth,
-                      height: titleHeight,
-                      child: Align(
-                        alignment: Alignment.centerRight,
-                        child: Image.asset(
-                          TaskBoardReferenceAsset.pawLeft,
-                          height: titleIconVisualHeight,
-                          fit: BoxFit.contain,
-                          filterQuality: FilterQuality.high,
-                        ),
-                      ),
-                    ),
-                    SizedBox(width: titleIconGap),
-                    Text(
-                      '任务清单',
-                      maxLines: 1,
-                      style: TextStyle(
-                        color: const Color(0xFF4A2014),
-                        fontSize: panelSize.width * 0.071,
-                        fontWeight: FontWeight.w900,
-                        height: 1,
-                        letterSpacing: 0,
-                      ),
-                    ),
-                    SizedBox(width: titleIconGap),
-                    SizedBox(
-                      width: titleIconBoxWidth,
-                      height: titleHeight,
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Transform.flip(
-                          flipX: true,
-                          child: Image.asset(
-                            TaskBoardReferenceAsset.pawLeft,
-                            height: titleIconVisualHeight,
-                            fit: BoxFit.contain,
-                            filterQuality: FilterQuality.high,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            Positioned(
-              top:
-                  boardTop - (closeButtonHitSize - closeButtonVisualSize) * 0.5,
-              right: panelSize.width * 0.004,
-              width: closeButtonHitSize,
-              height: closeButtonHitSize,
-              child: _buildTaskPanelCloseButton(
-                visualSize: closeButtonVisualSize,
-                onTap: _hideTaskPanel,
-              ),
-            ),
-            for (var index = 0; index < visibleTasks.length; index++)
-              Positioned(
-                left: rowLeft,
-                top: rowsTop + (index * (rowHeight + rowGap)),
-                width: rowWidth,
-                height: rowHeight,
-                child: _buildTaskPanelTaskRow(
-                  task: visibleTasks[index],
-                  index: index,
-                ),
-              ),
-            if (visibleTasks.isEmpty)
-              Positioned(
-                left: rowLeft,
-                top: rowsTop + rowHeight + rowGap,
-                width: rowWidth,
-                height: rowHeight,
-                child: _buildTaskPanelEmptyRow(),
-              ),
-            if (pageCount > 1)
-              Positioned(
-                left:
-                    panelSize.width * 0.5 -
-                    pageControlGap * 0.5 -
-                    pageControlHitSize,
-                top: pageControlsCenterY - (pageControlHitSize * 0.5),
-                width: pageControlHitSize,
-                height: pageControlHitSize,
-                child: _buildTaskPanelPageControl(
-                  active: currentPageIndex == 0,
-                  enabled: _canGoToPreviousTaskPage,
-                  visualSize: pageControlVisualSize,
-                  semanticsLabel: '上一页',
-                  onTap: _goToPreviousTaskPage,
-                ),
-              ),
-            if (pageCount > 1)
-              Positioned(
-                left: panelSize.width * 0.5 - (pageIndicatorWidth * 0.5),
-                top: pageControlsCenterY - (pageIndicatorHeight * 0.5),
-                width: pageIndicatorWidth,
-                height: pageIndicatorHeight,
-                child: Center(
-                  child: Text(
-                    pageIndicatorLabel,
-                    style: TextStyle(
-                      color: const Color(0xFF5A4228),
-                      fontSize: panelSize.width * 0.033,
-                      fontWeight: FontWeight.w800,
-                      height: 1,
-                      letterSpacing: 0,
-                    ),
-                  ),
-                ),
-              ),
-            if (pageCount > 1)
-              Positioned(
-                left: panelSize.width * 0.5 + pageControlGap * 0.5,
-                top: pageControlsCenterY - (pageControlHitSize * 0.5),
-                width: pageControlHitSize,
-                height: pageControlHitSize,
-                child: _buildTaskPanelPageControl(
-                  active: currentPageIndex == pageCount - 1,
-                  enabled: _canGoToNextTaskPage,
-                  visualSize: pageControlVisualSize,
-                  semanticsLabel: '下一页',
-                  onTap: _goToNextTaskPage,
-                ),
-              ),
-            Positioned(
-              bottom: addButtonBottom,
-              left: (panelSize.width - addButtonWidth) * 0.5,
-              width: addButtonWidth,
-              height: addButtonHeight,
-              child: _buildTaskPanelAddButton(onTap: _handleTaskAddTap),
-            ),
+            message,
+            if (retry)
+              TextButton(onPressed: _loadHomeTasks, child: const Text('重新加载')),
           ],
-        );
-      },
-    );
-  }
-
-  Widget _buildTaskPanelCloseButton({
-    required double visualSize,
-    required VoidCallback onTap,
-  }) {
-    return Tooltip(
-      message: '\u5173\u95ed',
-      child: Semantics(
-        button: true,
-        label: '\u5173\u95ed',
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onTap,
-          child: Center(
-            child: SizedBox(
-              width: visualSize,
-              height: visualSize,
-              child: Image.asset(
-                _taskPanelCloseButtonAsset,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.high,
-                isAntiAlias: true,
-              ),
-            ),
-          ),
         ),
+      );
+    }
+    return SizedBox(
+      height: 48,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Flexible(
+            child: FittedBox(fit: BoxFit.scaleDown, child: message),
+          ),
+          if (retry)
+            TextButton(onPressed: _loadHomeTasks, child: const Text('重新加载')),
+        ],
       ),
     );
   }
 
-  Widget _buildTaskPanelTaskRow({
-    required Map<String, dynamic> task,
-    required int index,
+  Widget _buildTaskPanelExpandedContent(
+    TaskBoardLayout layout, {
+    required bool add,
+    required bool pending,
+    required Widget? status,
   }) {
-    final taskTitle = _taskPanelTaskTitle(task);
-    final completing = _taskPanelTaskCompleting(task);
-    final completed = _taskPanelTaskCompleted(task) || completing;
-    final checkboxPressKey = _taskPanelInteractionKey(
-      task,
-      index,
-      area: 'checkbox',
-    );
-    final bodyPressKey = _taskPanelInteractionKey(task, index, area: 'body');
-    final isCheckboxPressed = _isTaskPanelInteractionPressed(checkboxPressKey);
-    final isBodyPressed = _isTaskPanelInteractionPressed(bodyPressKey);
-
-    return TweenAnimationBuilder<double>(
-      key: ValueKey<String>(
-        'task-complete-${_asInt(task['id'], fallback: index)}-$completing',
-      ),
-      tween: Tween<double>(begin: 0, end: completing ? 1 : 0),
-      duration: completing
-          ? _taskCompletionFeedbackDuration
-          : const Duration(milliseconds: 120),
-      curve: Curves.easeOutCubic,
-      builder: (context, completionProgress, child) {
-        return LayoutBuilder(
-          builder: (context, constraints) {
-            final rowSize = constraints.biggest;
-            final starSize = rowSize.height * 0.40;
-            final checkboxSize = rowSize.height * 0.62;
-            final titleFontSize = rowSize.height * 0.30;
-            final titleColor = const Color(
-              0xFF4D3721,
-            ).withValues(alpha: completed ? 0.56 : 1);
-            final completionFade = Curves.easeOut.transform(
-              completionProgress.clamp(0, 1).toDouble(),
-            );
-            final checkboxPop =
-                1 + (math.sin(completionProgress * math.pi * 2.0) * 0.18);
-            final flyProgress = Curves.easeInOutCubic.transform(
-              completionProgress.clamp(0, 1).toDouble(),
-            );
-            final floatProgress = Curves.easeOutCubic.transform(
-              completionProgress.clamp(0, 1).toDouble(),
-            );
-            final rowOpacity =
-                (completed ? 0.86 : 1.0) *
-                (1 - completionFade * 0.18) *
-                (isBodyPressed ? 0.94 : 1.0);
-            final checkboxOpacity = completed
-                ? 0.92
-                : (isCheckboxPressed ? 0.82 : 1.0);
-            final pointsLabelWidth = math.max(
-              42.0,
-              math.min(rowSize.width * 0.13, 62.0),
-            );
-            final rowAsset = _taskPanelRowAssetForIndex(index);
-            final starBaseRight = rowSize.width * 0.135 + pointsLabelWidth;
-            final starTop = (rowSize.height - starSize) * 0.5;
-
-            return Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Positioned.fill(
-                  child: AnimatedScale(
-                    duration: const Duration(milliseconds: 90),
-                    curve: Curves.easeOutCubic,
-                    alignment: Alignment.center,
-                    scale: isBodyPressed ? 0.992 : 1,
-                    child: Opacity(
-                      opacity: rowOpacity,
-                      child: Image.asset(
-                        rowAsset,
-                        fit: BoxFit.fill,
-                        filterQuality: FilterQuality.high,
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  right: rowSize.width * 0.050,
-                  top: (rowSize.height - checkboxSize) * 0.5,
-                  width: checkboxSize,
-                  height: checkboxSize,
-                  child: AnimatedSlide(
-                    duration: const Duration(milliseconds: 90),
-                    curve: Curves.easeOutCubic,
-                    offset: isCheckboxPressed
-                        ? const Offset(0, 0.05)
-                        : Offset.zero,
-                    child: AnimatedScale(
-                      duration: const Duration(milliseconds: 90),
-                      curve: Curves.easeOutCubic,
-                      scale: completing
-                          ? checkboxPop
-                          : (isCheckboxPressed ? 0.92 : 1),
-                      child: Opacity(
-                        opacity: checkboxOpacity,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Image.asset(
-                              TaskBoardReferenceAsset.checkboxEmpty,
-                              fit: BoxFit.contain,
-                              filterQuality: FilterQuality.high,
-                            ),
-                            if (completed)
-                              Icon(
-                                Icons.check_rounded,
-                                color: const Color(
-                                  0xFF6D8B35,
-                                ).withValues(alpha: 0.92),
-                                size: checkboxSize * 0.72,
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  left: rowSize.width * 0.075,
-                  right: rowSize.width * 0.170 + starSize + pointsLabelWidth,
-                  top: 0,
-                  bottom: 0,
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      taskTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: titleColor,
-                        fontSize: titleFontSize,
-                        fontWeight: FontWeight.w900,
-                        height: 1,
-                        letterSpacing: 0,
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  right: starBaseRight,
-                  top: starTop,
-                  width: starSize,
-                  height: starSize,
-                  child: Opacity(
-                    opacity: completed ? 0.58 : 1,
-                    child: Image.asset(
-                      TaskBoardReferenceAsset.rewardStar,
-                      fit: BoxFit.contain,
-                      filterQuality: FilterQuality.high,
-                    ),
-                  ),
-                ),
-                Positioned(
-                  right: rowSize.width * 0.125,
-                  top: 0,
-                  bottom: 0,
-                  child: _buildTaskPanelPointsText(
-                    label: _taskPanelTaskPointsLabel(task),
-                    width: pointsLabelWidth,
-                    fontSize: rowSize.height * 0.30,
-                    completed: completed,
-                  ),
-                ),
-                if (completing) ...[
-                  Positioned(
-                    right:
-                        starBaseRight +
-                        (rowSize.width * 0.52 * flyProgress) -
-                        (starSize * 0.20),
-                    top:
-                        starTop -
-                        (rowSize.height * 1.05 * flyProgress) +
-                        (math.sin(flyProgress * math.pi) *
-                            rowSize.height *
-                            0.20),
-                    width: starSize * (1 + 0.20 * (1 - flyProgress)),
-                    height: starSize * (1 + 0.20 * (1 - flyProgress)),
-                    child: Opacity(
-                      opacity: (1 - flyProgress).clamp(0, 1).toDouble(),
-                      child: Image.asset(
-                        TaskBoardReferenceAsset.rewardStar,
-                        fit: BoxFit.contain,
-                        filterQuality: FilterQuality.high,
-                      ),
-                    ),
-                  ),
-                  Positioned(
-                    right: rowSize.width * 0.16,
-                    top: rowSize.height * (0.08 - 0.62 * floatProgress),
-                    child: Opacity(
-                      opacity: (1 - floatProgress).clamp(0, 1).toDouble(),
-                      child: Text(
-                        '+${_asInt(task['points'], fallback: 10)}',
-                        style: TextStyle(
-                          color: const Color(0xFFFF8E32),
-                          fontSize: rowSize.height * 0.36,
-                          fontWeight: FontWeight.w900,
-                          height: 1,
-                          letterSpacing: 0,
-                          shadows: const [
-                            Shadow(
-                              color: Color(0xAAFFFFFF),
-                              blurRadius: 3,
-                              offset: Offset(0, 1),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-                Positioned(
-                  right: 0,
-                  top: 0,
-                  width: rowSize.width * 0.14,
-                  bottom: 0,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (_) =>
-                        _setTaskPanelInteractionPressed(checkboxPressKey),
-                    onTapCancel: () =>
-                        _clearTaskPanelInteractionPressed(checkboxPressKey),
-                    onTapUp: (_) => _clearTaskPanelInteractionPressed(
-                      checkboxPressKey,
-                      delayed: true,
-                    ),
-                    onTap: completing ? null : () => _completeTask(task),
-                    child: const SizedBox.expand(),
-                  ),
-                ),
-                Positioned(
-                  left: 0,
-                  right: rowSize.width * 0.13,
-                  top: 0,
-                  bottom: 0,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (_) =>
-                        _setTaskPanelInteractionPressed(bodyPressKey),
-                    onTapCancel: () =>
-                        _clearTaskPanelInteractionPressed(bodyPressKey),
-                    onTapUp: (_) => _clearTaskPanelInteractionPressed(
-                      bodyPressKey,
-                      delayed: true,
-                    ),
-                    onTap: completing ? null : () => _editTask(task),
-                    child: const SizedBox.expand(),
-                  ),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-
-  Widget _buildTaskPanelEmptyRow() {
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Opacity(
-          opacity: 0.82,
-          child: Image.asset(
-            TaskBoardReferenceAsset.rowGreen,
-            fit: BoxFit.fill,
-            filterQuality: FilterQuality.high,
-          ),
-        ),
-        const Center(
-          child: Text(
-            '\u4eca\u5929\u8fd8\u6ca1\u6709\u4efb\u52a1',
-            style: TextStyle(
-              color: Color(0xFF7A624A),
-              fontSize: 16,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-        ),
+    final visibleTasks = _homeTasks.skip(layout.start).take(layout.capacity);
+    return TaskPanelBoard(
+      layout: layout,
+      onPage: _setTaskPanelFirstTask,
+      onClose: _hideTaskPanel,
+      onPending: pending ? _showPendingReceipts : null,
+      add: add ? _TaskPanelAddButton(onTap: _handleTaskAddTap) : null,
+      status: status,
+      rows: [
+        for (final (index, task) in visibleTasks.indexed)
+          _buildTaskPanelTaskRow(task: task, index: index),
       ],
     );
   }
 
-  Widget _buildTaskPanelPageControl({
-    required bool active,
-    required bool enabled,
-    required double visualSize,
-    required String semanticsLabel,
-    required VoidCallback onTap,
+  Widget _buildTaskPanelTaskRow({
+    required FamilyTask task,
+    required int index,
   }) {
-    return Semantics(
-      button: true,
-      label: semanticsLabel,
-      enabled: enabled,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: enabled ? onTap : null,
-        child: Center(
-          child: SizedBox.square(
-            dimension: visualSize,
-            child: AnimatedOpacity(
-              duration: const Duration(milliseconds: 120),
-              opacity: active || enabled ? 1 : 0.48,
-              child: Image.asset(
-                active
-                    ? TaskBoardReferenceAsset.paginationDotActive
-                    : TaskBoardReferenceAsset.paginationDotInactive,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.high,
-              ),
-            ),
-          ),
-        ),
-      ),
+    final actorId = ref.read(authProvider).user?.id;
+    final members = ref.read(familyProvider).members;
+    final mine = task.recent[actorId];
+    final latest = task.recent.values.firstOrNull;
+    final pending = members
+        .where(
+          (member) => _pendingRecipients[task.id]?.contains(member.id) == true,
+        )
+        .firstOrNull;
+    final String activity;
+    if (pending != null) {
+      activity = '${taskRecipientName(members, pending.id)} · 上次结果待核对';
+    } else if (task.legacyFamilyCompletion) {
+      activity = '近 4 小时家人记过';
+    } else if (mine != null) {
+      activity = '近 4 小时我已记 ${mine.count} 次';
+    } else if (latest != null) {
+      final name = taskRecipientName(members, latest.memberId);
+      activity = '近 4 小时 $name ${latest.count} 次 · 我还没做';
+    } else {
+      activity = '近 4 小时还没人记';
+    }
+    final reward = _taskPanelReward;
+    return TaskPanelRow(
+      key: ValueKey(task.id),
+      task: task,
+      activity: activity,
+      compactActivity: pending != null
+          ? '待核对'
+          : mine != null
+          ? '4小时 · 我已记 ${mine.count} 次'
+          : (latest != null || task.legacyFamilyCompletion)
+          ? '4小时 · 家人记过'
+          : '4小时 · 未记',
+      background: _taskPanelRowAssetForIndex(index),
+      reward: reward?.taskId == task.id ? reward?.points : null,
+      onView: reward == null
+          ? () => _completeTask(task, viewDetails: true)
+          : null,
+      onComplete: reward == null ? () => _completeTask(task) : null,
+      onEdit: _isAdmin ? () => _editTask(task) : null,
     );
-  }
-
-  Widget _buildTaskPanelAddButton({required VoidCallback onTap}) {
-    return _TaskPanelAddButton(onTap: onTap);
   }
 
   Widget _buildAnimatedTaskPanelOverlay(Size size) {
@@ -2064,7 +1487,19 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       _taskPanelOriginRect ?? _defaultTaskPanelOriginRect(size),
       size,
     );
-    final expandedRect = _expandedTaskPanelRect(size);
+    final pending = _unlistedCompletions().isNotEmpty;
+    final status = _taskSyncStatus();
+    final add = _canAddTask;
+    final layout = TaskBoardLayout(
+      viewport: size,
+      safeTop: MediaQuery.paddingOf(context).top,
+      scaler: MediaQuery.textScalerOf(context),
+      firstTask: _taskPanelFirstTask,
+      count: _homeTasks.length,
+      controls: pending || add,
+      showStatus: status != null,
+    );
+    final expandedRect = layout.bounds;
     return Positioned.fill(
       child: AnimatedBuilder(
         animation: _taskPanelController,
@@ -2074,7 +1509,14 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
           fit: BoxFit.fill,
           child: SizedBox.fromSize(
             size: expandedRect.size,
-            child: RepaintBoundary(child: _buildTaskPanelExpandedContent()),
+            child: RepaintBoundary(
+              child: _buildTaskPanelExpandedContent(
+                layout,
+                add: add,
+                pending: pending,
+                status: status,
+              ),
+            ),
           ),
         ),
         builder: (context, panelContent) {
@@ -2127,6 +1569,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
               Positioned.fill(
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
+                  excludeFromSemantics: true,
                   onTap: _taskPanelBackdropInteractive ? _hideTaskPanel : null,
                   child: ClipRect(
                     child: BackdropFilter(
@@ -2153,15 +1596,13 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
                 height: panelRect.height,
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
+                  excludeFromSemantics: true,
                   onTap: () {},
                   onHorizontalDragStart: _handleTaskPanelHorizontalDragStart,
                   onHorizontalDragUpdate: _handleTaskPanelHorizontalDragUpdate,
                   onHorizontalDragCancel: _handleTaskPanelHorizontalDragCancel,
                   onHorizontalDragEnd: (details) =>
-                      _handleTaskPanelHorizontalDragEnd(
-                        details,
-                        panelRect.width,
-                      ),
+                      _handleTaskPanelHorizontalDragEnd(details, layout),
                   child: RepaintBoundary(
                     child: Transform.rotate(
                       angle: panelRotation,
@@ -2202,7 +1643,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
                                 offset: Offset(0, boardSlide),
                                 child: Opacity(
                                   opacity: boardOpacity,
-                                  child: _buildTaskPanelBoardLayer(),
+                                  child: TaskBoardBackdrop(layout: layout),
                                 ),
                               ),
                               IgnorePointer(
@@ -2267,7 +1708,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     );
   }
 
-  Future<void> _editTask(Map<String, dynamic> targetTask) async {
+  Future<void> _editTask(FamilyTask targetTask) async {
     if (_isReadOnlyAfterTrial) {
       _showReadOnlyPaywall();
       return;
@@ -2284,63 +1725,25 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    final owner = ref.read(authProvider).user?.id;
-    if (owner == null) return;
-    final editedTask = await _showTaskEditorDialog(
-      initialTaskLabel: (targetTask['title'] ?? '').toString(),
-      initialTaskPoints: _asInt(targetTask['points'], fallback: 10),
-      isEditing: true,
+    if (targetTask.id <= 0) {
+      _showTopSnackBar('任务数据异常，请刷新后再试');
+      return;
+    }
+    final owner = ref.read(authProvider).user;
+    if (owner == null || owner.familyId == null) return;
+    final outcome = await _showTaskEditorDialog(
+      actor: owner.id,
+      family: owner.familyId!,
+      task: targetTask,
     );
-
-    if (!mounted ||
-        editedTask == null ||
-        ref.read(authProvider).user?.id != owner) {
-      return;
-    }
-
-    if (editedTask.deleteRequested) {
+    if (mounted &&
+        outcome == TaskEditOutcome.delete &&
+        ref.read(authProvider).user?.id == owner.id) {
       await _deleteTask(targetTask);
-      return;
-    }
-
-    final taskId = _asInt(targetTask['id'], fallback: -1);
-
-    if (taskId <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            '\u4efb\u52a1\u6570\u636e\u5f02\u5e38\uff0c\u8bf7\u5237\u65b0\u540e\u91cd\u8bd5',
-          ),
-        ),
-      );
-
-      return;
-    }
-
-    try {
-      final dio = ref.read(apiClientProvider).dio;
-
-      await dio.put(
-        '/api/tasks/$taskId',
-        data: {'title': editedTask.taskLabel, 'points': editedTask.points},
-        options: Options(extra: {'expectedUserId': owner}),
-      );
-
-      if (!mounted) return;
-      await _loadHomeTasks();
-    } catch (error) {
-      if (mounted) {
-        showFriendlyApiErrorSnackBar(
-          context,
-          error,
-          fallbackMessage:
-              '\u4fdd\u5b58\u4efb\u52a1\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
-        );
-      }
     }
   }
 
-  Future<void> _deleteTask(Map<String, dynamic> targetTask) async {
+  Future<void> _deleteTask(FamilyTask targetTask) async {
     if (_isReadOnlyAfterTrial) {
       _showReadOnlyPaywall();
       return;
@@ -2359,15 +1762,13 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
     final owner = ref.read(authProvider).user?.id;
     if (owner == null) return;
-    final shouldDelete = await _confirmDeleteTask(
-      (targetTask['title'] ?? '').toString(),
-    );
+    final shouldDelete = await _confirmDeleteTask(targetTask.title);
 
     if (!mounted || !shouldDelete) {
       return;
     }
 
-    final taskId = _asInt(targetTask['id'], fallback: -1);
+    final taskId = targetTask.id;
 
     if (taskId <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2404,113 +1805,139 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  Future<void> _completeTask(Map<String, dynamic> targetTask) async {
-    if (!_canCompleteTasks) {
+  Future<void> _completeTask(
+    FamilyTask task, {
+    bool viewDetails = false,
+  }) async {
+    if (!viewDetails && !_canCompleteTasks) {
       _showReadOnlyPaywall();
       return;
     }
 
-    final taskId = _asInt(targetTask['id'], fallback: -1);
-    final taskPoints = _asInt(targetTask['points'], fallback: 10);
-
-    if (taskId <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            '\u4efb\u52a1\u6570\u636e\u5f02\u5e38\uff0c\u8bf7\u5237\u65b0\u540e\u91cd\u8bd5',
-          ),
-        ),
-      );
-
-      return;
-    }
-
-    if (_choosingCompletion || _taskPanelCompletingTaskId != null) return;
+    if (_choosingCompletion || _activeReceipt != null) return;
     final user = ref.read(authProvider).user;
-    final familyId = user?.familyId;
-    if (user == null || familyId == null) return;
+    if (user == null || user.familyId == null) return;
     final version = _accountVersion;
     bool current() => mounted && version == _accountVersion;
+
+    Future<void> refresh(TaskCompletionReceipt receipt) async {
+      if (!current()) return;
+      if (receipt.memberId == user.id) {
+        unawaited(ref.read(authProvider.notifier).refreshUser());
+      }
+      await Future.wait([
+        _refreshFamily(),
+        _loadHomeTasks(),
+        _syncPendingRecipients(),
+      ]);
+      // A cached list may lag behind the authoritative lookup.
+      if (current() &&
+          !receipt.taskIsActive &&
+          _homeTasks.any((t) => t.id == task.id)) {
+        _publishTasks(_homeTasks.where((t) => t.id != task.id).toList());
+      }
+    }
+
+    int? submittedEpoch;
+    final TaskCompletionReceipt? receipt;
     _choosingCompletion = true;
-    final int? memberId;
     try {
-      memberId = await _pickCompletionMemberId();
+      receipt = await showAppModalDialog<TaskCompletionReceipt>(
+        context: context,
+        barrierLabel: '关闭打卡',
+        blurSigma: 6,
+        barrierTint: PickStarPetDialogTheme.barrierTint,
+        beginScale: 0.95,
+        beginYOffset: 16,
+        pageBuilder: (_) => TaskCompletionDialog(
+          task: task,
+          actor: user,
+          onReconciled: refresh,
+          onSubmitting: () => submittedEpoch = _backgroundEpoch,
+          tasks: _taskSnapshot,
+          reloadTasks: _loadHomeTasks,
+          onConflict: (updated) {
+            if (!current() || _taskSnapshot.value.isLoading) return;
+            _publishTasks([
+              for (final item in _homeTasks)
+                if (item.id == updated.id) updated else item,
+            ]);
+          },
+        ),
+      );
+      if (!current()) return;
+      if (receipt == null || receipt.isReplay) {
+        await _syncPendingRecipients();
+        return;
+      }
     } finally {
       _choosingCompletion = false;
     }
-    if (!current() ||
-        memberId == null ||
-        ref.read(authProvider).user?.id != user.id ||
-        ref.read(authProvider).user?.familyId != familyId) {
-      return;
-    }
 
-    final reactionPetBefore = _petForOwner(_pets, memberId);
-
+    final presentation = Object();
+    _activeReceipt = presentation;
+    bool here() => current() && _activeReceipt == presentation && _visible;
     try {
-      setState(() => _taskPanelCompletingTaskId = taskId);
-      final awardedPoints = await ref
-          .read(familyServiceProvider)
-          .submitCompletion(
-            accountId: user.id,
-            familyId: familyId,
-            memberId: memberId,
-            taskId: taskId,
-          );
-      if (!current()) return;
-      if (memberId == user.id && ref.read(authProvider).user?.id == user.id) {
-        unawaited(ref.read(authProvider.notifier).refreshUser());
+      final memberId = receipt.memberId;
+      final recipient = taskRecipientName(
+        ref.read(familyProvider).members,
+        memberId,
+        nickname: receipt.memberNickname,
+      );
+      final points = receipt.points;
+      final before = _petForOwner(_pets, memberId);
+      final celebrate =
+          receipt.shouldCelebrate &&
+          submittedEpoch == _backgroundEpoch &&
+          here();
+      if (celebrate) {
+        setState(() => _taskPanelReward = (taskId: task.id, points: points));
       }
-
       await Future.wait([
-        Future<void>.delayed(_taskCompletionFeedbackDuration),
-        _refreshFamily(),
-        _loadHomeTasks(),
+        if (celebrate) Future<void>.delayed(TaskPanelRow.feedbackDuration),
+        refresh(receipt),
       ]);
-      if (!current()) return;
-
-      final reactionPetAfter = _petForOwner(_pets, memberId);
-      final leveledUp =
-          reactionPetBefore != null &&
-          reactionPetAfter != null &&
-          reactionPetAfter.level > reactionPetBefore.level;
-      final reactionPetId = reactionPetAfter?.id ?? reactionPetBefore?.id;
-      final points = awardedPoints ?? taskPoints;
-      final reactionMessage = leveledUp
-          ? '升级啦！Lv.${reactionPetAfter.level}'
-          : _taskCompletionMessageFor(points);
-
-      setState(() => _taskPanelCompletingTaskId = null);
+      if (!here()) return;
       if (_taskPanelVisible) {
-        await _hideTaskPanel();
-        if (!current()) return;
+        await _hideTaskPanel(afterReceipt: true);
+        if (!here()) return;
       }
-
-      // Passing a null ID plays the reaction on the first pet in the room.
-      if (reactionPetId != null) {
-        _game.playPetCompletionReaction(
-          petId: reactionPetId,
-          message: reactionMessage,
-          points: points,
-          leveledUp: leveledUp,
-          level: reactionPetAfter?.level,
+      final after = _petForOwner(_pets, memberId);
+      final samePet = before != null && after != null && before.id == after.id;
+      final leveledUp = samePet && after.level > before.level;
+      if (celebrate &&
+          submittedEpoch == _backgroundEpoch &&
+          ref.read(authProvider).user?.id == user.id) {
+        unawaited(
+          ref
+              .read(companionRoutineProvider(user.id))
+              .valueOrNull
+              ?.acknowledge(growth: leveledUp),
         );
+        if (samePet) {
+          _game.playPetCompletionReaction(
+            petId: after.id,
+            message: leveledUp
+                ? '升级啦！Lv.${after.level}'
+                : _taskCompletionMessageFor(points),
+            points: points,
+            leveledUp: leveledUp,
+            level: after.level,
+          );
+        }
       }
-      _showTopSnackBar('任务完成成功');
-    } catch (error) {
-      if (!current()) return;
-      if (_taskPanelCompletingTaskId == taskId) {
-        setState(() => _taskPanelCompletingTaskId = null);
-      }
-      if (mounted) {
-        showFriendlyApiErrorSnackBar(
-          context,
-
-          error,
-
-          fallbackMessage:
-              '\u63d0\u4ea4\u5b8c\u6210\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
-        );
+      final growth = _game.reducedMotion && leveledUp
+          ? '，${after.name}升到 ${after.level} 级'
+          : '';
+      _showTopSnackBar(
+        receipt.shouldCelebrate
+            ? '已给$recipient 记了 $points 分$growth'
+            : '已为$recipient 记录，任务分值 $points 分',
+        duration: const Duration(seconds: 3),
+      );
+    } finally {
+      if (current() && _activeReceipt == presentation) {
+        setState(_dismissReceipt);
       }
     }
   }
@@ -2530,124 +1957,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
         : const <String>['谢谢你！', '好开心呀', '收到奖励啦', '任务完成啦', '今天也很棒', '我会继续加油'];
 
     return messages[_taskCompletionMessageRandom.nextInt(messages.length)];
-  }
-
-  Future<int?> _pickCompletionMemberId() async {
-    final user = ref.read(authProvider).user;
-    final familyId = user?.familyId;
-    final version = _accountVersion;
-
-    if (user == null || familyId == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              '\u5f53\u524d\u8d26\u53f7\u8fd8\u672a\u52a0\u5165\u5bb6\u5ead',
-            ),
-          ),
-        );
-      }
-
-      return null;
-    }
-
-    try {
-      final dio = ref.read(apiClientProvider).dio;
-
-      final response = await dio.get(
-        '/api/families/$familyId/members',
-        options: Options(extra: {'expectedUserId': user.id}),
-      );
-      if (!mounted || version != _accountVersion) return null;
-
-      final payload = response.data;
-
-      if (payload is! List) {
-        return null;
-      }
-
-      final members = payload
-          .map((item) => Map<String, dynamic>.from(item as Map))
-          .where((member) => _asInt(member['id'], fallback: -1) > 0)
-          .toList();
-
-      if (members.isEmpty) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('\u5f53\u524d\u5bb6\u5ead\u6682\u65e0\u6210\u5458'),
-            ),
-          );
-        }
-
-        return null;
-      }
-
-      if (!mounted) {
-        return null;
-      }
-
-      return await _showCompletionMemberDialog(members);
-    } catch (error) {
-      if (mounted) {
-        showFriendlyApiErrorSnackBar(
-          context,
-
-          error,
-
-          fallbackMessage:
-              '\u52a0\u8f7d\u5bb6\u5ead\u6210\u5458\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
-        );
-      }
-
-      return null;
-    }
-  }
-
-  Future<int?> _showCompletionMemberDialog(List<Map<String, dynamic>> members) {
-    final initialMemberId = _asInt(members.first['id'], fallback: -1);
-    final options = members
-        .map(
-          (member) => PickStarPetSelectOption<int>(
-            value: _asInt(member['id'], fallback: -1),
-            label: _memberDisplayName(member),
-          ),
-        )
-        .where((option) => option.value > 0)
-        .toList();
-
-    return showAppModalDialog<int>(
-      context: context,
-      barrierLabel: 'completion_member_dialog',
-      blurSigma: 6,
-      barrierTint: PickStarPetDialogTheme.barrierTint,
-      beginScale: 0.95,
-      beginYOffset: 16,
-      pageBuilder: (dialogContext) {
-        return _CompletionMemberSelectContent(
-          initialMemberId: initialMemberId > 0 ? initialMemberId : null,
-          options: options,
-        );
-      },
-    );
-  }
-
-  String _memberDisplayName(Map<String, dynamic> member) {
-    final nickname = (member['nickname'] ?? '').toString().trim();
-
-    if (nickname.isNotEmpty) {
-      return nickname;
-    }
-
-    final username = (member['username'] ?? '').toString().trim();
-
-    if (username.isNotEmpty) {
-      return username;
-    }
-
-    final memberId = _asInt(member['id'], fallback: 0);
-
-    return '\u6210\u5458#$memberId';
   }
 
   Future<void> _handleTaskAddTap() async {
@@ -2683,6 +1992,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
+    if (!_canAddTask) return;
     if (_homeTasks.length >= HomeSceneGame.maxTaskCount) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -2695,94 +2005,90 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       return;
     }
 
-    final newTask = await _showTaskEditorDialog(isEditing: false);
-
-    if (!mounted || newTask == null) {
-      return;
-    }
-
-    try {
-      await _createTask(newTask, user.id, familyId);
-    } catch (error) {
-      if (mounted) {
-        showFriendlyApiErrorSnackBar(
-          context,
-
-          error,
-
-          fallbackMessage:
-              '\u521b\u5efa\u4efb\u52a1\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5',
-        );
-      }
-      return;
-    }
-
-    if (!mounted) return;
-    _game.addTaskItem(newTask.taskLabel, points: newTask.points);
-
-    try {
-      await _loadHomeTasks();
-    } catch (error) {
-      if (mounted) {
-        showFriendlyApiErrorSnackBar(
-          context,
-          error,
-          fallbackMessage:
-              '\u4efb\u52a1\u5df2\u521b\u5efa\uff0c\u4f46\u5237\u65b0\u4efb\u52a1\u5217\u8868\u5931\u8d25',
-        );
-      }
-    }
+    await _showTaskEditorDialog(actor: user.id, family: familyId);
   }
 
-  Future<void> _createTask(
-    _TaskEditorResult task,
-    int accountId,
-    int familyId,
-  ) async {
-    if (_isReadOnlyAfterTrial) {
-      throw StateError(_membershipRequiredMessage);
-    }
-
-    final dio = ref.read(apiClientProvider).dio;
-    await dio.post(
-      '/api/families/$familyId/tasks',
-      data: _taskMutationPayload(task),
-      options: Options(extra: {'expectedUserId': accountId}),
-    );
-  }
-
-  Map<String, dynamic> _taskMutationPayload(_TaskEditorResult task) {
-    return <String, dynamic>{'title': task.taskLabel, 'points': task.points};
-  }
-
-  Future<_TaskEditorResult?> _showTaskEditorDialog({
-    required bool isEditing,
-
-    String? initialTaskLabel,
-
-    int? initialTaskPoints,
-  }) {
-    if (_isReadOnlyAfterTrial) {
-      _showReadOnlyPaywall();
-      return Future<_TaskEditorResult?>.value();
-    }
-
-    return showAppModalDialog<_TaskEditorResult>(
+  Future<TaskEditOutcome?> _showTaskEditorDialog({
+    required int actor,
+    required int family,
+    FamilyTask? task,
+  }) async {
+    if (!_visible) return null;
+    final version = _accountVersion;
+    bool current() =>
+        mounted &&
+        _accountVersion == version &&
+        ref.read(authProvider).user?.id == actor &&
+        ref.read(authProvider).user?.familyId == family;
+    final creation = task == null
+        ? ref.read(familyCreationProvider).draft()
+        : null;
+    final result = await showAppModalDialog<TaskEditOutcome>(
       context: context,
-      barrierLabel: 'task_editor_dialog',
+      barrierLabel: '关闭任务编辑',
       blurSigma: 7,
       barrierTint: const Color(0x32674A30),
       transitionDuration: const Duration(milliseconds: 220),
       beginScale: 0.96,
       beginYOffset: 16,
-      pageBuilder: (dialogContext) {
-        return _TaskEditorSpriteDialog(
-          isEditing: isEditing,
-          initialTaskLabel: initialTaskLabel,
-          initialTaskPoints: initialTaskPoints,
-        );
-      },
+      pageBuilder: (_) => TaskEditorDialog(
+        creation: creation,
+        actor: actor,
+        family: family,
+        editing: task != null,
+        initialTitle: task?.title,
+        initialPoints: task?.points,
+        background: const _TaskDialogPanelBackground(),
+        onSave: (name, points) async {
+          void checkAccess() {
+            if (!current() || !_isAdmin || _isReadOnlyAfterTrial) {
+              throw StateError(_membershipRequiredMessage);
+            }
+          }
+
+          checkAccess();
+          if (task == null) {
+            return creation!.submit(
+              details: (title: name, points: points),
+              choose: () => showFamilyCreationChoice(
+                context,
+                creation,
+                addingMember: false,
+              ),
+              write: (submissionId) async {
+                checkAccess();
+                await ref
+                    .read(familyServiceProvider)
+                    .createTask(
+                      accountId: actor,
+                      familyId: family,
+                      title: name,
+                      points: points,
+                      submissionId: submissionId,
+                    );
+              },
+            );
+          }
+          final dio = ref.read(apiClientProvider).dio;
+          final options = Options(extra: {'expectedUserId': actor});
+          await dio.put(
+            '/api/tasks/${task.id}',
+            data: {'title': name, if (points != task.points) 'points': points},
+            options: options,
+          );
+          return true;
+        },
+      ),
     );
+    if (!current()) return null;
+    final saved = result == TaskEditOutcome.saved;
+    // Confirmed creations notify the visible board directly, even if this
+    // editor belongs to an earlier visit that has already been disposed.
+    if ((saved && task != null) || (!saved && creation?.unconfirmed == true)) {
+      _pendingTaskWrite = saved ? _TaskWrite.saved : _TaskWrite.unconfirmed;
+      await _loadHomeTasks();
+    }
+    return result;
   }
 
   Future<bool> _confirmDeleteTask(String taskLabel) async {
@@ -2811,22 +2117,114 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     return result ?? false;
   }
 
+  List<CompletionTarget> _unlistedCompletions() {
+    if (_pendingRecipients.isEmpty || _taskSnapshot.value.isLoading) {
+      return const [];
+    }
+    final user = ref.read(authProvider).user;
+    if (user == null || user.familyId == null) return const [];
+    final members = ref.read(familyProvider).members.map((m) => m.id).toSet();
+    final active = _homeTasks.map((t) => t.id).toSet();
+    return [
+      for (final item in _pendingRecipients.entries)
+        if (!active.contains(item.key))
+          for (final memberId in item.value)
+            if (members.contains(memberId))
+              (
+                accountId: user.id,
+                familyId: user.familyId!,
+                taskId: item.key,
+                memberId: memberId,
+              ),
+    ];
+  }
+
+  Future<void> _showPendingReceipts() async {
+    if (_choosingCompletion) return;
+    final version = _accountVersion;
+    _choosingCompletion = true;
+    try {
+      try {
+        await ref.read(familyProvider.notifier).loadFamily(reusePending: true);
+      } catch (error) {
+        if (mounted && version == _accountVersion) {
+          showFriendlyApiErrorSnackBar(
+            context,
+            error,
+            fallbackMessage: '未能核对家庭成员，请稍后重试',
+          );
+        }
+        return;
+      }
+      if (!mounted || version != _accountVersion) return;
+      final targets = _unlistedCompletions();
+      if (targets.isEmpty) return;
+      await showAppModalDialog<void>(
+        context: context,
+        barrierLabel: '关闭核对',
+        blurSigma: 6,
+        barrierTint: PickStarPetDialogTheme.barrierTint,
+        beginScale: 0.95,
+        beginYOffset: 16,
+        pageBuilder: (_) => PendingTaskReceiptsDialog(targets: targets),
+      );
+      if (mounted && version == _accountVersion) await _syncPendingRecipients();
+    } finally {
+      _choosingCompletion = false;
+    }
+  }
+
+  Future<void> _syncPendingRecipients() async {
+    final version = _accountVersion;
+    final user = ref.read(authProvider).user;
+    final familyId = user?.familyId;
+    if (user == null || familyId == null) return;
+    try {
+      final pending = await ref
+          .read(familyServiceProvider)
+          .pendingRecipients(user.id, familyId);
+      if (!mounted || version != _accountVersion) return;
+      if (pending.isEmpty && _pendingRecipients.isEmpty) return;
+      setState(() => _pendingRecipients = pending);
+    } catch (error) {
+      debugPrint('读取待核对打卡失败：${error.runtimeType}');
+    }
+  }
+
+  void _scheduleTaskExpiry({bool onOpen = false}) {
+    _taskExpiryTimer?.cancel();
+    if (!_taskPanelVisible) return;
+    final delay = FamilyTask.nextRefresh(_homeTasks, onOpen: onOpen);
+    if (delay != null) _taskExpiryTimer = Timer(delay, _loadHomeTasks);
+  }
+
+  void _publishTasks(List<FamilyTask> tasks) {
+    setState(() {
+      _taskSnapshot.value = AsyncData(tasks);
+      _taskPanelFirstTask = _taskPanelFirstTask.clamp(
+        0,
+        math.max(0, _homeTasks.length - 1),
+      );
+    });
+    _scheduleTaskExpiry();
+    _syncGameTasksFromServer();
+  }
+
   Future<void> _loadHomeTasks() async {
     if (!mounted) return;
     final load = ++_taskLoadVersion;
+    final revision = ref.read(familyCreationProvider).taskRevision;
+    _loadingTaskRevision = revision;
     final user = ref.read(authProvider).user;
     final familyId = user?.familyId;
 
     if (user == null || familyId == null) {
-      setState(() {
-        _homeTasks = const <Map<String, dynamic>>[];
-        _taskPanelPageIndex = 0;
-      });
-
-      _syncGameTasksFromServer();
+      _publishTasks(const []);
       return;
     }
 
+    _taskSnapshot.value = const AsyncLoading<List<FamilyTask>>()
+        .copyWithPrevious(_taskSnapshot.value);
     try {
       final dio = ref.read(apiClientProvider).dio;
       final response = await dio.get(
@@ -2841,32 +2239,27 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       final payload = response.data;
 
       if (payload is! List) {
-        return;
+        throw const FormatException('任务列表返回异常');
       }
 
       final tasks = payload
-          .map((item) => Map<String, dynamic>.from(item as Map))
+          .whereType<Map>()
           .where((task) => task['is_active'] != false)
+          .map(FamilyTask.fromJson)
           .toList(growable: false);
 
-      final nextPageCount = math.max(
-        1,
-        (tasks.length + _taskPanelPageSize - 1) ~/ _taskPanelPageSize,
-      );
-
-      setState(() {
-        _homeTasks = tasks;
-        _taskPanelPageIndex = _taskPanelPageIndex.clamp(
-          0,
-          math.max(0, nextPageCount - 1),
-        );
-      });
-
-      _syncGameTasksFromServer();
-    } catch (error) {
+      // A receipt arriving during this read still needs a newer snapshot.
+      _lastReadTaskRevision = revision;
+      _pendingTaskWrite = null;
+      _publishTasks(tasks);
+    } catch (error, stack) {
       if (mounted &&
           load == _taskLoadVersion &&
           ref.read(authProvider).user?.familyId == familyId) {
+        _taskSnapshot.value = AsyncError<List<FamilyTask>>(
+          error,
+          stack,
+        ).copyWithPrevious(_taskSnapshot.value);
         showFriendlyApiErrorSnackBar(
           context,
           error,
@@ -2880,11 +2273,7 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   void _syncGameTasksFromServer() {
     final seeds = _homeTasks
         .map(
-          (item) => HomeSceneTaskSeed(
-            title: (item['title'] ?? '').toString(),
-
-            points: _asInt(item['points'], fallback: 10),
-          ),
+          (item) => HomeSceneTaskSeed(title: item.title, points: item.points),
         )
         .toList();
 
@@ -2916,18 +2305,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       'fish' => 'turtle',
       _ => selectablePetTypes[pet.id % selectablePetTypes.length],
     };
-  }
-
-  int _asInt(dynamic value, {int fallback = 0}) {
-    if (value is int) {
-      return value;
-    }
-
-    if (value is num) {
-      return value.toInt();
-    }
-
-    return int.tryParse('$value') ?? fallback;
   }
 
   Pet? _findPetById(int petId) {
@@ -2980,14 +2357,25 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
     }
   }
 
-  void _showTopSnackBar(String message, {VoidCallback? onTap}) {
+  void _clearTopSnackBar() {
+    _topSnackBarTimer?.cancel();
+    _topSnackBarTimer = null;
     _topSnackBarEntry?.remove();
+    _topSnackBarEntry = null;
+  }
+
+  void _showTopSnackBar(
+    String message, {
+    VoidCallback? onTap,
+    Duration duration = _topSnackBarDuration,
+  }) {
+    _clearTopSnackBar();
 
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
     if (overlay == null) {
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(message)));
+      ).showSnackBar(SnackBar(content: Text(message), duration: duration));
       return;
     }
 
@@ -3008,19 +2396,15 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 
     _topSnackBarEntry = entry;
     overlay.insert(entry);
-    Future<void>.delayed(_topSnackBarDuration, () {
-      if (_topSnackBarEntry != entry) {
-        return;
-      }
-      entry.remove();
-      _topSnackBarEntry = null;
-    });
+    _topSnackBarTimer = Timer(duration, _clearTopSnackBar);
   }
 
   @override
   void dispose() {
-    _topSnackBarEntry?.remove();
-    _topSnackBarEntry = null;
+    WidgetsBinding.instance.removeObserver(this);
+    _clearTopSnackBar();
+    _taskExpiryTimer?.cancel();
+    _taskSnapshot.dispose();
     _taskPanelController.dispose();
     _game.startExitAnimation();
 
@@ -3030,6 +2414,23 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
   @override
   Widget build(BuildContext context) {
     ref.watch(coreMutationBlockedProvider);
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    _game.setReducedMotion(reduce);
+    if (reduce && _taskPanelController.isAnimating) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !_game.reducedMotion ||
+            !_taskPanelController.isAnimating) {
+          return;
+        }
+        _taskPanelController.stop(canceled: false);
+        _taskPanelController.value = _taskPanelExpanded ? 1 : 0;
+      });
+    }
+    if (_taskPanelVisible) {
+      ref.watch(familyProvider.select((state) => state.members));
+      ref.watch(authProvider.select((state) => state.user?.isAdmin));
+    }
 
     ref.listen<String>(authProvider.select(_homeGuideAuthScopeSignature), (
       previous,
@@ -3042,23 +2443,43 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
       if (!mounted) return;
       _accountVersion++;
       _taskLoadVersion++;
+      _clearTopSnackBar();
       setState(() {
         _homeGuideLoading = true;
         _homeGuideProgress = null;
         _homeGuideCompletionPaywallQueued = false;
-        _homeTasks = const [];
-        _taskPanelPageIndex = 0;
-        _taskPanelCompletingTaskId = null;
+        _pendingTaskWrite = null;
+        _lastReadTaskRevision = 0;
+        _taskSnapshot.value = const AsyncData([]);
+        _pendingRecipients = const {};
+        _taskPanelFirstTask = 0;
+        _dismissReceipt();
+        _taskExpiryTimer?.cancel();
       });
       _syncGameTasksFromServer();
       // The new account gets its own keyed scene and requests in initState.
     });
+
+    ref.listen(
+      familyCreationProvider.select((session) => session.taskRevision),
+      (previous, revision) {
+        if (!mounted || !_taskPanelVisible || revision <= (previous ?? 0)) {
+          return;
+        }
+        _pendingTaskWrite = _TaskWrite.saved;
+        unawaited(_loadHomeTasks());
+      },
+    );
 
     // FamilyNotifier owns reloads on account changes and after mutations.
     // Rendering a new snapshot must never trigger a new network request.
     ref.listen(familyProvider.select((state) => state.members), (_, _) {
       _syncGamePetsFromServer();
     });
+    ref.listen(
+      authProvider.select((state) => state.user?.isAdmin),
+      (_, _) => _refreshHomeGuideProgress(),
+    );
 
     ref.listen<SubscriptionState>(subscriptionProvider, (previous, next) {
       if (previous?.isInitialized == next.isInitialized &&
@@ -3079,9 +2500,6 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
             !(guideStep == HomeGuideStep.petArea && _game.allPetImagesFailed);
         _game.setHomeGuideStep(shouldShowGuideOverlay ? guideStep : null);
         _game.setHomeGuidePetFrozen(shouldShowGuideOverlay);
-        _game.setHomeGuidePetsHidden(
-          shouldShowGuideOverlay && guideStep == HomeGuideStep.familyFrame,
-        );
         return ColoredBox(
           color: const Color(0xFFF6E8CB),
           child: Stack(
@@ -3110,23 +2528,24 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
                 },
               ),
               if (!shouldShowGuideOverlay && !_taskPanelVisible)
-                _FamilySpaceHeader(sceneHeight: size.height),
+                HomeSceneSemantics(game: _game),
               if (_taskPanelVisible)
                 PopScope(
                   canPop: false,
                   onPopInvokedWithResult: (didPop, _) {
                     if (!didPop) unawaited(_hideTaskPanel());
                   },
-                  child: _buildAnimatedTaskPanelOverlay(size),
+                  child: ValueListenableBuilder(
+                    valueListenable: _taskSnapshot,
+                    builder: (_, _, _) => _buildAnimatedTaskPanelOverlay(size),
+                  ),
                 ),
               if (shouldShowGuideOverlay)
                 Builder(
                   builder: (context) {
                     final anchorRect = _homeGuideAnchorRect(size);
                     final step = guideStep;
-                    if (anchorRect == null ||
-                        step == null ||
-                        step == HomeGuideStep.done) {
+                    if (step == null || step == HomeGuideStep.done) {
                       return const SizedBox.shrink();
                     }
                     return HomeGuideOverlay(
@@ -3135,10 +2554,17 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
                       screenSize: size,
                       targetAssetPath: _game.guideTargetAssetPath(step),
                       targetAssetCropRect: _game.guideTargetAssetCropRect(step),
-                      onHotspotTap: () => _handleHomeGuideHotspotTap(step),
+                      onHotspotTap: () => _game.activateHotspot(
+                        () => _handleHomeGuideHotspotTap(step),
+                      ),
                       onSkip: _skipHomeGuide,
                     );
                   },
+                ),
+              if (!_taskPanelVisible)
+                _FamilySpaceHeader(
+                  sceneHeight: size.height,
+                  guiding: shouldShowGuideOverlay,
                 ),
             ],
           ),
@@ -3149,7 +2575,9 @@ class _HomeSceneFlameViewState extends ConsumerState<HomeSceneFlameView>
 }
 
 class _FamilySpaceHeader extends ConsumerWidget {
-  const _FamilySpaceHeader({required this.sceneHeight});
+  const _FamilySpaceHeader({required this.sceneHeight, required this.guiding});
+
+  final bool guiding;
 
   final double sceneHeight;
 
@@ -3159,6 +2587,12 @@ class _FamilySpaceHeader extends ConsumerWidget {
     // The task note hangs near the top-left corner on short screens.
     final headerBottom =
         MediaQuery.paddingOf(context).top + 4 + kMinInteractiveDimension;
+    final compact = blocked || headerBottom > sceneHeight * 0.13;
+    final titleFits =
+        !guiding &&
+        !compact &&
+        MediaQuery.sizeOf(context).width >= 344 &&
+        MediaQuery.textScalerOf(context).scale(18) <= 23;
     return Positioned(
       left: 12,
       right: 12,
@@ -3169,8 +2603,33 @@ class _FamilySpaceHeader extends ConsumerWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (blocked) const MembershipStatusBanner(),
-            PersonalModeButton(
-              compact: blocked || headerBottom > sceneHeight * 0.13,
+            Stack(
+              alignment: Alignment.centerLeft,
+              children: [
+                if (titleFits)
+                  IgnorePointer(
+                    child: Center(
+                      child: Semantics(
+                        header: true,
+                        child: const Text(
+                          '我们的家',
+                          style: TextStyle(
+                            color: Color(0xff573417),
+                            fontSize: 18,
+                            fontWeight: FontWeight.w800,
+                            shadows: [
+                              Shadow(
+                                color: Color(0xffffedbc),
+                                offset: Offset(0, 1.5),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                PersonalModeButton(compact: compact),
+              ],
             ),
           ],
         ),
@@ -3262,7 +2721,6 @@ class _TaskPanelAddButtonState extends State<_TaskPanelAddButton> {
     if (_tapPending) {
       return;
     }
-    Feedback.forTap(context);
     setState(() {
       _pressed = true;
       _tapPending = true;
@@ -3296,13 +2754,15 @@ class _TaskPanelAddButtonState extends State<_TaskPanelAddButton> {
         child: AnimatedScale(
           duration: const Duration(milliseconds: 90),
           curve: Curves.easeOutCubic,
-          scale: _pressed ? 0.88 : 1,
+          scale: _pressed && !MediaQuery.disableAnimationsOf(context)
+              ? 0.88
+              : 1,
           child: AnimatedOpacity(
             duration: const Duration(milliseconds: 90),
             opacity: _pressed ? 0.76 : 1,
             child: Image.asset(
               TaskBoardReferenceAsset.addTaskButton,
-              fit: BoxFit.fill,
+              fit: BoxFit.contain,
               filterQuality: FilterQuality.high,
             ),
           ),
@@ -3816,486 +3276,6 @@ class _TaskDeleteActionButtonState extends State<_TaskDeleteActionButton> {
   }
 }
 
-class _TaskEditorResult {
-  const _TaskEditorResult({required this.taskLabel, required this.points})
-    : deleteRequested = false;
-
-  const _TaskEditorResult.delete()
-    : taskLabel = '',
-      points = 0,
-      deleteRequested = true;
-
-  final String taskLabel;
-
-  final int points;
-
-  final bool deleteRequested;
-}
-
-class _CompletionMemberSelectContent extends StatefulWidget {
-  const _CompletionMemberSelectContent({
-    required this.initialMemberId,
-    required this.options,
-  });
-
-  final int? initialMemberId;
-  final List<PickStarPetSelectOption<int>> options;
-
-  @override
-  State<_CompletionMemberSelectContent> createState() =>
-      _CompletionMemberSelectContentState();
-}
-
-class _CompletionMemberSelectContentState
-    extends State<_CompletionMemberSelectContent> {
-  late int? _selectedMemberId;
-  late final Future<SpriteAtlas> _spriteAtlasFuture;
-
-  @override
-  void initState() {
-    super.initState();
-    _spriteAtlasFuture = TaskEditorSheetSpriteCatalog.atlasAsset.load();
-    _selectedMemberId =
-        widget.options.any((option) => option.value == widget.initialMemberId)
-        ? widget.initialMemberId
-        : widget.options.isEmpty
-        ? null
-        : widget.options.first.value;
-  }
-
-  PickStarPetSelectOption<int>? get _selectedOption {
-    for (final option in widget.options) {
-      if (option.value == _selectedMemberId) {
-        return option;
-      }
-    }
-    return widget.options.isEmpty ? null : widget.options.first;
-  }
-
-  void _selectMember(int value) {
-    if (_selectedMemberId == value) {
-      return;
-    }
-    setState(() => _selectedMemberId = value);
-  }
-
-  void _confirm() {
-    final selectedMemberId = _selectedMemberId;
-    if (selectedMemberId == null) {
-      return;
-    }
-    Navigator.of(context).pop(selectedMemberId);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final screenSize = MediaQuery.sizeOf(context);
-    final panelSize = _taskMutationDialogSize(screenSize);
-    final buttonGap = _completeMemberDialogDesignSize.width * 0.035;
-    final buttonMaxGroupWidth = _completeMemberDialogDesignSize.width * 0.70;
-
-    return SafeArea(
-      minimum: PickStarPetDialogGutter.mediumInsets,
-      child: Center(
-        child: Transform.translate(
-          offset: Offset(_taskDialogVisibleCenterOffset(panelSize.width), 0),
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () {},
-            child: Material(
-              color: Colors.transparent,
-              child: SizedBox(
-                width: panelSize.width,
-                height: panelSize.height,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    const Positioned.fill(child: _TaskDialogPanelBackground()),
-                    Positioned.fill(
-                      child: FittedBox(
-                        fit: BoxFit.fill,
-                        child: FutureBuilder<SpriteAtlas>(
-                          future: _spriteAtlasFuture,
-                          builder: (context, snapshot) {
-                            if (!snapshot.hasData) {
-                              return SizedBox(
-                                width: _completeMemberDialogDesignSize.width,
-                                height: _completeMemberDialogDesignSize.height,
-                              );
-                            }
-
-                            final sprites = TaskEditorSheetSpriteCatalog(
-                              snapshot.requireData,
-                            );
-                            final cancelButtonAspectRatio =
-                                sprites.cancelButtonBg.aspectRatio;
-                            final confirmButtonAspectRatio =
-                                sprites.saveButtonBg.aspectRatio;
-                            final buttonHeight = math.min(
-                              _completeMemberDialogDesignSize.height * 0.112,
-                              (buttonMaxGroupWidth - buttonGap) /
-                                  (cancelButtonAspectRatio +
-                                      confirmButtonAspectRatio),
-                            );
-                            final cancelButtonWidth =
-                                buttonHeight * cancelButtonAspectRatio;
-                            final confirmButtonWidth =
-                                buttonHeight * confirmButtonAspectRatio;
-                            final buttonGroupWidth =
-                                cancelButtonWidth +
-                                buttonGap +
-                                confirmButtonWidth;
-                            final buttonGroupLeft =
-                                (_completeMemberDialogDesignSize.width -
-                                    buttonGroupWidth) *
-                                0.5;
-
-                            return SizedBox(
-                              width: _completeMemberDialogDesignSize.width,
-                              height: _completeMemberDialogDesignSize.height,
-                              child: Stack(
-                                clipBehavior: Clip.none,
-                                children: [
-                                  const Positioned(
-                                    left: 42,
-                                    top: 52,
-                                    width: 352,
-                                    height: 47,
-                                    child: Align(
-                                      alignment: Alignment.center,
-                                      child: Text(
-                                        '选择完成人员',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: Color(0xFF4D3623),
-                                          fontSize:
-                                              _completeMemberTitleFontSize,
-                                          fontWeight: FontWeight.w900,
-                                          height: 1,
-                                          letterSpacing: 0,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const Positioned(
-                                    left: 74,
-                                    top: 126,
-                                    width: 132,
-                                    height: 30,
-                                    child: Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: Text(
-                                        '完成成员',
-                                        maxLines: 1,
-                                        style: TextStyle(
-                                          color: Color(0xFF4D3623),
-                                          fontSize:
-                                              _completeMemberLabelFontSize,
-                                          fontWeight: FontWeight.w900,
-                                          height: 1,
-                                          letterSpacing: 0,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  Positioned(
-                                    left: 74,
-                                    top: 158,
-                                    width: 288,
-                                    height: _completeMemberFieldHeight,
-                                    child: _CompleteMemberClosedField(
-                                      label: _selectedOption?.label ?? '',
-                                    ),
-                                  ),
-                                  Positioned(
-                                    left: 74,
-                                    top: 214,
-                                    width: 288,
-                                    height: 193,
-                                    child: _CompleteMemberOptionsList(
-                                      options: widget.options,
-                                      selectedMemberId: _selectedMemberId,
-                                      onSelected: _selectMember,
-                                    ),
-                                  ),
-                                  Positioned(
-                                    left: buttonGroupLeft,
-                                    bottom:
-                                        _completeMemberDialogDesignSize.height *
-                                        0.075,
-                                    width: cancelButtonWidth,
-                                    height: buttonHeight,
-                                    child: _TaskEditorSpriteImageButton(
-                                      sprites: sprites,
-                                      backgroundFrame: sprites.cancelButtonBg,
-                                      fallbackText: '取消',
-                                      semanticsLabel: '取消',
-                                      onTap: () => Navigator.of(context).pop(),
-                                    ),
-                                  ),
-                                  Positioned(
-                                    left:
-                                        buttonGroupLeft +
-                                        cancelButtonWidth +
-                                        buttonGap,
-                                    bottom:
-                                        _completeMemberDialogDesignSize.height *
-                                        0.075,
-                                    width: confirmButtonWidth,
-                                    height: buttonHeight,
-                                    child: Opacity(
-                                      opacity: _selectedMemberId == null
-                                          ? 0.55
-                                          : 1,
-                                      child: _TaskEditorSpriteImageButton(
-                                        sprites: sprites,
-                                        backgroundFrame: sprites.saveButtonBg,
-                                        fallbackText: '确认完成',
-                                        semanticsLabel: '确认完成',
-                                        onTap: _selectedMemberId == null
-                                            ? () {}
-                                            : _confirm,
-                                      ),
-                                    ),
-                                  ),
-                                  Positioned(
-                                    top: 0,
-                                    right:
-                                        _completeMemberDialogDesignSize.width *
-                                        0.005,
-                                    width:
-                                        _completeMemberDialogDesignSize.width *
-                                        0.124,
-                                    height:
-                                        _completeMemberDialogDesignSize.width *
-                                        0.124,
-                                    child: _TaskDialogCloseButton(
-                                      onPressed: () =>
-                                          Navigator.of(context).pop(),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            );
-                          },
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _CompleteMemberAssetImage extends StatelessWidget {
-  const _CompleteMemberAssetImage({required this.assetPath});
-
-  final String assetPath;
-
-  @override
-  Widget build(BuildContext context) {
-    return Image.asset(
-      assetPath,
-      fit: BoxFit.contain,
-      filterQuality: FilterQuality.high,
-    );
-  }
-}
-
-class _CompleteMemberClosedField extends StatelessWidget {
-  const _CompleteMemberClosedField({required this.label});
-
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: _completeMemberFieldFillColor,
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x295E3A20),
-            blurRadius: 4,
-            offset: Offset(0, 2),
-          ),
-        ],
-      ),
-      foregroundDecoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: _completeMemberFieldBorderColor, width: 3),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          Positioned(
-            left: 30,
-            top: 5,
-            right: 74,
-            bottom: 5,
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Color(0xFF4D3623),
-                  fontSize: _completeMemberFieldFontSize,
-                  fontWeight: FontWeight.w900,
-                  height: 1,
-                  letterSpacing: 0,
-                ),
-              ),
-            ),
-          ),
-          const Positioned(
-            right: 27,
-            top: 22,
-            width: 34,
-            height: 22,
-            child: _CompleteMemberAssetImage(
-              assetPath: _completeMemberDropdownArrowAsset,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _CompleteMemberOptionsList extends StatelessWidget {
-  const _CompleteMemberOptionsList({
-    required this.options,
-    required this.selectedMemberId,
-    required this.onSelected,
-  });
-
-  final List<PickStarPetSelectOption<int>> options;
-  final int? selectedMemberId;
-  final ValueChanged<int> onSelected;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: _completeMemberMenuFillColor,
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x1F5E3A20),
-            blurRadius: 5,
-            offset: Offset(0, 2),
-          ),
-        ],
-      ),
-      foregroundDecoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: _completeMemberFieldBorderColor, width: 2),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(16),
-        child: Scrollbar(
-          child: ListView.builder(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
-            physics: const ClampingScrollPhysics(),
-            itemExtent: _completeMemberOptionExtent,
-            itemCount: options.length,
-            itemBuilder: (context, index) {
-              final option = options[index];
-              return _CompleteMemberOptionRow(
-                option: option,
-                selected: option.value == selectedMemberId,
-                onSelected: onSelected,
-              );
-            },
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _CompleteMemberOptionRow extends StatelessWidget {
-  const _CompleteMemberOptionRow({
-    required this.option,
-    required this.selected,
-    required this.onSelected,
-  });
-
-  final PickStarPetSelectOption<int> option;
-  final bool selected;
-  final ValueChanged<int> onSelected;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      height: 55,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => onSelected(option.value),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Positioned.fill(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: selected
-                        ? _completeMemberOptionSelectedColor
-                        : _completeMemberOptionFillColor,
-                    borderRadius: BorderRadius.circular(13),
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              left: 22,
-              top: 5,
-              right: selected ? 62 : 22,
-              bottom: 5,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  option.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Color(0xFF4D3623),
-                    fontSize: _completeMemberOptionFontSize,
-                    fontWeight: FontWeight.w900,
-                    height: 1,
-                    letterSpacing: 0,
-                  ),
-                ),
-              ),
-            ),
-            if (selected)
-              const Positioned(
-                right: 17,
-                top: 13,
-                width: 34,
-                height: 32,
-                child: _CompleteMemberAssetImage(
-                  assetPath: _completeMemberCheckmarkAsset,
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 class _TaskDialogPanelBackground extends StatelessWidget {
   const _TaskDialogPanelBackground();
 
@@ -4325,166 +3305,6 @@ class _TaskDialogPanelBackground extends StatelessWidget {
   }
 }
 
-class _TaskEditorSpriteDialog extends StatefulWidget {
-  const _TaskEditorSpriteDialog({
-    required this.isEditing,
-
-    this.initialTaskLabel,
-
-    this.initialTaskPoints,
-  });
-
-  final bool isEditing;
-
-  final String? initialTaskLabel;
-
-  final int? initialTaskPoints;
-
-  @override
-  State<_TaskEditorSpriteDialog> createState() =>
-      _TaskEditorSpriteDialogState();
-}
-
-class _TaskEditorSpriteDialogState extends State<_TaskEditorSpriteDialog> {
-  late final TextEditingController _taskNameController;
-  late final TextEditingController _taskPointsController;
-  late final Future<SpriteAtlas> _spriteAtlasFuture;
-  String? _validationMessage;
-
-  @override
-  void initState() {
-    super.initState();
-    _spriteAtlasFuture = TaskEditorSheetSpriteCatalog.atlasAsset.load();
-    _taskNameController = TextEditingController(
-      text: widget.initialTaskLabel ?? '',
-    );
-    final initialPoints = (widget.initialTaskPoints ?? 10).clamp(
-      _taskPointsMin,
-      _taskPointsMax,
-    );
-    _taskPointsController = TextEditingController(text: '$initialPoints');
-  }
-
-  @override
-  void dispose() {
-    _taskNameController.dispose();
-    _taskPointsController.dispose();
-    super.dispose();
-  }
-
-  void _save() {
-    final trimmedName = _taskNameController.text.trim();
-    final points = int.tryParse(_taskPointsController.text.trim());
-
-    final validationMessage = _validateTaskInput(
-      taskName: trimmedName,
-      points: points,
-    );
-    if (validationMessage != null) {
-      setState(() => _validationMessage = validationMessage);
-      return;
-    }
-
-    if (_validationMessage != null) {
-      setState(() => _validationMessage = null);
-    }
-
-    Navigator.of(
-      context,
-    ).pop(_TaskEditorResult(taskLabel: trimmedName, points: points!));
-  }
-
-  void _requestDelete() {
-    Navigator.of(context).pop(const _TaskEditorResult.delete());
-  }
-
-  String? _validateTaskInput({required String taskName, required int? points}) {
-    if (taskName.isEmpty) {
-      return '\u8bf7\u8f93\u5165\u4efb\u52a1\u540d';
-    }
-    if (taskName.length > _taskTitleMaxLength) {
-      return '\u4efb\u52a1\u540d\u6700\u591a $_taskTitleMaxLength \u5b57';
-    }
-    if (points == null) {
-      return '\u8bf7\u8f93\u5165\u79ef\u5206';
-    }
-    if (points < _taskPointsMin || points > _taskPointsMax) {
-      return '\u79ef\u5206\u9700\u5728 $_taskPointsMin-$_taskPointsMax \u4e4b\u95f4';
-    }
-    return null;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final screenSize = MediaQuery.sizeOf(context);
-    final viewInsets = MediaQuery.viewInsetsOf(context);
-    final panelSize = _taskMutationDialogSize(screenSize);
-
-    return SafeArea(
-      child: AnimatedPadding(
-        duration: const Duration(milliseconds: 150),
-        curve: Curves.easeOutCubic,
-        padding: EdgeInsets.only(bottom: viewInsets.bottom * 0.72),
-        child: Center(
-          child: Transform.translate(
-            offset: Offset(_taskDialogVisibleCenterOffset(panelSize.width), 0),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => FocusScope.of(context).unfocus(),
-              child: Material(
-                color: Colors.transparent,
-                child: SizedBox(
-                  width: panelSize.width,
-                  height: panelSize.height,
-                  child: FutureBuilder<SpriteAtlas>(
-                    future: _spriteAtlasFuture,
-                    builder: (context, snapshot) {
-                      if (!snapshot.hasData) {
-                        return const SizedBox.shrink();
-                      }
-
-                      final sprites = TaskEditorSheetSpriteCatalog(
-                        snapshot.requireData,
-                      );
-                      return Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          Positioned.fill(
-                            child: _TaskEditorSpriteCard(
-                              sprites: sprites,
-                              isEditing: widget.isEditing,
-                              validationMessage: _validationMessage,
-                              taskNameController: _taskNameController,
-                              taskPointsController: _taskPointsController,
-                              onSave: _save,
-                              onDelete: _requestDelete,
-                              onCancel: () => Navigator.of(context).pop(),
-                              bottomInset: viewInsets.bottom > 0 ? 8 : 0,
-                            ),
-                          ),
-                          Positioned(
-                            top: 0,
-                            right: panelSize.width * 0.005,
-                            width: panelSize.width * 0.124,
-                            height: panelSize.width * 0.124,
-                            child: _TaskDialogCloseButton(
-                              onPressed: () => Navigator.of(context).pop(),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _TaskDialogCloseButton extends StatelessWidget {
   const _TaskDialogCloseButton({required this.onPressed});
 
@@ -4502,458 +3322,6 @@ class _TaskDialogCloseButton extends StatelessWidget {
           _sharedCloseButtonAsset,
           fit: BoxFit.contain,
           filterQuality: FilterQuality.high,
-        ),
-      ),
-    );
-  }
-}
-
-class _InsetSampledAssetImage extends StatelessWidget {
-  const _InsetSampledAssetImage({
-    required this.assetPath,
-    required this.sampleInset,
-  });
-
-  final String assetPath;
-  final double sampleInset;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth;
-        final height = constraints.maxHeight;
-        if (width <= 0 || height <= 0 || sampleInset <= 0) {
-          return Image.asset(
-            assetPath,
-            fit: BoxFit.fill,
-            filterQuality: FilterQuality.high,
-          );
-        }
-
-        final sampleWidth = width - (sampleInset * 2);
-        final sampleHeight = height - (sampleInset * 2);
-        if (sampleWidth <= 0 || sampleHeight <= 0) {
-          return Image.asset(
-            assetPath,
-            fit: BoxFit.fill,
-            filterQuality: FilterQuality.high,
-          );
-        }
-
-        final scaleX = width / sampleWidth;
-        final scaleY = height / sampleHeight;
-
-        return ClipRect(
-          child: Transform.scale(
-            scaleX: scaleX,
-            scaleY: scaleY,
-            child: Image.asset(
-              assetPath,
-              fit: BoxFit.fill,
-              filterQuality: FilterQuality.high,
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _TaskEditorSpriteCard extends StatelessWidget {
-  const _TaskEditorSpriteCard({
-    required this.sprites,
-    required this.isEditing,
-    required this.validationMessage,
-    required this.taskNameController,
-    required this.taskPointsController,
-    required this.onSave,
-    required this.onDelete,
-    required this.onCancel,
-    required this.bottomInset,
-  });
-
-  final TaskEditorSheetSpriteCatalog sprites;
-  final bool isEditing;
-  final String? validationMessage;
-  final TextEditingController taskNameController;
-  final TextEditingController taskPointsController;
-  final VoidCallback onSave;
-  final VoidCallback onDelete;
-  final VoidCallback onCancel;
-  final double bottomInset;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final panelSize = constraints.biggest;
-        final titleWidth = panelSize.width * 0.40;
-        final fieldWidth = panelSize.width * 0.80;
-        final fieldHeight = panelSize.height * 0.128;
-        final fieldLeft = (panelSize.width - fieldWidth) * 0.5;
-        final buttonBottom =
-            panelSize.height * (bottomInset > 0 ? 0.052 : 0.075);
-        final buttonGap = panelSize.width * 0.035;
-        final buttonMaxGroupWidth = panelSize.width * 0.70;
-        final cancelButtonAspectRatio = sprites.cancelButtonBg.aspectRatio;
-        final saveButtonAspectRatio = sprites.saveButtonBg.aspectRatio;
-        final buttonHeight = math.min(
-          panelSize.height * 0.112,
-          (buttonMaxGroupWidth - buttonGap) /
-              (cancelButtonAspectRatio + saveButtonAspectRatio),
-        );
-        final cancelButtonWidth = buttonHeight * cancelButtonAspectRatio;
-        final saveButtonWidth = buttonHeight * saveButtonAspectRatio;
-        final buttonGroupWidth =
-            cancelButtonWidth + buttonGap + saveButtonWidth;
-        final buttonGroupLeft = (panelSize.width - buttonGroupWidth) * 0.5;
-
-        return Stack(
-          clipBehavior: Clip.none,
-          children: [
-            Positioned.fill(child: const _TaskDialogPanelBackground()),
-            Positioned(
-              top: panelSize.height * 0.095,
-              left: (panelSize.width - titleWidth) * 0.5,
-              width: titleWidth,
-              height: titleWidth / sprites.titleEditTask.aspectRatio,
-              child: Center(
-                child: Text(
-                  isEditing
-                      ? '\u7f16\u8f91\u4efb\u52a1'
-                      : '\u6dfb\u52a0\u4efb\u52a1',
-                  style: TextStyle(
-                    color: const Color(0xFF4D3623),
-                    fontSize: panelSize.width * 0.075,
-                    fontWeight: FontWeight.w900,
-                    height: 1,
-                    letterSpacing: 0,
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              top: panelSize.height * 0.238,
-              left: fieldLeft,
-              width: panelSize.width * 0.168,
-              height:
-                  panelSize.width * 0.18 / sprites.labelTaskName.aspectRatio,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  '\u4efb\u52a1\u540d',
-                  style: TextStyle(
-                    color: const Color(0xFF4D3623),
-                    fontSize: panelSize.width * 0.048,
-                    fontWeight: FontWeight.w900,
-                    height: 1,
-                    letterSpacing: 0,
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              top: panelSize.height * 0.313,
-              left: fieldLeft,
-              width: fieldWidth,
-              height: fieldHeight,
-              child: _TaskEditorSpriteField(
-                controller: taskNameController,
-                hintText: '\u6574\u7406\u73a9\u5177',
-                maxLength: _taskTitleMaxLength,
-                textInputAction: TextInputAction.next,
-              ),
-            ),
-            Positioned(
-              top: panelSize.height * 0.457,
-              left: fieldLeft,
-              width: panelSize.width * 0.373,
-              height:
-                  panelSize.width *
-                  0.38 /
-                  sprites.labelRewardPoints.aspectRatio,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  '\u5b8c\u6210\u53ef\u83b7\u5f97\u79ef\u5206',
-                  style: TextStyle(
-                    color: const Color(0xFF4D3623),
-                    fontSize: panelSize.width * 0.046,
-                    fontWeight: FontWeight.w900,
-                    height: 1,
-                    letterSpacing: 0,
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              top: panelSize.height * 0.545,
-              left: fieldLeft,
-              width: fieldWidth,
-              height: fieldHeight,
-              child: _TaskEditorSpriteField(
-                controller: taskPointsController,
-                hintText: '10',
-                keyboardType: TextInputType.number,
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                textInputAction: TextInputAction.done,
-              ),
-            ),
-            if (validationMessage != null)
-              Positioned(
-                top: panelSize.height * 0.675,
-                left: panelSize.width * 0.10,
-                right: panelSize.width * 0.10,
-                child: Text(
-                  validationMessage!,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: const Color(0xFFB85F54),
-                    fontSize: panelSize.width * 0.035,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-            if (isEditing)
-              Positioned(
-                top: panelSize.height * 0.690,
-                left: panelSize.width * 0.28,
-                width: panelSize.width * 0.44,
-                height: panelSize.height * 0.085,
-                child: _TaskEditorDeleteSpriteButton(onTap: onDelete),
-              ),
-            Positioned(
-              bottom: buttonBottom,
-              left: buttonGroupLeft,
-              width: cancelButtonWidth,
-              height: buttonHeight,
-              child: _TaskEditorSpriteImageButton(
-                sprites: sprites,
-                backgroundFrame: sprites.cancelButtonBg,
-                fallbackText: '\u53d6\u6d88',
-                semanticsLabel: '\u53d6\u6d88',
-                onTap: onCancel,
-              ),
-            ),
-            Positioned(
-              bottom: buttonBottom,
-              left: buttonGroupLeft + cancelButtonWidth + buttonGap,
-              width: saveButtonWidth,
-              height: buttonHeight,
-              child: _TaskEditorSpriteImageButton(
-                sprites: sprites,
-                backgroundFrame: sprites.saveButtonBg,
-                fallbackText: isEditing
-                    ? '\u4fdd\u5b58\u4fee\u6539'
-                    : '\u521b\u5efa\u4efb\u52a1',
-                semanticsLabel: isEditing
-                    ? '\u4fdd\u5b58\u4fee\u6539'
-                    : '\u521b\u5efa\u4efb\u52a1',
-                onTap: onSave,
-              ),
-            ),
-          ],
-        );
-      },
-    );
-  }
-}
-
-class _TaskEditorSpriteField extends StatelessWidget {
-  const _TaskEditorSpriteField({
-    required this.controller,
-    required this.hintText,
-    this.keyboardType,
-    this.inputFormatters,
-    this.maxLength,
-    this.textInputAction,
-  });
-
-  final TextEditingController controller;
-  final String hintText;
-  final TextInputType? keyboardType;
-  final List<TextInputFormatter>? inputFormatters;
-  final int? maxLength;
-  final TextInputAction? textInputAction;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final fieldHeight = constraints.maxHeight.isFinite
-            ? constraints.maxHeight
-            : 48.0;
-        final dense = fieldHeight < 54;
-        final borderRadius = BorderRadius.circular(18);
-        final horizontalPadding = dense ? 15.0 : 17.0;
-        final verticalPadding = dense ? 10.0 : 14.0;
-        final border = OutlineInputBorder(
-          borderRadius: borderRadius,
-          borderSide: const BorderSide(
-            color: _taskEditorFieldLineColor,
-            width: 1.6,
-          ),
-        );
-
-        return TextField(
-          controller: controller,
-          keyboardType: keyboardType,
-          inputFormatters: inputFormatters,
-          maxLength: maxLength,
-          textInputAction: textInputAction,
-          cursorColor: const Color(0xFF2F2218),
-          maxLines: 1,
-          style: const TextStyle(
-            color: _taskEditorFieldInkColor,
-            fontSize: 17,
-            fontWeight: FontWeight.w800,
-          ),
-          decoration: InputDecoration(
-            hintText: hintText,
-            hintStyle: TextStyle(
-              color: _taskEditorFieldHintColor,
-              fontSize: dense ? 15 : 16,
-              fontWeight: FontWeight.w900,
-            ),
-            counterText: '',
-            isDense: true,
-            filled: true,
-            fillColor: _taskEditorFieldFillColor,
-            contentPadding: EdgeInsets.symmetric(
-              horizontal: horizontalPadding,
-              vertical: verticalPadding,
-            ),
-            border: border,
-            enabledBorder: border,
-            focusedBorder: border.copyWith(
-              borderSide: const BorderSide(
-                color: _taskEditorFieldInkColor,
-                width: 1.8,
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _TaskEditorSpriteImageButton extends StatefulWidget {
-  const _TaskEditorSpriteImageButton({
-    required this.sprites,
-    required this.backgroundFrame,
-    required this.semanticsLabel,
-    required this.onTap,
-    this.fallbackText,
-  });
-
-  final TaskEditorSheetSpriteCatalog sprites;
-  final SpriteAtlasFrame backgroundFrame;
-  final String? fallbackText;
-  final String semanticsLabel;
-  final VoidCallback onTap;
-
-  @override
-  State<_TaskEditorSpriteImageButton> createState() =>
-      _TaskEditorSpriteImageButtonState();
-}
-
-class _TaskEditorSpriteImageButtonState
-    extends State<_TaskEditorSpriteImageButton> {
-  bool _pressed = false;
-
-  void _setPressed(bool pressed) {
-    if (_pressed == pressed) {
-      return;
-    }
-    setState(() => _pressed = pressed);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: widget.semanticsLabel,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        onTapDown: (_) => _setPressed(true),
-        onTapCancel: () => _setPressed(false),
-        onTapUp: (_) => _setPressed(false),
-        child: AnimatedScale(
-          duration: const Duration(milliseconds: 90),
-          curve: Curves.easeOutCubic,
-          scale: _pressed ? 0.985 : 1,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              SpriteFrameImage(
-                imageAsset: widget.sprites.imageAsset,
-                sheetSize: widget.sprites.sheetSize,
-                frame: widget.backgroundFrame,
-                fit: BoxFit.fill,
-              ),
-              if (widget.fallbackText != null)
-                Center(
-                  child: Text(
-                    widget.fallbackText!,
-                    style: const TextStyle(
-                      color: Color(0xFF4D3623),
-                      fontSize: 16,
-                      fontWeight: FontWeight.w900,
-                      height: 1,
-                      letterSpacing: 0,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _TaskEditorDeleteSpriteButton extends StatelessWidget {
-  const _TaskEditorDeleteSpriteButton({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: '\u5220\u9664\u4efb\u52a1',
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            SizedBox(
-              width: 34,
-              height: 40,
-              child: Image.asset(
-                _taskDeleteTrashAsset,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.high,
-              ),
-            ),
-            const SizedBox(width: 8),
-            const Text(
-              '\u5220\u9664\u4efb\u52a1',
-              style: TextStyle(
-                color: Color(0xFFC85445),
-                fontSize: 22,
-                fontWeight: FontWeight.w900,
-                height: 1,
-                letterSpacing: 0,
-              ),
-            ),
-          ],
         ),
       ),
     );

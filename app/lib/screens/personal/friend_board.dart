@@ -48,7 +48,7 @@ class _FriendBoardState extends State<FriendBoard> {
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
         borderRadius: BorderRadius.circular(20),
-        color: PersonalPalette.surface,
+        color: PersonalSurfaces.of(context).surface,
         clipBehavior: Clip.antiAlias,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -96,7 +96,7 @@ class _FriendBoardState extends State<FriendBoard> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Material(
-          color: PersonalPalette.sage,
+          color: PersonalSurfaces.of(context).sage,
           borderRadius: BorderRadius.circular(22),
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -242,6 +242,7 @@ class _InvitationState extends State<_Invitation> {
           autocorrect: false,
           enableSuggestions: false,
           decoration: personalFieldDecoration(
+            context,
             labelText: '好友的邀请码',
           ).copyWith(errorText: error),
           onChanged: (_) => setState(() {

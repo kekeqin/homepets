@@ -1,12 +1,18 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'auth_session_bus.dart';
 import 'constants.dart';
 import 'jwt_payload.dart';
 import 'subscription_access_bus.dart';
+
+/// A previous sign-out must finish before restoring this service's session.
+class PendingLogout implements Exception {
+  const PendingLogout();
+}
 
 class ApiClient {
   ApiClient(
@@ -103,6 +109,7 @@ class ApiClient {
         final update = _changeCredentials((prefs) async {
           if (handler.isCompleted ||
               options.extra['_authVersion'] != _sessionVersion ||
+              _logoutPending(prefs) ||
               bearer != 'Bearer ${prefs.getString(_tokenKey)}') {
             return false;
           }
@@ -116,11 +123,11 @@ class ApiClient {
             return true;
           }
           final invalidated = beginSessionChange();
-          _invalidatingSession = invalidated;
+          final removal = _removeCredentials(prefs);
+          _invalidatingSession = (version: invalidated, removal: removal);
           try {
             // This bearer was rejected. Do not wait for the platform write
             // before telling the app, and never notify from a late callback.
-            final removal = _removeCredentials(prefs);
             _authSessionBus.notifyUnauthorized();
             await removal;
             return _sessionVersion == invalidated;
@@ -170,12 +177,14 @@ class ApiClient {
   final Uri _service;
   late final String _tokenKey = ApiConstants.tokenKeyFor(_service);
   late final String _expiryKey = ApiConstants.expiryKeyFor(_service);
+  late final String _logoutKey = ApiConstants.logoutPendingKeyFor(_service);
   late final Dio _dio;
 
   Dio get dio => _dio;
 
   int _sessionVersion = 0;
-  int? _invalidatingSession;
+  bool _credentialsBlocked = false;
+  ({int version, Future<void> removal})? _invalidatingSession;
   Future<void>? _credentialWrite;
   int get sessionVersion => _sessionVersion;
   int beginSessionChange() => ++_sessionVersion;
@@ -191,8 +200,10 @@ class ApiClient {
     );
   }
 
-  Future<SharedPreferences> _sessionPreferences() async {
-    final prefs = await _preferences();
+  bool _logoutPending(SharedPreferences prefs) =>
+      _credentialsBlocked || prefs.get(_logoutKey) == true;
+
+  Future<void> _removeLegacyCredentials(SharedPreferences prefs) async {
     // Old versions could reuse a signed-out session after a downgrade.
     // These two keys have no origin. Never read or migrate their values.
     for (final key in const ['access_token', 'access_token_expires_at']) {
@@ -200,7 +211,6 @@ class ApiClient {
         throw StateError('无法清理旧版登录信息，请稍后重试。');
       }
     }
-    return prefs;
   }
 
   Future<T> _changeCredentials<T>(
@@ -211,7 +221,7 @@ class ApiClient {
     while (_credentialWrite != null) {
       await _storage(_credentialWrite!);
     }
-    final change = _storage(_sessionPreferences()).then(write);
+    final change = _storage(_preferences()).then(write);
     _credentialWrite = change
         .then<void>((_) {}, onError: (Object _) {})
         .whenComplete(() => _credentialWrite = null);
@@ -222,7 +232,10 @@ class ApiClient {
     while (_credentialWrite != null) {
       await _storage(_credentialWrite!);
     }
-    return _storage(_sessionPreferences());
+    final prefs = await _storage(_preferences());
+    if (_logoutPending(prefs)) throw const PendingLogout();
+    await _storage(_removeLegacyCredentials(prefs));
+    return prefs;
   }
 
   Future<void> saveToken(
@@ -235,10 +248,14 @@ class ApiClient {
     var timedOut = false;
     try {
       await _changeCredentials((prefs) async {
+        final pending = _logoutPending(prefs);
+        if (pending && replacingBearer != null) throw const PendingLogout();
+        await _removeLegacyCredentials(prefs);
         final previous = replacingBearer == null
             ? null
             : prefs.getString(_tokenKey);
-        if (version != _sessionVersion ||
+        if (timedOut ||
+            version != _sessionVersion ||
             (replacingBearer != null &&
                 replacingBearer != 'Bearer $previous')) {
           throw StateError('登录会话已更新');
@@ -253,9 +270,15 @@ class ApiClient {
             token,
             expiresAt?.toUtc().toIso8601String(),
           );
+          // A fresh sign-in can replace both keys even on devices where
+          // deleting them failed. Never unblock on a token refresh.
+          if (pending && !timedOut && version == _sessionVersion) {
+            await _setLogoutPending(prefs, false);
+          }
           if (timedOut || version != _sessionVersion) {
             throw StateError('登录会话已更新');
           }
+          _credentialsBlocked = false;
         } catch (_) {
           // SharedPreferences changes its cache before confirming persistence.
           // Undo this write before another account can acquire the same keys.
@@ -280,17 +303,43 @@ class ApiClient {
   }
 
   Future<void> clearToken() {
-    // The synchronous unauthorized listener also calls logout. Its cleanup
-    // is already running in the serialized write queue.
-    if (_invalidatingSession == _sessionVersion) return Future.value();
+    // The 401 listener needs the actual deletion result. Join the platform
+    // write directly, without enqueuing another change behind this one.
+    final invalidating = _invalidatingSession;
+    if (invalidating != null && invalidating.version == _sessionVersion) {
+      return _storage(invalidating.removal);
+    }
     final version = beginSessionChange();
+    _credentialsBlocked = true;
     return _changeCredentials((prefs) async {
       if (version == _sessionVersion) await _removeCredentials(prefs);
     });
   }
 
-  Future<void> _removeCredentials(SharedPreferences prefs) =>
-      _storeCredentials(prefs, null, null);
+  Future<void> _setLogoutPending(SharedPreferences prefs, bool pending) async {
+    if (!await prefs.setBool(_logoutKey, pending)) {
+      throw StateError('本机退出状态保存失败，请重试。');
+    }
+  }
+
+  Future<void> _removeCredentials(SharedPreferences prefs) async {
+    _credentialsBlocked = true;
+    // The platform can refuse a deletion after clearing only its memory cache.
+    // Persist the intent first, and still attempt removal if that write fails.
+    try {
+      await _setLogoutPending(prefs, true);
+    } catch (error) {
+      debugPrint('本机退出标记写入失败：${error.runtimeType}');
+    }
+    await Future.wait([
+      _storeCredentials(prefs, null, null),
+      _removeLegacyCredentials(prefs),
+    ]);
+    if (prefs.containsKey(_logoutKey) && !await prefs.remove(_logoutKey)) {
+      throw StateError('本机退出状态清除失败，请重试。');
+    }
+    _credentialsBlocked = false;
+  }
 
   Future<void> _storeCredentials(
     SharedPreferences prefs,

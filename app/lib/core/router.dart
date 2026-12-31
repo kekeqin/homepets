@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../providers/auth_provider.dart';
 import '../providers/subscription_provider.dart';
+import '../services/companion_reminders.dart';
 import '../screens/auth/login_screen.dart';
 import '../screens/personal/personal_screen.dart';
 import '../screens/personal/mode_entry.dart';
@@ -250,7 +251,18 @@ final routerProvider = Provider<GoRouter>((ref) {
       router.go(next == null ? '/start' : '/personal');
     }
   });
-  ref.onDispose(router.dispose);
+  // On a warm notification tap the family route may still cover the personal
+  // navigator. The destination itself is resolved against a fresh home below.
+  CompanionReminders.setArrivalListener(() {
+    final account = ref.read(authProvider).user?.id;
+    if (account == null) return;
+    if (router.state.matchedLocation != '/personal') router.go('/personal');
+    ref.read(arrivalRequestProvider(account).notifier).state++;
+  });
+  ref.onDispose(() {
+    CompanionReminders.setArrivalListener(null);
+    router.dispose();
+  });
   return router;
 });
 

@@ -8,6 +8,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('跳转通知设置不请求权限，老版本没有入口时也能给出说明', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    const channel = MethodChannel('pickstarpet/reminders');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final methods = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      methods.add(call.method);
+      return true;
+    });
+    expect(await CompanionReminders.openSettings(), isTrue);
+    expect(methods, ['openSettings']);
+    messenger.setMockMethodCallHandler(channel, null);
+    expect(await CompanionReminders.openSettings(), isFalse);
+  });
   test('暂停后登录不会重启提醒，恢复后沿用原来的钟点', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     const channel = MethodChannel('pickstarpet/reminders');
@@ -77,6 +96,227 @@ void main() {
     expect(prefs.getInt('daily_7'), 540);
   });
   const channel = MethodChannel('pickstarpet/reminders');
+
+  test('热点击只通知当前监听器，取消监听后不再响应', () async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    Future<void> emit(String method) async {
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall(method)),
+        null,
+      );
+    }
+
+    final calls = <String>[];
+    addTearDown(() => CompanionReminders.setArrivalListener(null));
+    CompanionReminders.setArrivalListener(() => calls.add('first'));
+    await emit('arrivalTapped');
+    CompanionReminders.setArrivalListener(() => calls.add('second'));
+    await emit('other');
+    await emit('arrivalTapped');
+    CompanionReminders.setArrivalListener(null);
+    await emit('arrivalTapped');
+    expect(calls, ['first', 'second']);
+  });
+
+  test('开启新旅程并重启后仍能查看昨夜到达的提醒，每条只消费一次', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final alarms = <String>[];
+    String? tapped;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'takeArrival') return tapped;
+      if (call.method == 'schedule') {
+        alarms.add(call.arguments['storyLink'] as String);
+      }
+      return true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    final previous = DateTime.now().subtract(const Duration(minutes: 5));
+    final next = DateTime.now().add(const Duration(minutes: 30));
+    SharedPreferences.setMockInitialValues({
+      'arrival_5': true,
+      'arrival_target_5': [
+        'overnight',
+        'space',
+        '10',
+        previous.millisecondsSinceEpoch.toString(),
+      ],
+      'return_time_5': previous.toUtc().toIso8601String(),
+    });
+    await CompanionReminders.restore(5, () => true);
+    expect(alarms, isEmpty);
+    Future<bool> schedule(int id, {DateTime? arrival}) =>
+        CompanionReminders.setArrival(
+          5,
+          enabled: true,
+          companionId: 'space',
+          journeyId: id,
+          arrival: arrival ?? next,
+          stillOwner: () => true,
+        );
+    expect(await schedule(11), isTrue);
+    final replaced = alarms.last;
+    expect(
+      await schedule(12, arrival: next.add(const Duration(minutes: 1))),
+      isTrue,
+    );
+    final changedTime = alarms.last;
+    expect(await schedule(12), isTrue);
+    final current = alarms.last;
+    expect(current, isNot(replaced));
+    expect(current, isNot(changedTime));
+    expect(await schedule(12), isTrue);
+    expect(alarms.last, current);
+    await CompanionReminders.restore(5, () => true);
+    expect(alarms.last, current);
+
+    tapped = replaced;
+    expect(await CompanionReminders.takeArrival(5, 'space'), isNull);
+    tapped = changedTime;
+    expect(await CompanionReminders.takeArrival(5, 'space'), isNull);
+    tapped = 'overnight';
+    expect(await CompanionReminders.takeArrival(6, 'space'), isNull);
+    expect(await CompanionReminders.takeArrival(5, 'space'), (
+      id: 10,
+      returnsAt: previous.millisecondsSinceEpoch,
+    ));
+    expect(await CompanionReminders.takeArrival(5, 'space'), isNull);
+    tapped = current;
+    expect(await CompanionReminders.takeArrival(5, 'space'), (
+      id: 12,
+      returnsAt: next.millisecondsSinceEpoch,
+    ));
+    expect(await CompanionReminders.takeArrival(5, 'space'), isNull);
+  });
+
+  test('多个已到达的提醒只保留最近几条，关闭或清理账号时全部失效', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? tapped;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'takeArrival') return tapped;
+      return true;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final now = DateTime.now();
+    final history = [
+      for (var i = 1; i <= 8; i++) ...[
+        'link-$i',
+        'space',
+        '$i',
+        now.subtract(Duration(days: i)).millisecondsSinceEpoch.toString(),
+      ],
+    ];
+    SharedPreferences.setMockInitialValues({
+      'arrival_target_5': history,
+      'arrival_target_6': history,
+    });
+    expect(
+      await CompanionReminders.setArrival(
+        5,
+        enabled: true,
+        companionId: 'space',
+        journeyId: 9,
+        arrival: now.add(const Duration(minutes: 30)),
+        stillOwner: () => true,
+      ),
+      isTrue,
+    );
+    tapped = 'link-8';
+    expect(await CompanionReminders.takeArrival(5, 'space'), isNull);
+    tapped = 'link-2';
+    expect(await CompanionReminders.takeArrival(5, 'other-space'), isNull);
+    expect(await CompanionReminders.takeArrival(5, 'space'), isNull);
+    tapped = 'link-1';
+    final consumed = await Future.wait([
+      CompanionReminders.takeArrival(5, 'space'),
+      CompanionReminders.takeArrival(5, 'space'),
+    ]);
+    expect(consumed.nonNulls.single.id, 1);
+    expect(
+      await CompanionReminders.setArrival(
+        5,
+        enabled: false,
+        stillOwner: () => true,
+      ),
+      isTrue,
+    );
+    tapped = 'link-3';
+    expect(await CompanionReminders.takeArrival(5, 'space'), isNull);
+    expect((await CompanionReminders.takeArrival(6, 'space'))?.id, 3);
+    await CompanionReminders.forget(6);
+    tapped = 'link-4';
+    expect(await CompanionReminders.takeArrival(6, 'space'), isNull);
+  });
+
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    test('归来提醒在重启后仍指向原旅程，换号、重放和关闭提醒不会误开 ($platform)', () async {
+      debugDefaultTargetPlatformOverride = platform;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final alarms = <Map>[];
+      String? tapped;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'takeArrival') return tapped;
+        if (call.method == 'schedule') alarms.add(call.arguments as Map);
+        return true;
+      });
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+      SharedPreferences.setMockInitialValues({});
+      final arrival = DateTime.now().add(const Duration(minutes: 20));
+      Future<bool> set(bool enabled, int journey) =>
+          CompanionReminders.setArrival(
+            5,
+            enabled: enabled,
+            companionId: 'same-space',
+            journeyId: journey,
+            arrival: arrival,
+            stillOwner: () => true,
+          );
+      expect(await set(true, 11), isTrue);
+      final original = alarms.single['storyLink'] as String;
+      expect(original, isNotEmpty);
+      expect(alarms.single, isNot(contains('journeyId')));
+      expect(alarms.single, isNot(contains('companionId')));
+      await CompanionReminders.restore(5, () => true);
+      expect(alarms, hasLength(2));
+      expect(alarms.last['storyLink'], original);
+      tapped = original;
+      expect(await CompanionReminders.takeArrival(6, 'same-space'), isNull);
+      expect(await CompanionReminders.takeArrival(5, 'same-space'), (
+        id: 11,
+        returnsAt: arrival.millisecondsSinceEpoch,
+      ));
+      expect(await CompanionReminders.takeArrival(5, 'same-space'), isNull);
+      expect(await set(true, 12), isTrue);
+      expect(await CompanionReminders.takeArrival(5, 'same-space'), isNull);
+      tapped = alarms.last['storyLink'] as String;
+      expect(await CompanionReminders.takeArrival(5, 'other-space'), isNull);
+      expect(await CompanionReminders.takeArrival(5, 'same-space'), isNull);
+      expect(await set(true, 13), isTrue);
+      tapped = alarms.last['storyLink'] as String;
+      expect(await set(false, 13), isTrue);
+      expect(await CompanionReminders.takeArrival(5, 'same-space'), isNull);
+      expect(await set(true, 14), isTrue);
+      tapped = alarms.last['storyLink'] as String;
+      await CompanionReminders.forget(5);
+      expect(await CompanionReminders.takeArrival(5, 'same-space'), isNull);
+    });
+  }
 
   test('退出尚在清理时，同一账号重新登录能恢复归属与每日提醒', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;

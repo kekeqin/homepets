@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/apple_sign_in_service.dart';
+import '../../services/companion_routine.dart';
 import '../../services/personal_service.dart';
 import '../home/delete_account_dialog.dart';
+import '../personal/personal_appearance.dart';
 import '../personal/personal_dialogs.dart';
 import '../personal/personal_theme.dart';
 
@@ -18,12 +20,15 @@ class LegalInfoScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return personal
-        ? Theme(
-            data: personalTheme(Theme.of(context)),
-            child: Builder(builder: _page),
-          )
-        : _page(context);
+    if (!personal) return _page(context);
+    return Consumer(
+      builder: (_, ref, child) {
+        final id = ref.watch(authProvider.select((s) => s.user?.id));
+        final routine = ref.watch(companionRoutineProvider(id)).valueOrNull;
+        return PersonalAppearance(routine: routine, child: child!);
+      },
+      child: Builder(builder: _page),
+    );
   }
 
   Widget _page(BuildContext context) {
@@ -44,11 +49,11 @@ class LegalInfoScreen extends StatelessWidget {
 
     return Scaffold(
       backgroundColor: personal
-          ? PersonalPalette.paper
+          ? PersonalSurfaces.of(context).paper
           : const Color(0xFFFDF6E3),
       appBar: AppBar(
         backgroundColor: personal
-            ? PersonalPalette.paper
+            ? PersonalSurfaces.of(context).paper
             : const Color(0xFFFDF6E3),
         foregroundColor: personal
             ? PersonalPalette.ink

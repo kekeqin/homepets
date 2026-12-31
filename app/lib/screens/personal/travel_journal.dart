@@ -24,6 +24,7 @@ class TravelJournal extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final trips = journeys.where((trip) => trip['ready'] == true).toList();
     final text = Theme.of(context).textTheme;
     final away = journeys.any((trip) => trip['ready'] == false);
@@ -31,7 +32,7 @@ class TravelJournal extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Material(
-          color: PersonalPalette.sage,
+          color: tones.sage,
           borderRadius: BorderRadius.circular(20),
           clipBehavior: Clip.antiAlias,
           child: InkWell(
@@ -64,17 +65,12 @@ class TravelJournal extends StatelessWidget {
                         ),
                         Text(
                           '验证身份后打开',
-                          style: text.bodyMedium?.copyWith(
-                            color: PersonalPalette.muted,
-                          ),
+                          style: text.bodyMedium?.copyWith(color: tones.muted),
                         ),
                       ],
                     ),
                   ),
-                  const Icon(
-                    Icons.lock_outline_rounded,
-                    color: PersonalPalette.pine,
-                  ),
+                  Icon(Icons.lock_outline_rounded, color: tones.pine),
                 ],
               ),
             ),
@@ -126,9 +122,9 @@ class JournalEmpty extends StatelessWidget {
   @override
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
-      color: PersonalPalette.surface,
+      color: PersonalSurfaces.of(context).surface,
       borderRadius: BorderRadius.circular(20),
-      border: Border.all(color: PersonalPalette.line),
+      border: Border.all(color: PersonalSurfaces.of(context).line),
     ),
     child: Padding(
       padding: const EdgeInsets.all(24),
@@ -167,7 +163,7 @@ class JournalEmpty extends StatelessWidget {
             message,
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-              color: PersonalPalette.muted,
+              color: PersonalSurfaces.of(context).muted,
               height: 1.5,
             ),
           ),

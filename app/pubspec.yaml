@@ -75,6 +75,8 @@ flutter:
   uses-material-design: true
   assets:
     - assets/scenes/
+    # Only the mastered loop and five cues. Keep the original takes out of the bundle.
+    - assets/audio/companion/
     - assets/images/pets/grow/cat/baby/
     - assets/images/pets/grow/cat/growing/
     - assets/images/pets/grow/cat/companion/

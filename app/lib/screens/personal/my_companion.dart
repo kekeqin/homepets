@@ -23,6 +23,7 @@ class MyCompanion extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final birthday = day.birthday;
     final since = birthday == null
         ? null
@@ -33,7 +34,7 @@ class MyCompanion extends StatelessWidget {
         Material(
           clipBehavior: Clip.antiAlias,
           borderRadius: BorderRadius.circular(25),
-          color: const Color(0xffdbf1e7),
+          color: tones.softNight ? tones.sage : const Color(0xffdbf1e7),
           child: InkWell(
             onTap: onProfile,
             child: Padding(
@@ -65,18 +66,15 @@ class MyCompanion extends StatelessWidget {
                             growthStage(day.experience),
                             if (since != null && since > 0) '相遇第 $since 天',
                           ].join(' · '),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontWeight: FontWeight.w600,
-                            color: PersonalPalette.pine,
+                            color: tones.pine,
                           ),
                         ),
                       ],
                     ),
                   ),
-                  const Icon(
-                    Icons.chevron_right_rounded,
-                    color: PersonalPalette.pine,
-                  ),
+                  Icon(Icons.chevron_right_rounded, color: tones.pine),
                 ],
               ),
             ),
@@ -167,17 +165,15 @@ class GrowthOverview extends StatelessWidget {
                       children: [
                         if (traits.isEmpty)
                           const ListTile(title: Text('听过故事，回应小猪，就能慢慢发现它的性格。')),
+                        if (traits.isNotEmpty)
+                          ListTile(
+                            title: Text('共 ${interests.length} 次发现'),
+                            subtitle: const Text('每篇故事只记第一次回应。'),
+                          ),
                         for (final trait in traits)
                           ListTile(
                             title: Text(trait.key),
                             trailing: Text('${trait.value} 次'),
-                            subtitle: LinearProgressIndicator(
-                              value:
-                                  (trait.value as int) /
-                                  interests.length.clamp(1, 1000),
-                              minHeight: 7,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
                           ),
                         if (interests.isNotEmpty)
                           ExpansionTile(
@@ -249,9 +245,9 @@ class _Place extends StatelessWidget {
           ListTile(
             title: Text(titles[memory.key] ?? '看看那天的发现'),
             subtitle: Text(memory.value['day']),
-            leading: const Icon(
+            leading: Icon(
               Icons.auto_stories_rounded,
-              color: PersonalPalette.pine,
+              color: PersonalSurfaces.of(context).pine,
             ),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: () => onStory(memory.value as Json),

@@ -11,6 +11,7 @@ void paintTravelBackdrop(
   required bool night,
   required bool away,
   required Color ground,
+  double toolbarBottom = 0,
 }) {
   final a = Scenery(canvas, night);
   final s = a.shade;
@@ -23,8 +24,21 @@ void paintTravelBackdrop(
   );
   final unit = math.min(width / 400, height / 242);
   final y = height * .59;
-  a.orb(width * .66, height * .28, unit * 24);
-  a.cloud(width * .305, height * .32, unit * .72);
+  // On the home screen keep the sun clear of the roof and balance buttons.
+  // A narrow landscape pane has no gap between them, so use the sky below.
+  final radius = unit * 24;
+  final toolsCoverSky =
+      toolbarBottom > 0 &&
+      height * .28 - radius < toolbarBottom &&
+      width * .34 - radius < (away ? 125 : 173);
+  final x = width * (toolsCoverSky ? .38 : .66);
+  final orbY = !toolsCoverSky
+      ? height * .28
+      : width < 300
+      ? math.min(toolbarBottom + radius * 1.15, height * .39 - radius)
+      : height * .225;
+  a.orb(x, orbY, radius);
+  a.cloud(width * (toolsCoverSky ? .675 : .305), height * .32, unit * .72);
   a.cloud(width * .54, height * .164, unit * .37);
   a.cloud(width * .83, height * .41, unit * .55);
   if (night) {

@@ -2,10 +2,35 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'personal_service.dart' show newPersonalSubmissionId;
+
 part 'goal_reminders.dart';
+
+typedef _ArrivalTarget = ({
+  String link,
+  String companion,
+  int id,
+  int returnsAt,
+});
 
 class CompanionReminders {
   static const _channel = MethodChannel('pickstarpet/reminders');
+  static const _maxArrivalTargets = 8;
+
+  /// A warm tap is a signal only. Resolve its code locally via [takeArrival].
+  static void setArrivalListener(VoidCallback? listener) {
+    _channel.setMethodCallHandler(
+      listener == null
+          ? null
+          : (call) async {
+              if (call.method != 'arrivalTapped') {
+                throw MissingPluginException();
+              }
+              listener();
+            },
+    );
+  }
+
   static bool get supported =>
       !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.iOS ||
@@ -33,6 +58,7 @@ class CompanionReminders {
   static Future<bool> schedule(
     String id, {
     DateTime? arrival,
+    String? storyLink,
     int? hour,
     int? minute,
   }) async {
@@ -42,11 +68,25 @@ class CompanionReminders {
       return await _channel.invokeMethod<bool>('schedule', {
             'id': id,
             'arrival': arrival?.millisecondsSinceEpoch,
+            'storyLink': ?storyLink,
             'hour': hour,
             'minute': minute,
           }) ??
           false;
     });
+  }
+
+  static Future<bool> openSettings() async {
+    if (!supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openSettings', {
+            'id': 'permission',
+          }) ??
+          false;
+    } catch (error) {
+      debugPrint('无法打开通知设置 ${error.runtimeType}');
+      return false;
+    }
   }
 
   static Future<bool> authorized() async =>
@@ -81,18 +121,98 @@ class CompanionReminders {
     return true;
   });
 
+  // Each group retains the original four fields, so previously delivered
+  // notifications survive an app update. The newest target comes first.
+  static List<_ArrivalTarget> _arrivalTargets(
+    SharedPreferences prefs,
+    int uid,
+  ) {
+    final fields = prefs.getStringList('arrival_target_$uid');
+    if (fields == null || fields.length % 4 != 0) return [];
+    final targets = <_ArrivalTarget>[];
+    for (var i = 0; i < fields.length; i += 4) {
+      final id = int.tryParse(fields[i + 2]);
+      final returnsAt = int.tryParse(fields[i + 3]);
+      if (fields[i].isEmpty ||
+          fields[i + 1].isEmpty ||
+          id == null ||
+          id <= 0 ||
+          returnsAt == null) {
+        continue;
+      }
+      targets.add((
+        link: fields[i],
+        companion: fields[i + 1],
+        id: id,
+        returnsAt: returnsAt,
+      ));
+    }
+    return targets;
+  }
+
+  static Future<void> _saveArrivalTargets(
+    SharedPreferences prefs,
+    int uid,
+    List<_ArrivalTarget> targets,
+  ) async {
+    final key = 'arrival_target_$uid';
+    if (targets.isEmpty) {
+      await prefs.remove(key);
+      return;
+    }
+    await prefs.setStringList(key, [
+      for (final target in targets.take(_maxArrivalTargets)) ...[
+        target.link,
+        target.companion,
+        target.id.toString(),
+        target.returnsAt.toString(),
+      ],
+    ]);
+  }
+
   static Future<bool> setArrival(
     int uid, {
     required bool enabled,
     DateTime? arrival,
+    String? companionId,
+    int? journeyId,
     required bool Function() stillOwner,
   }) => _ordered(_accountQueue, () async {
     final prefs = await SharedPreferences.getInstance();
     if (!stillOwner() || prefs.getBool('paused_$uid') == true) return false;
     final key = 'arrival_$uid';
     final timeKey = 'return_time_$uid';
-    if (enabled && arrival != null && arrival.isAfter(DateTime.now())) {
-      if (!await schedule(key, arrival: arrival) &&
+    final now = DateTime.now();
+    final previous = enabled ? _arrivalTargets(prefs, uid) : <_ArrivalTarget>[];
+    // Replacing the pending alarm must not invalidate an earlier notification
+    // that's already in the notification tray.
+    final targets = previous
+        .where((t) => t.returnsAt <= now.millisecondsSinceEpoch)
+        .toList();
+    if (enabled && arrival != null && arrival.isAfter(now)) {
+      final returnsAt = arrival.millisecondsSinceEpoch;
+      String? link;
+      if (companionId != null &&
+          companionId.isNotEmpty &&
+          journeyId != null &&
+          journeyId > 0) {
+        final existing = previous
+            .where(
+              (t) =>
+                  t.companion == companionId &&
+                  t.id == journeyId &&
+                  t.returnsAt == returnsAt,
+            )
+            .firstOrNull;
+        link = existing?.link ?? newPersonalSubmissionId();
+        targets.insert(0, (
+          link: link,
+          companion: companionId,
+          id: journeyId,
+          returnsAt: returnsAt,
+        ));
+      }
+      if (!await schedule(key, arrival: arrival, storyLink: link) &&
           arrival.isAfter(DateTime.now())) {
         return false;
       }
@@ -101,9 +221,46 @@ class CompanionReminders {
       if (!enabled) await cancel(key);
       await prefs.remove(timeKey);
     }
+    await _saveArrivalTargets(prefs, uid, targets);
     await prefs.setBool(key, enabled);
     return true;
   });
+
+  /// A notification carries only a one-time local code. Never accept a user or
+  /// journey identifier supplied by an external launch intent as a destination.
+  static Future<({int id, int returnsAt})?> takeArrival(
+    int uid,
+    String? companionId,
+  ) async {
+    if (!supported) return null;
+    try {
+      // A platform launch callback can arrive late. Don't block sign-out or
+      // the user's reminder changes while waiting for it.
+      final link = await _channel.invokeMethod<Object?>('takeArrival', {
+        'id': 'arrival_$uid',
+      });
+      if (link is! String || link.isEmpty) return null;
+      return await _ordered(_accountQueue, () async {
+        final prefs = await SharedPreferences.getInstance();
+        final targets = _arrivalTargets(prefs, uid);
+        final target = targets.where((t) => t.link == link).firstOrNull;
+        if (target == null) return null;
+        targets.removeWhere((t) => t.link == link);
+        await _saveArrivalTargets(prefs, uid, targets);
+        if (companionId != target.companion ||
+            prefs.getBool('arrival_$uid') == false ||
+            prefs.getBool('paused_$uid') == true) {
+          return null;
+        }
+        return (id: target.id, returnsAt: target.returnsAt);
+      });
+    } on MissingPluginException {
+      return null;
+    } catch (error) {
+      debugPrint('无法定位归来提醒 ${error.runtimeType}');
+      return null;
+    }
+  }
 
   static Future<void> cancelAccount(int uid) async {
     if (!supported) return;
@@ -178,6 +335,7 @@ class CompanionReminders {
       final prefs = await SharedPreferences.getInstance();
       for (final key in [
         'arrival_$uid',
+        'arrival_target_$uid',
         'daily_$uid',
         'return_time_$uid',
         'paused_$uid',
@@ -234,7 +392,14 @@ class CompanionReminders {
           );
         }
         if (restoreArrival && stillSignedIn()) {
-          await schedule('arrival_$uid', arrival: arrival);
+          final target = _arrivalTargets(prefs, uid)
+              .where((t) => t.returnsAt == arrival.millisecondsSinceEpoch)
+              .firstOrNull;
+          await schedule(
+            'arrival_$uid',
+            arrival: arrival,
+            storyLink: target?.link,
+          );
         }
       } on MissingPluginException {
         debugPrint('本机提醒服务不可用');

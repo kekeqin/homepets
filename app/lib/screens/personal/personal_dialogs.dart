@@ -34,6 +34,7 @@ Future<String?> askText(
   String title, {
   String initial = '',
   int max = 100,
+  PersonalInput? field,
   String? hint,
   bool oneTimeCode = false,
   bool personal = true,
@@ -42,36 +43,52 @@ Future<String?> askText(
   return showDialog<String>(
     useRootNavigator: false,
     context: context,
-    builder: (ctx) => _prompt(
-      personal: personal,
-      title: title,
-      content: TextFormField(
-        initialValue: initial,
-        autofocus: true,
-        maxLength: max,
-        keyboardType: oneTimeCode ? TextInputType.number : TextInputType.text,
-        autofillHints: oneTimeCode ? const [AutofillHints.oneTimeCode] : null,
-        textInputAction: TextInputAction.done,
-        onFieldSubmitted: (input) {
-          if (input.trim().isNotEmpty) Navigator.pop(ctx, input.trim());
-        },
-        decoration: personal
-            ? personalFieldDecoration(hintText: hint)
-            : InputDecoration(hintText: hint),
-        onChanged: (s) => value = s,
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx),
-          child: const Text('取消'),
-        ),
-        FilledButton(
-          onPressed: () {
-            if (value.trim().isNotEmpty) Navigator.pop(ctx, value.trim());
-          },
-          child: const Text('确定'),
-        ),
-      ],
+    builder: (ctx) => StatefulBuilder(
+      builder: (context, update) {
+        final issue = field?.error(value);
+        final decoration = personal
+            ? personalFieldDecoration(ctx, hintText: hint)
+            : InputDecoration(hintText: hint);
+        void submit(String raw) {
+          if (field?.error(raw) != null) return;
+          final text = field?.normalize(raw) ?? raw.trim();
+          if (text.isNotEmpty) Navigator.pop(ctx, text);
+        }
+
+        return _prompt(
+          personal: personal,
+          title: title,
+          content: TextFormField(
+            initialValue: initial,
+            autofocus: true,
+            maxLength: field == null ? max : null,
+            keyboardType: oneTimeCode
+                ? TextInputType.number
+                : TextInputType.text,
+            autofillHints: oneTimeCode
+                ? const [AutofillHints.oneTimeCode]
+                : null,
+            textInputAction: TextInputAction.done,
+            onFieldSubmitted: submit,
+            decoration: decoration.copyWith(
+              counterText: field?.counter(value),
+              errorText: value.isEmpty ? null : issue,
+              errorMaxLines: 8,
+            ),
+            onChanged: (s) => update(() => value = s),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: issue == null ? () => submit(value) : null,
+              child: const Text('确定'),
+            ),
+          ],
+        );
+      },
     ),
   );
 }
@@ -107,6 +124,7 @@ Future<(String, Json)?> ownerCredentials(
   BuildContext context,
   WidgetRef ref, {
   bool personal = false,
+  int? Function()? activePage,
 }) async {
   final user = ref.read(authProvider).user;
   if (user == null) return null;
@@ -123,8 +141,14 @@ Future<(String, Json)?> ownerCredentials(
     if (!context.mounted || ref.read(authProvider).user?.id != user.id) {
       return null;
     }
+    // Snapshot after our own prompt closes. Navigation during the request
+    // must not bring the code entry dialog to a different screen.
+    final page = activePage?.call();
+    if (activePage != null && page == null) return null;
     await ref.read(authServiceProvider).sendSmsCode(phone: phone);
-    if (!context.mounted || ref.read(authProvider).user?.id != user.id) {
+    if (!context.mounted ||
+        ref.read(authProvider).user?.id != user.id ||
+        activePage?.call() != page) {
       return null;
     }
     final code = await askText(
@@ -141,8 +165,12 @@ Future<(String, Json)?> ownerCredentials(
     }
     return ('login', {'phone': phone, 'code': code});
   }
+  final page = activePage?.call();
+  if (activePage != null && page == null) return null;
   final apple = await ref.read(appleSignInServiceProvider).signIn();
-  if (!context.mounted || ref.read(authProvider).user?.id != user.id) {
+  if (!context.mounted ||
+      ref.read(authProvider).user?.id != user.id ||
+      activePage?.call() != page) {
     return null;
   }
   return (
@@ -160,10 +188,21 @@ bool get _inForeground {
   return state == null || state == AppLifecycleState.resumed;
 }
 
-Future<String?> verifyOwner(BuildContext context, WidgetRef ref) async {
+Future<String?> verifyOwner(
+  BuildContext context,
+  WidgetRef ref, {
+  required int? Function() activePage,
+}) async {
   final service = ref.read(personalServiceProvider);
-  final credentials = await ownerCredentials(context, ref, personal: true);
+  final credentials = await ownerCredentials(
+    context,
+    ref,
+    personal: true,
+    activePage: activePage,
+  );
   if (credentials == null || !context.mounted) return null;
+  final page = activePage();
+  if (page == null) return null;
   final lifecycle = WidgetsBinding.instance.lifecycleState;
   if (lifecycle == AppLifecycleState.hidden ||
       lifecycle == AppLifecycleState.paused ||
@@ -179,37 +218,55 @@ Future<String?> verifyOwner(BuildContext context, WidgetRef ref) async {
   );
   try {
     final proof = await service.verify(credentials.$1, credentials.$2);
-    return interrupted || !_inForeground || !context.mounted ? null : proof;
+    if (interrupted ||
+        !_inForeground ||
+        !context.mounted ||
+        activePage() != page) {
+      return null;
+    }
+    return proof;
   } finally {
     listener.dispose();
   }
 }
 
 class PrivateJournal extends ConsumerStatefulWidget {
-  const PrivateJournal({super.key, required this.proof});
+  const PrivateJournal({
+    super.key,
+    required this.proof,
+    required this.companionId,
+  });
   final String proof;
+  final String? companionId;
   @override
   ConsumerState<PrivateJournal> createState() => _JournalState();
 }
 
 class _JournalState extends ConsumerState<PrivateJournal>
     with WidgetsBindingObserver {
+  late final String companionId;
   late Future<List<Json>> entries;
   bool busy = false;
   Timer? expiry;
   int? owner;
   bool locked = false;
   Json? draft;
+  String? draftNoteError;
   bool waitingForReceipt = false;
   bool journalReady = false;
+  bool spaceChanged = false;
   String? journalKey;
   bool get unlocked =>
-      mounted && !locked && ref.read(authProvider).user?.id == owner;
+      mounted &&
+      !locked &&
+      !spaceChanged &&
+      ref.read(authProvider).user?.id == owner;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     owner = ref.read(authProvider).user?.id;
+    companionId = widget.companionId ?? '';
     final expiresAt = readJwtExpiry(widget.proof);
     final now = DateTime.now();
     if (!_inForeground || (expiresAt != null && !expiresAt.isAfter(now))) {
@@ -219,6 +276,10 @@ class _JournalState extends ConsumerState<PrivateJournal>
     }
     if (expiresAt != null) {
       expiry = Timer(expiresAt.difference(now), lock);
+    }
+    if (companionId.trim().isEmpty || companionId == 'unadopted') {
+      spaceChanged = true;
+      return;
     }
     entries = readEntries();
   }
@@ -257,8 +318,24 @@ class _JournalState extends ConsumerState<PrivateJournal>
       error is DioException &&
       (error.response?.statusCode == 401 || error.response?.statusCode == 403);
 
-  void requireFreshProof() {
+  void invalidateSpace() {
     if (!unlocked) return;
+    setState(() {
+      spaceChanged = true;
+      journalReady = false;
+      journalKey = null;
+      draft = null;
+      waitingForReceipt = false;
+    });
+  }
+
+  void handleRejection(Object error) {
+    if (!unlocked) return;
+    if (error is DioException &&
+        error.response?.headers.value('X-Journal-Conflict') == 'companion') {
+      invalidateSpace();
+      return;
+    }
     ScaffoldMessenger.of(
       context,
     ).showSnackBar(const SnackBar(content: Text('请重新验证身份后打开心情手记')));
@@ -266,25 +343,37 @@ class _JournalState extends ConsumerState<PrivateJournal>
   }
 
   Future<List<Json>> readEntries() async {
+    journalReady = false;
     try {
       final snapshot = await ref
           .read(personalServiceProvider)
-          .moods(widget.proof, journalKey: journalKey);
+          .moods(
+            widget.proof,
+            journalKey: journalKey,
+            companionId: companionId,
+          );
       if (!unlocked) return [];
+      final key = snapshot.key;
+      if (key == null ||
+          key.trim().isEmpty ||
+          (journalKey != null && journalKey != key)) {
+        invalidateSpace();
+        return [];
+      }
       setState(() {
-        journalKey = snapshot.key;
+        journalKey = key;
         journalReady = true;
       });
       return snapshot.entries;
     } catch (error) {
       if (!proofRejected(error)) rethrow;
-      requireFreshProof();
+      handleRejection(error);
       return [];
     }
   }
 
   Future<void> change(Future<bool> Function() fn) async {
-    if (busy) return;
+    if (busy || !unlocked || !journalReady) return;
     setState(() => busy = true);
     try {
       if (await fn() && unlocked) {
@@ -292,7 +381,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
       }
     } catch (e) {
       if (proofRejected(e)) {
-        requireFreshProof();
+        handleRejection(e);
       } else if (mounted && unlocked) {
         ScaffoldMessenger.of(
           context,
@@ -306,6 +395,8 @@ class _JournalState extends ConsumerState<PrivateJournal>
   Future<bool> add() async {
     String? mood = draft?['mood'];
     String note = draft?['note'] ?? '';
+    String? noteError = draft == null ? null : draftNoteError;
+    const field = PersonalInput.note;
     final entry = await showDialog<Json>(
       useRootNavigator: false,
       context: context,
@@ -315,7 +406,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
             horizontal: 16,
             vertical: 12,
           ),
-          backgroundColor: PersonalPalette.surface,
+          backgroundColor: PersonalSurfaces.of(context).surface,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 460),
             child: SingleChildScrollView(
@@ -344,7 +435,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
                       for (final feeling in ['平静', '开心', '疲惫', '烦闷', '期待'])
                         ChoiceChip(
                           selected: mood == feeling,
-                          selectedColor: PersonalPalette.sage,
+                          selectedColor: PersonalSurfaces.of(context).sage,
                           label: Text(feeling),
                           onSelected: (_) => update(() => mood = feeling),
                         ),
@@ -353,14 +444,19 @@ class _JournalState extends ConsumerState<PrivateJournal>
                   const SizedBox(height: 12),
                   TextFormField(
                     initialValue: note,
-                    maxLength: 300,
                     minLines: 2,
                     maxLines: 4,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: '留一句话（可选）',
-                      border: OutlineInputBorder(),
+                      border: const OutlineInputBorder(),
+                      counterText: field.counter(note),
+                      errorText: field.error(note) ?? noteError,
+                      errorMaxLines: 8,
                     ),
-                    onChanged: (value) => note = value,
+                    onChanged: (value) => update(() {
+                      note = value;
+                      noteError = null;
+                    }),
                   ),
                   Wrap(
                     spacing: 8,
@@ -371,12 +467,15 @@ class _JournalState extends ConsumerState<PrivateJournal>
                         child: const Text('取消'),
                       ),
                       FilledButton(
-                        onPressed: mood == null
+                        onPressed: mood == null || field.error(note) != null
                             ? null
-                            : () => Navigator.pop(dialog, {
-                                'mood': mood,
-                                'note': note,
-                              }),
+                            : () {
+                                if (field.error(note) != null) return;
+                                Navigator.pop(dialog, {
+                                  'mood': mood,
+                                  'note': note,
+                                });
+                              },
                         child: const Text('保存'),
                       ),
                     ],
@@ -388,11 +487,9 @@ class _JournalState extends ConsumerState<PrivateJournal>
         ),
       ),
     );
-    if (!unlocked || entry == null) return false;
-    if (journalKey != null) {
-      entry['journal_key'] = journalKey;
-      entry['submission_id'] = newPersonalSubmissionId();
-    }
+    if (!unlocked || !journalReady || entry == null) return false;
+    entry['journal_key'] = journalKey;
+    entry['submission_id'] = newPersonalSubmissionId();
     return save(entry);
   }
 
@@ -400,7 +497,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
     try {
       await ref
           .read(personalServiceProvider)
-          .post('/moods', entry, widget.proof);
+          .saveMood(widget.proof, companionId, entry);
       if (unlocked) {
         setState(() {
           draft = null;
@@ -408,8 +505,8 @@ class _JournalState extends ConsumerState<PrivateJournal>
         });
       }
       return true;
-    } on DioException catch (error) {
-      final status = error.response?.statusCode;
+    } catch (error) {
+      final status = error is DioException ? error.response?.statusCode : null;
       if (unlocked && !proofRejected(error)) {
         final rejected =
             status != null && status >= 400 && status < 500 && status != 408;
@@ -419,9 +516,9 @@ class _JournalState extends ConsumerState<PrivateJournal>
             waitingForReceipt = false;
             entries = readEntries();
           } else {
-            // Only a server advertising deduplication can safely replay a lost reply.
-            waitingForReceipt = !rejected && entry.containsKey('submission_id');
-            draft = rejected || waitingForReceipt ? entry : null;
+            waitingForReceipt = waitingForReceipt || !rejected;
+            draft = entry;
+            draftNoteError = personalFieldError(error, PersonalInput.note);
           }
         });
       }
@@ -431,15 +528,23 @@ class _JournalState extends ConsumerState<PrivateJournal>
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final currentOwner = ref.watch(authProvider.select((s) => s.user?.id));
     if (owner != currentOwner || locked) {
       if (!locked) WidgetsBinding.instance.addPostFrameCallback((_) => lock());
       return const Scaffold(body: Center(child: Icon(Icons.lock_outline)));
     }
+    if (spaceChanged) {
+      return Scaffold(
+        backgroundColor: tones.paper,
+        appBar: AppBar(title: const Text('我的心情')),
+        body: const Center(child: Text('伙伴已更新，请重新打开手记')),
+      );
+    }
     return Scaffold(
-      backgroundColor: PersonalPalette.paper,
+      backgroundColor: tones.paper,
       appBar: AppBar(
-        backgroundColor: PersonalPalette.paper,
+        backgroundColor: tones.paper,
         foregroundColor: PersonalPalette.ink,
         title: const Text('我的心情'),
         actions: [
@@ -482,6 +587,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
                             '/moods',
                             widget.proof,
                             journalKey: journalKey,
+                            companionId: companionId,
                           );
                       draft = null;
                       waitingForReceipt = false;
@@ -493,7 +599,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
-        backgroundColor: PersonalPalette.pine,
+        backgroundColor: tones.pine,
         foregroundColor: Colors.white,
         onPressed: busy || !journalReady
             ? null
@@ -528,19 +634,19 @@ class _JournalState extends ConsumerState<PrivateJournal>
               return const Center(child: CircularProgressIndicator());
             }
             if (s.data!.isEmpty) {
-              return const Center(
+              return Center(
                 child: SingleChildScrollView(
-                  padding: EdgeInsets.all(24),
+                  padding: const EdgeInsets.all(24),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(
                         Icons.edit_note_rounded,
                         size: 40,
-                        color: PersonalPalette.pine,
+                        color: tones.pine,
                       ),
-                      SizedBox(height: 12),
-                      Text(
+                      const SizedBox(height: 12),
+                      const Text(
                         '从今天的一次心情开始',
                         textAlign: TextAlign.center,
                         style: TextStyle(
@@ -549,11 +655,11 @@ class _JournalState extends ConsumerState<PrivateJournal>
                           color: PersonalPalette.ink,
                         ),
                       ),
-                      SizedBox(height: 6),
+                      const SizedBox(height: 6),
                       Text(
                         '选一个心情，也可以给自己留一句话。',
                         textAlign: TextAlign.center,
-                        style: TextStyle(color: PersonalPalette.muted),
+                        style: TextStyle(color: tones.muted),
                       ),
                     ],
                   ),
@@ -565,13 +671,13 @@ class _JournalState extends ConsumerState<PrivateJournal>
               children: [
                 for (final e in s.data!)
                   Card(
-                    color: PersonalPalette.surface,
+                    color: tones.surface,
                     elevation: 0,
                     clipBehavior: Clip.antiAlias,
                     margin: const EdgeInsets.only(bottom: 10),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(18),
-                      side: const BorderSide(color: PersonalPalette.line),
+                      side: BorderSide(color: tones.line),
                     ),
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 8, 16),
@@ -589,9 +695,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
                                       style: Theme.of(context)
                                           .textTheme
                                           .bodySmall
-                                          ?.copyWith(
-                                            color: PersonalPalette.muted,
-                                          ),
+                                          ?.copyWith(color: tones.muted),
                                     ),
                                     Text(
                                       e['mood'],
@@ -609,7 +713,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
                               IconButton(
                                 tooltip: '删除这条心情',
                                 icon: const Icon(Icons.delete_outline),
-                                onPressed: busy
+                                onPressed: busy || !journalReady
                                     ? null
                                     : () => change(() async {
                                         if (await confirm(
@@ -624,6 +728,7 @@ class _JournalState extends ConsumerState<PrivateJournal>
                                                 '/moods/${e["id"]}',
                                                 widget.proof,
                                                 journalKey: journalKey,
+                                                companionId: companionId,
                                               );
                                           return true;
                                         }

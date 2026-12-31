@@ -5,6 +5,11 @@ import '../../services/personal_service.dart';
 class CompanionDay {
   const CompanionDay(this.home);
 
+  factory CompanionDay.practicePreview() => CompanionDay({
+    'day': DateTime.now().toIso8601String().split('T').first,
+    'name': '小猪',
+  });
+
   final Json home;
   String get name => home['name'] as String? ?? '星芽';
   String get coat => home['coat'] as String? ?? 'rose';
@@ -26,6 +31,27 @@ class CompanionDay {
   Json? get trip => trips
       .where((item) => item['day'] == date || item['ready'] == false)
       .firstOrNull;
+  // The home page is newest first. A returned trip from another day must
+  // remain reachable without taking over today's journey or energy meter.
+  Json? get earlierStory => trips
+      .where(
+        (item) =>
+            item['ready'] == true &&
+            item['answer'] == null &&
+            item['day'] is String &&
+            (item['day'] as String).compareTo(date) < 0,
+      )
+      .firstOrNull;
+
+  String earlierStoryLabel(Json item) {
+    if (item['read'] == true) return '继续上次的故事';
+    final today = DateTime.tryParse('${date}T00:00:00Z');
+    final start = DateTime.tryParse('${item["day"]}T00:00:00Z');
+    return today != null && start != null && today.difference(start).inDays == 1
+        ? '昨天的故事回来了'
+        : '还有一篇旅行故事';
+  }
+
   bool get underway => trip?['ready'] == false;
   bool get departed => trips.any((item) => item['day'] == date);
   bool get canRelax =>
@@ -37,6 +63,22 @@ class CompanionDay {
       : (trip != null || furniture.isNotEmpty ? 'room' : 'courtyard');
   Json? get keepsake => home['keepsake_memory'] as Json?;
   Json? get egg => home['egg'] as Json?;
+
+  Iterable<Json> get eggGoals => goals.where(
+    (goal) =>
+        goal['id'] is int &&
+        goal['can_bind_egg'] != false &&
+        (goal['weekdays'] as String? ?? '').isNotEmpty &&
+        goal['paused'] != true &&
+        goal['finished'] != true,
+  );
+
+  bool isEggGoal(Json? goal) =>
+      goal?['id'] is int &&
+      egg?['pet'] == null &&
+      goal!['id'] == egg?['goal_id'];
+
+  Json? get boundEggGoal => eggGoals.where(isEggGoal).firstOrNull;
 
   List<Json> get worn => _list('shop')
       .where(

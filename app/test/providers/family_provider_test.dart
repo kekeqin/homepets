@@ -9,6 +9,7 @@ import 'package:pickstarpet/core/api_client.dart';
 import 'package:pickstarpet/core/auth_session_bus.dart';
 import 'package:pickstarpet/models/user.dart';
 import 'package:pickstarpet/providers/auth_provider.dart';
+import 'package:pickstarpet/providers/family_creation_provider.dart';
 import 'package:pickstarpet/providers/family_provider.dart' as family_provider;
 import 'package:pickstarpet/providers/subscription_provider.dart';
 import 'package:pickstarpet/screens/family/family_screen.dart';
@@ -18,6 +19,35 @@ import 'package:pickstarpet/services/apple_sign_in_service.dart';
 import 'package:pickstarpet/services/auth_service.dart';
 import 'package:pickstarpet/services/family_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _FailingCompletionStorage extends Fake implements SharedPreferences {
+  String? cached;
+  String? persisted;
+  bool allowWrites = false;
+  bool throwOnWrite = false;
+  bool failRemoval = false;
+  bool throwOnRemoval = false;
+
+  @override
+  String? getString(String key) => cached;
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    cached = value;
+    if (throwOnWrite) throw StateError('storage unavailable');
+    if (allowWrites) persisted = value;
+    return allowWrites;
+  }
+
+  @override
+  Future<bool> remove(String key) async {
+    cached = null;
+    if (throwOnRemoval) throw StateError('sensitive key $key');
+    if (failRemoval) return false;
+    persisted = null;
+    return true;
+  }
+}
 
 void main() {
   const pet = {
@@ -32,6 +62,316 @@ void main() {
   const members = [
     {'id': 1, 'nickname': '家长', 'pet_id': 24},
   ];
+
+  const taskDraft = (title: '浇花', points: 12);
+  const memberDraft = (nickname: '小松', petType: 'dog', petName: '松果');
+  Future<ProviderContainer> replayContainer() async {
+    final container = _container(
+      _FakeFamilyService(
+        memberResponse: {},
+        familyResult: const FamilyLoadResult(
+          familyName: '家',
+          memberMaps: [],
+          petMaps: [],
+          supportsCreationReplay: true,
+        ),
+      ),
+    );
+    await container.read(family_provider.familyProvider.notifier).loadFamily();
+    return container;
+  }
+
+  Future<String> timeout(FamilyCreations session, Record details) async {
+    late final String first;
+    await expectLater(
+      session.draft().submit(
+        details: details,
+        choose: () async => fail('首次提交不需要选择'),
+        write: (id) async {
+          first = id;
+          throw DioException.receiveTimeout(
+            requestOptions: RequestOptions(),
+            timeout: const Duration(seconds: 5),
+          );
+        },
+      ),
+      throwsA(isA<DioException>()),
+    );
+    return first;
+  }
+
+  for (final firstFlag in <Object?>[null, false, 1, 'true', true]) {
+    test(
+      '首次能力 $firstFlag (${firstFlag.runtimeType}) 与当前能力必须都为真，改稿和继续选择不能绕过核对',
+      () async {
+        final api = _FakeApiClient();
+        Object? flag = firstFlag;
+        api.dio.interceptors.clear();
+        api.dio.interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (r, h) {
+              h.resolve(
+                Response(
+                  requestOptions: r,
+                  data: {
+                    'name': '家庭',
+                    'members': [],
+                    'pets': [],
+                    'supports_creation_replay': ?flag,
+                  },
+                ),
+              );
+            },
+          ),
+        );
+        final container = _container(FamilyService(api));
+        final family = container.read(family_provider.familyProvider.notifier);
+        await family.loadFamily();
+        final session = container.read(familyCreationProvider);
+        final first = session.draft();
+        final failed = Completer<void>();
+        var writes = 0;
+        final pending = first.submit(
+          details: taskDraft,
+          choose: () async => fail('首次无需选择'),
+          write: (id) {
+            writes++;
+            return failed.future;
+          },
+        );
+        flag = firstFlag != true;
+        await family.loadFamily();
+        failed.completeError(DioException(requestOptions: RequestOptions()));
+        await expectLater(pending, throwsA(isA<DioException>()));
+
+        Future<bool> submit(FamilyCreationDraft draft, Record details) =>
+            draft.submit(
+              details: details,
+              choose: () async => FamilyCreationChoice.resume,
+              write: (_) async {
+                writes++;
+              },
+            );
+        expect(await submit(first, taskDraft), isFalse);
+        expect(await submit(first, (title: '浇花', points: 15)), isFalse);
+        expect(await submit(session.draft(), taskDraft), isFalse);
+        expect(writes, 1);
+      },
+    );
+  }
+
+  for (final order in ['先成功', '先超时', '均明确拒绝']) {
+    test('创建并发回执$order时，晚到的结果不得恢复已解决的编号', () async {
+      final container = await replayContainer();
+      final session = container.read(familyCreationProvider);
+      final ids = <String>[];
+      final attempts = [Completer<void>(), Completer<void>()];
+      Future<bool> send(int index) => session.draft().submit(
+        details: taskDraft,
+        choose: () async => FamilyCreationChoice.resume,
+        write: (id) {
+          ids.add(id);
+          return attempts[index].future;
+        },
+      );
+      final first = send(0);
+      final second = send(1);
+      await Future<void>.delayed(Duration.zero);
+      expect(ids, hasLength(2));
+      expect(ids.first, ids.last, reason: '发包前必须登记，原请求仍在途中');
+      final request = RequestOptions();
+      if (order == '均明确拒绝') {
+        for (final (i, result) in [first, second].indexed) {
+          final refused = expectLater(result, throwsA(isA<DioException>()));
+          attempts[i].completeError(
+            DioException(
+              requestOptions: request,
+              response: Response(requestOptions: request, statusCode: 422),
+            ),
+          );
+          await refused;
+        }
+      } else {
+        if (order == '先成功') {
+          attempts[1].complete();
+          expect(await second, isTrue);
+        }
+        final late = order == '先超时'
+            ? expectLater(first, throwsA(isA<DioException>()))
+            : expectLater(first, completion(isTrue));
+        attempts[0].completeError(
+          DioException.receiveTimeout(
+            requestOptions: request,
+            timeout: const Duration(seconds: 3),
+          ),
+        );
+        await late;
+        if (order == '先超时') {
+          attempts[1].complete();
+          expect(await second, isTrue);
+        }
+      }
+      await session.draft().submit(
+        details: taskDraft,
+        choose: () async => fail('已收到回执或均已明确拒绝，无需再问'),
+        write: (id) async => expect(ids, isNot(contains(id))),
+      );
+    });
+  }
+
+  test('成员回执已确认但列表仍在同步，即使曾超时也应只复用至同步完成', () async {
+    final session = (await replayContainer()).read(familyCreationProvider);
+    final firstId = await timeout(session, memberDraft);
+    final refresh = Completer<void>();
+    final draft = session.draft();
+    final pending = draft.submit(
+      details: memberDraft,
+      choose: () async => FamilyCreationChoice.resume,
+      write: (id) async {
+        expect(id, firstId);
+        expect(draft.memberCreated(2), isTrue);
+        await refresh.future;
+      },
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(draft.unconfirmed, isFalse);
+    final reopened = session.draft();
+    expect(
+      await reopened.submit(
+        details: memberDraft,
+        choose: () async {
+          expect(reopened.previousConfirmed, isTrue);
+          return FamilyCreationChoice.resume;
+        },
+        write: (_) async => fail('刷新中不能再写入'),
+      ),
+      isTrue,
+    );
+    expect(reopened.createdMemberId, 2);
+    refresh.complete();
+    expect(await pending, isTrue);
+    expect(
+      await session.draft().submit(
+        details: memberDraft,
+        choose: () async => fail('同步完成后，主动另建无需再问'),
+        write: (id) async => expect(id, isNot(firstId)),
+      ),
+      isTrue,
+    );
+  });
+
+  test('家庭创建按完整内容区分待确认的请求，刷新用户资料不会丢失记录', () async {
+    final container = await replayContainer();
+    final original = container.read(familyCreationProvider);
+    final task = await timeout(original, taskDraft);
+    final member = await timeout(original, memberDraft);
+    await container.read(authProvider.notifier).refreshUser();
+    final session = container.read(familyCreationProvider);
+    for (final other in <Record>[
+      (title: '浇花', points: 13),
+      (title: '喂鱼', points: 12),
+      (nickname: '小松', petType: 'dog', petName: '松子'),
+      (nickname: '小松', petType: 'cat', petName: '松果'),
+      (nickname: '小雨', petType: 'dog', petName: '松果'),
+    ]) {
+      expect(
+        await session.draft().submit(
+          details: other,
+          choose: () async => fail('不同草稿不能被拦截'),
+          write: (id) async => expect([task, member], isNot(contains(id))),
+        ),
+        isTrue,
+      );
+    }
+    for (final (details, first) in <(Record, String)>[
+      (taskDraft, task),
+      (memberDraft, member),
+    ]) {
+      expect(
+        await session.draft().submit(
+          details: details,
+          choose: () async => FamilyCreationChoice.resume,
+          write: (id) async => expect(id, first),
+        ),
+        isTrue,
+      );
+    }
+  });
+
+  test('家庭创建遇到冲突保留旧请求，另建的回复不会清除原编号', () async {
+    final container = await replayContainer();
+    final session = container.read(familyCreationProvider);
+    final original = await timeout(session, taskDraft);
+    final another = session.draft();
+    late final String second;
+    await expectLater(
+      another.submit(
+        details: taskDraft,
+        choose: () async => FamilyCreationChoice.another,
+        write: (id) async {
+          second = id;
+          expect(id, isNot(original));
+          final request = RequestOptions();
+          throw DioException(
+            requestOptions: request,
+            response: Response(requestOptions: request, statusCode: 409),
+          );
+        },
+      ),
+      throwsA(isA<DioException>()),
+    );
+    expect(
+      await another.submit(
+        details: taskDraft,
+        choose: () async => fail('原弹窗重试不需要再次选择'),
+        write: (id) async => expect(id, second),
+      ),
+      isTrue,
+    );
+    expect(
+      await session.draft().submit(
+        details: taskDraft,
+        choose: () async => FamilyCreationChoice.resume,
+        write: (id) async => expect(id, original),
+      ),
+      isTrue,
+    );
+  });
+
+  for (final change in ['切换账号', '切换家庭', '退出后重新登录']) {
+    test('家庭创建在$change时清除旧编号，未结束的选择也无法写入', () async {
+      final container = _container(FamilyService(_FakeApiClient()));
+      await Future<void>.delayed(Duration.zero);
+      final session = container.read(familyCreationProvider);
+      final first = await timeout(session, taskDraft);
+      final choice = Completer<FamilyCreationChoice?>();
+      final pending = session.draft().submit(
+        details: taskDraft,
+        choose: () => choice.future,
+        write: (_) async => fail('旧的确认窗口不能写入'),
+      );
+      final auth = container.read(authProvider.notifier) as _FakeAuthNotifier;
+      if (change == '退出后重新登录') {
+        await auth.logout();
+      } else {
+        auth.switchTo(change == '切换账号' ? 2 : 1, change == '切换家庭' ? 91 : 99);
+      }
+      auth.switchTo(1, 99);
+      choice.complete(FamilyCreationChoice.resume);
+      expect(await pending, isFalse);
+      expect(
+        await container
+            .read(familyCreationProvider)
+            .draft()
+            .submit(
+              details: taskDraft,
+              choose: () async => fail('新会话不能沿用旧的编号'),
+              write: (id) async => expect(id, isNot(first)),
+            ),
+        isTrue,
+      );
+    });
+  }
 
   for (final switchAccount in [true, false]) {
     testWidgets('家庭删除确认期间切换账号=$switchAccount', (tester) async {
@@ -50,6 +390,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.longPress(find.text('小宝'));
       await tester.pumpAndSettle();
+      expect(find.text('确认删除「小宝」吗？'), findsOneWidget);
+      expect(find.textContaining('无法恢复'), findsOneWidget);
       expect(find.text('删除'), findsOneWidget);
       if (switchAccount) {
         final auth = container.read(authProvider.notifier) as _FakeAuthNotifier;
@@ -178,6 +520,79 @@ void main() {
     );
   });
 
+  const splitMember = <String, dynamic>{
+    'id': 2,
+    'nickname': '小松',
+    'role': 'child',
+    'family_profile': true,
+    'pet_id': null,
+    'pet_type': null,
+    'needs_pet_selection': true,
+  };
+  for (final (reason, change) in <(String, Map<String, dynamic>)>[
+    ('家长', {'id': 1, 'role': 'admin', 'family_profile': false}),
+    ('当前账号', {'id': 1}),
+    ('其他管理员', {'role': 'admin'}),
+    ('独立账号', {'family_profile': false}),
+    ('已有成员编号', {'id': 8}),
+    ('角色缺失', {'role': null}),
+    ('其他家庭', {'family_id': 100}),
+    ('宠物状态矛盾', {'pet_id': 23, 'pet_type': 'dog'}),
+  ]) {
+    test('成员回执指向$reason时待核对，不确认也不发选宠请求', () async {
+      final api = _FakeApiClient();
+      final writes = <String>[];
+      api.dio.interceptors.clear();
+      api.dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (r, h) {
+            if (r.method == 'GET') {
+              h.resolve(
+                Response(
+                  requestOptions: r,
+                  statusCode: 200,
+                  data: {
+                    'name': '家',
+                    'members': [
+                      {'id': 8, 'nickname': '其他家人', 'role': 'child'},
+                    ],
+                    'pets': [],
+                  },
+                ),
+              );
+              return;
+            }
+            writes.add(r.method);
+            h.resolve(
+              Response(
+                requestOptions: r,
+                statusCode: 201,
+                data: {...splitMember, ...change},
+              ),
+            );
+          },
+        ),
+      );
+      final container = _container(FamilyService(api));
+      final family = container.read(family_provider.familyProvider.notifier);
+      await Future<void>.delayed(Duration.zero);
+      await family.loadFamily();
+      var confirmed = false;
+      await expectLater(
+        family.addMemberWithPet(
+          nickname: '小松',
+          petType: 'dog',
+          petName: '松果',
+          submissionId: FamilyService.newSubmissionId(),
+          onMemberCreated: (_) => confirmed = true,
+        ),
+        throwsA(isA<InvalidCreationReceipt>()),
+      );
+      expect(confirmed, isFalse);
+      expect(writes, ['POST']);
+    });
+  }
+
   test('家庭成员及名称的每笔写入都绑定操作人账号', () async {
     final client = _FakeApiClient();
     final writes = <RequestOptions>[];
@@ -292,6 +707,123 @@ void main() {
     expect(family.state.loading, isFalse);
   });
 
+  test('本地缓存先写入但存盘失败，重试旧编号也必须先存盘才能发包', () async {
+    final storage = _FailingCompletionStorage();
+    final client = _FakeApiClient();
+    final requests = <RequestOptions>[];
+    const target = (accountId: 1, familyId: 99, taskId: 2, memberId: 7);
+    client.dio.interceptors
+      ..clear()
+      ..add(
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            requests.add(request);
+            expect(storage.persisted, request.data['submission_id']);
+            handler.reject(
+              DioException(
+                requestOptions: request,
+                type: DioExceptionType.receiveTimeout,
+              ),
+            );
+          },
+        ),
+      );
+    final api = FamilyService(client, preferences: () async => storage);
+    await expectLater(api.submitCompletion(target), throwsStateError);
+    expect(requests, isEmpty);
+    expect(await api.pendingCompletion(target), isNull);
+    storage.cached = 'old-attempt';
+    for (final throws in [false, true]) {
+      storage.throwOnWrite = throws;
+      await expectLater(
+        api.submitCompletion(target, retrySubmissionId: 'old-attempt'),
+        throwsStateError,
+      );
+      expect(requests, isEmpty);
+      expect(storage.persisted, isNull);
+    }
+    storage.throwOnWrite = false;
+    storage.allowWrites = true;
+    await expectLater(
+      api.submitCompletion(target, retrySubmissionId: 'old-attempt'),
+      throwsA(isA<DioException>()),
+    );
+    expect(requests.single.data['submission_id'], 'old-attempt');
+    expect(storage.persisted, 'old-attempt');
+  });
+
+  for (final throwOnRemoval in [true, false]) {
+    test('清理编号失败仍保留新回执、核对回执和服务端冲突，抛错=$throwOnRemoval', () async {
+      final storage = _FailingCompletionStorage()
+        ..allowWrites = true
+        ..failRemoval = true
+        ..throwOnRemoval = throwOnRemoval;
+      final client = _FakeApiClient();
+      const target = (accountId: 1, familyId: 99, taskId: 2, memberId: 7);
+      const receipt = {
+        'id': 1,
+        'task_id': 2,
+        'member_id': 7,
+        'status': 'approved',
+        'created_at': '2026-12-27T10:00:00Z',
+        'task_title': '散步',
+        'task_points': 5,
+      };
+      var requests = 0;
+      client.dio.interceptors
+        ..clear()
+        ..add(
+          InterceptorsWrapper(
+            onRequest: (request, handler) {
+              requests++;
+              if (requests == 3) {
+                handler.reject(
+                  DioException(
+                    requestOptions: request,
+                    type: DioExceptionType.badResponse,
+                    response: Response(
+                      requestOptions: request,
+                      statusCode: 409,
+                      data: {'detail': '任务已更新'},
+                    ),
+                  ),
+                );
+                return;
+              }
+              final lookup = request.path.endsWith('/lookup');
+              handler.resolve(
+                Response(
+                  requestOptions: request,
+                  statusCode: lookup ? 200 : 201,
+                  data: lookup ? {'receipt': receipt} : receipt,
+                ),
+              );
+            },
+          ),
+        );
+      final api = FamilyService(client, preferences: () async => storage);
+      final original = await api.submitCompletion(target);
+      expect(original.shouldCelebrate, isTrue);
+      expect(await api.pendingCompletion(target), isNull);
+      // A restart may bring back the ID if platform storage was unavailable.
+      storage.cached = storage.persisted;
+      final replay = await api.lookupCompletion(target, storage.persisted!);
+      expect(replay?.id, original.id);
+      expect(replay?.shouldCelebrate, isFalse);
+      await expectLater(
+        api.submitCompletion(target),
+        throwsA(
+          isA<DioException>().having(
+            (e) => e.response?.statusCode,
+            'status',
+            409,
+          ),
+        ),
+      );
+      expect(requests, 3);
+    });
+  }
+
   test('同一成员同一任务的并发打卡只发一次，每次新打卡独立结算', () async {
     SharedPreferences.setMockInitialValues({});
     final client = _FakeApiClient();
@@ -305,7 +837,13 @@ void main() {
             handler.resolve(
               Response(
                 requestOptions: request,
+                statusCode: 201,
                 data: {
+                  'id': writes.length,
+                  'task_id': 2,
+                  'member_id': request.data['member_id'],
+                  'status': 'approved',
+                  'created_at': '2026-12-27T10:00:00Z',
                   'task_title': '散步',
                   'task_points': request.data['member_id'],
                 },
@@ -315,18 +853,102 @@ void main() {
         ),
       );
     final api = FamilyService(client);
-    Future<int?> send(int member) => api.submitCompletion(
+    Future<int> send(int member) async => (await api.submitCompletion((
       accountId: 1,
       familyId: 99,
       memberId: member,
       taskId: 2,
-    );
+    ))).points;
     final burst = List.generate(100, (_) => send(7));
     expect(await send(8), 8);
     expect(await Future.wait(burst), everyElement(7));
     expect(writes, hasLength(2));
     expect(await send(7), 7);
     expect(writes.map((r) => r.data['submission_id']).toSet(), hasLength(3));
+  });
+
+  test('只读核对限定账号家庭与收分人，旧服务器、错人和残缺回执均保留提交编号', () async {
+    SharedPreferences.setMockInitialValues({
+      'pending_completion_1_99_2_7': 'old',
+      'pending_completion_8_99_2_7': 'other',
+    });
+    const target = (accountId: 1, familyId: 99, taskId: 2, memberId: 7);
+    const receipt = {
+      'id': 2,
+      'task_id': 2,
+      'member_id': 7,
+      'status': 'approved',
+      'created_at': '2026-10-16T11:00:00Z',
+      'task_title': '散步',
+      'task_points': -5,
+    };
+    final client = _FakeApiClient();
+    final reads = <RequestOptions>[];
+    client.dio.interceptors
+      ..clear()
+      ..add(
+        InterceptorsWrapper(
+          onRequest: (request, handler) {
+            reads.add(request);
+            if (reads.length == 1) {
+              handler.reject(
+                DioException(
+                  requestOptions: request,
+                  response: Response(requestOptions: request, statusCode: 404),
+                ),
+              );
+              return;
+            }
+            handler.resolve(
+              Response(
+                requestOptions: request,
+                data: switch (reads.length) {
+                  2 => <String, dynamic>{},
+                  3 => {
+                    'receipt': {...receipt, 'member_id': 8},
+                  },
+                  4 => {
+                    'receipt': {...receipt, 'status': 'rejected'},
+                  },
+                  _ => {'receipt': receipt},
+                },
+              ),
+            );
+          },
+        ),
+      );
+    final api = FamilyService(client);
+    expect(
+      await api.pendingCompletion((
+        accountId: 1,
+        familyId: 88,
+        taskId: 2,
+        memberId: 7,
+      )),
+      isNull,
+    );
+    for (var attempt = 0; attempt < 4; attempt++) {
+      await expectLater(api.lookupCompletion(target, 'old'), throwsA(anything));
+      expect(await api.pendingCompletion(target), 'old');
+    }
+    final old = (await api.lookupCompletion(target, 'old'))!;
+    expect(old.points, -5);
+    expect(old.isReplay, isTrue);
+    expect(await api.pendingCompletion(target), isNull);
+    expect(
+      await api.pendingCompletion((
+        accountId: 8,
+        familyId: 99,
+        taskId: 2,
+        memberId: 7,
+      )),
+      'other',
+    );
+    expect(
+      reads.map((r) => r.path),
+      everyElement('/api/tasks/2/completions/lookup'),
+    );
+    expect(reads.map((r) => r.extra['expectedUserId']), everyElement(1));
   });
 
   test('家庭面板和首页共享进行中的读取，失败后可以重试', () async {
@@ -401,29 +1023,90 @@ void main() {
     expect(family.state.members, hasLength(1));
   });
 
-  test('成员添加完成前换号会中断旧家庭的后续宠物分配', () async {
+  test('分步选宠回执后清单仍在核对，同一成员不可重写且不阻塞其他家人', () async {
+    final api = _DelayedFamilyService();
+    final family = _notifier(api);
+    await Future<void>.delayed(Duration.zero);
+    final creating = family.addMemberWithPet(
+      nickname: '小宝',
+      petType: 'dog',
+      petName: '团团',
+    );
+    api.member.complete({...splitMember, 'nickname': '小宝'});
+    await Future<void>.delayed(Duration.zero);
+    expect(api.reads, hasLength(1));
+    Future<void> assign(int member) =>
+        family.assignMemberPet(memberId: member, petType: 'dog', petName: '团团');
+    final rejected = expectLater(assign(2), throwsStateError);
+    final other = assign(3);
+    await Future<void>.delayed(Duration.zero);
+    for (final read in api.reads) {
+      read.complete(_namedFamily('家'));
+    }
+    await creating;
+    await other;
+    await rejected;
+    expect(api.assignMemberPetCalls, 2);
+    final retry = assign(2);
+    await Future<void>.delayed(Duration.zero);
+    api.reads.last.complete(_namedFamily('家'));
+    await retry;
+    expect(api.assignMemberPetCalls, 3);
+  });
+
+  test('成员创建在途时刷新发现编号属于其他成员，不可补选宠物', () async {
     final api = _DelayedFamilyService();
     final container = _container(api);
     final family = container.read(family_provider.familyProvider.notifier);
     await Future<void>.delayed(Duration.zero);
     final pending = family.addMemberWithPet(
-      nickname: '小宝',
-      petType: 'cat',
-      petName: '团团',
+      nickname: '小松',
+      petType: 'dog',
+      petName: '松果',
     );
-    (container.read(authProvider.notifier) as _FakeAuthNotifier).switchTo(
-      8,
-      77,
+    final reading = family.loadFamily();
+    api.reads.single.complete(_namedFamily('家'));
+    await reading;
+    final outcome = expectLater(
+      pending,
+      throwsA(isA<InvalidCreationReceipt>()),
     );
-    api.member.complete({'id': 3, 'nickname': '小宝', 'role': 'child'});
-    final outcome = expectLater(pending, throwsStateError);
+    api.member.complete(splitMember);
     await Future<void>.delayed(Duration.zero);
     for (final read in api.reads.where((r) => !r.isCompleted)) {
-      read.complete(_namedFamily('新的家'));
+      read.complete(_namedFamily('家'));
     }
     await outcome;
     expect(api.assignMemberPetCalls, 0);
   });
+
+  for (final revoked in [true, false]) {
+    test('成员创建在${revoked ? '失去管理权限' : '换号'}后中断后续宠物分配', () async {
+      final api = _DelayedFamilyService();
+      final container = _container(api);
+      final family = container.read(family_provider.familyProvider.notifier);
+      await Future<void>.delayed(Duration.zero);
+      final pending = family.addMemberWithPet(
+        nickname: '小宝',
+        petType: 'cat',
+        petName: '团团',
+      );
+      (container.read(authProvider.notifier) as _FakeAuthNotifier).switchTo(
+        revoked ? 1 : 8,
+        revoked ? 99 : 77,
+        role: revoked ? 'member' : 'admin',
+      );
+      api.member.complete({'id': 3, 'nickname': '小宝', 'role': 'child'});
+      final outcome = expectLater(pending, throwsStateError);
+      await Future<void>.delayed(Duration.zero);
+      for (final read in api.reads.where((r) => !r.isCompleted)) {
+        read.complete(_namedFamily('新的家'));
+      }
+      await outcome;
+      expect(api.assignMemberPetCalls, 0);
+      expect(api.reads, hasLength(revoked ? 1 : 0));
+    });
+  }
 
   test('addMemberWithPet keeps pet returned by one-step member API', () async {
     final service = _FakeFamilyService(
@@ -697,19 +1380,20 @@ class _FakeFamilyService extends FamilyService {
   }
 
   @override
-  Future<Map<String, dynamic>> addMember({
+  Future<MemberCreationReceipt> addMember({
     required int accountId,
     required int familyId,
     required String nickname,
     String? petType,
     String? petName,
+    String? submissionId,
   }) async {
     addMemberCalls += 1;
     expect(familyId, 99);
     expect(nickname, '小宝');
     expect(petType, isNotNull);
     expect(petName, '团团');
-    return memberResponse;
+    return (member: memberResponse, hasReplayStatus: false);
   }
 
   @override
@@ -730,7 +1414,7 @@ class _FakeFamilyService extends FamilyService {
 FamilyLoadResult _namedFamily(String name) => FamilyLoadResult(
   familyName: name,
   memberMaps: const [
-    {'id': 2, 'nickname': '小宝', 'role': 'child'},
+    {'id': 2, 'nickname': '小宝', 'role': 'child', 'family_profile': true},
   ],
   petMaps: const [],
 );
@@ -765,17 +1449,18 @@ class _DelayedFamilyService extends _FakeFamilyService {
     String? petTitle,
   }) => rename.future;
   @override
-  Future<Map<String, dynamic>> addMember({
+  Future<MemberCreationReceipt> addMember({
     required int accountId,
     required int familyId,
     required String nickname,
     String? petType,
     String? petName,
-  }) => member.future;
+    String? submissionId,
+  }) async => (member: await member.future, hasReplayStatus: false);
 }
 
 class _FakeAuthNotifier extends AuthNotifier {
-  void switchTo(int uid, int familyId) {
+  void switchTo(int uid, int familyId, {String role = 'admin'}) {
     state = AuthState(
       isAuthenticated: true,
       isInitialized: true,
@@ -783,7 +1468,7 @@ class _FakeAuthNotifier extends AuthNotifier {
         id: uid,
         publicId: 'A11234',
         nickname: '家长',
-        role: 'admin',
+        role: role,
         familyId: familyId,
       ),
     );

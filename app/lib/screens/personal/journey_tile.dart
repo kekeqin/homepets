@@ -16,6 +16,7 @@ class JourneyTile extends StatelessWidget {
   final VoidCallback? onTap;
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final read = trip['read'] == true || trip['answer'] != null;
     final answered = trip['answer'] != null;
     final status = answered
@@ -42,7 +43,7 @@ class JourneyTile extends StatelessWidget {
                       ? Icons.menu_book_rounded
                       : Icons.local_florist_rounded,
                   size: 34,
-                  color: PersonalPalette.pine,
+                  color: tones.pine,
                 ),
         ),
       ),
@@ -51,7 +52,7 @@ class JourneyTile extends StatelessWidget {
       message: read ? '已读' : '未读',
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: answered ? PersonalPalette.sage : PersonalPalette.honey,
+          color: answered ? tones.sage : tones.honey,
           borderRadius: BorderRadius.circular(20),
         ),
         child: Padding(
@@ -59,7 +60,7 @@ class JourneyTile extends StatelessWidget {
           child: Text(
             status,
             style: text.labelMedium?.copyWith(
-              color: answered ? PersonalPalette.pine : PersonalPalette.amber,
+              color: answered ? tones.pine : tones.amber,
               fontWeight: FontWeight.bold,
             ),
           ),
@@ -79,12 +80,9 @@ class JourneyTile extends StatelessWidget {
       children: [
         Text(
           trip['place'],
-          style: text.bodySmall?.copyWith(color: PersonalPalette.muted),
+          style: text.bodySmall?.copyWith(color: tones.muted),
         ),
-        Text(
-          date,
-          style: text.bodySmall?.copyWith(color: PersonalPalette.muted),
-        ),
+        Text(date, style: text.bodySmall?.copyWith(color: tones.muted)),
       ],
     );
     return Padding(
@@ -96,11 +94,11 @@ class JourneyTile extends StatelessWidget {
         label: '${trip['title']}，${trip['place']}，$date，$status',
         child: ExcludeSemantics(
           child: Material(
-            color: PersonalPalette.surface,
+            color: tones.surface,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(20),
               side: BorderSide(
-                color: read ? PersonalPalette.line : const Color(0xffffd479),
+                color: read ? tones.line : const Color(0xffffd479),
               ),
             ),
             clipBehavior: Clip.antiAlias,
@@ -143,10 +141,10 @@ class JourneyTile extends StatelessWidget {
                               ],
                             ),
                           ),
-                          const Icon(
+                          Icon(
                             Icons.chevron_right_rounded,
                             size: 20,
-                            color: PersonalPalette.pine,
+                            color: tones.pine,
                           ),
                         ],
                       ),

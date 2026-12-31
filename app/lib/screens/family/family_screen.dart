@@ -8,9 +8,11 @@ import 'package:go_router/go_router.dart';
 import '../../core/api_error_helper.dart';
 import '../../models/pet.dart';
 import '../../providers/auth_provider.dart';
+import '../../providers/family_creation_provider.dart';
 import '../../providers/family_provider.dart';
 import '../../providers/subscription_provider.dart';
 import '../../widgets/app_modal_shell.dart';
+import '../../widgets/pickstarpet_button.dart';
 import '../../widgets/source_scaled_rrect_border.dart';
 import '../member/widgets/member_avatar_picker_sheet.dart';
 import '../paywall/paywall_screen.dart';
@@ -46,6 +48,131 @@ const Size _familyPanelSourceSize = Size(1149, 1369);
 const Rect _familyPanelOuterBorderRect = Rect.fromLTRB(48, 43, 1098, 1315);
 const Radius _familyPanelOuterBorderRadius = Radius.elliptical(58, 64);
 
+/// Give the prior request the prominent action. A fresh ID is an explicit
+/// choice because the earlier creation might still be processing.
+Future<FamilyCreationChoice?> showFamilyCreationChoice(
+  BuildContext context,
+  FamilyCreationDraft draft, {
+  required bool addingMember,
+}) {
+  FocusManager.instance.primaryFocus?.unfocus();
+  return showAppModalDialog<FamilyCreationChoice>(
+    context: context,
+    barrierLabel: '返回编辑',
+    blurSigma: 5,
+    barrierTint: const Color(0x665A3A21),
+    pageBuilder: (_) => Consumer(
+      builder: (context, ref, _) {
+        ref.listen(
+          authProvider.select(
+            (state) =>
+                (state.user?.id, state.user?.familyId, state.user?.isAdmin),
+          ),
+          (_, _) {
+            final route = ModalRoute.of(context);
+            if (route != null && route.isActive) {
+              Navigator.of(context).removeRoute(route);
+            }
+          },
+        );
+        final confirmed = ref.watch(
+          familyCreationProvider.select((_) => draft.previousConfirmed),
+        );
+        final supportsReplay = ref.watch(
+          familyProvider.select((family) => family.supportsCreationReplay),
+        );
+        final review =
+            !confirmed && (!draft.previousSupportsReplay || !supportsReplay);
+        void close([FamilyCreationChoice? choice]) =>
+            Navigator.of(context).pop(choice);
+        return AppModalShell(
+          layout: const AppModalLayout(
+            mobileWidthFactor: 1,
+            mobileMaxWidth: 350,
+            mobileHeightFactor: .96,
+            mobileMaxHeight: 480,
+            tabletWidthFactor: .42,
+            tabletMaxWidth: 380,
+            tabletHeightFactor: .96,
+            tabletMaxHeight: 480,
+          ),
+          minimumSafeArea: PickStarPetDialogGutter.largeInsets,
+          borderRadius: PickStarPetDialogTheme.borderRadius,
+          gradient: PickStarPetDialogTheme.shellGradient,
+          border: Border.all(
+            color: PickStarPetDialogTheme.outerBorderColor,
+            width: 2.4,
+          ),
+          boxShadow: PickStarPetDialogTheme.shellShadow,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  confirmed ? '上次提交已确认' : '上次提交待确认',
+                  style: const TextStyle(
+                    color: _FamilyPalette.deepBrown,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  review
+                      ? '上次提交可能已保存。请先回清单核对，另建一份可能会重复。'
+                      : confirmed
+                      ? (addingMember
+                            ? '这位家人已经添加。继续可查看结果，另建一份会再添加一位家人。'
+                            : '这个任务已经创建。继续可查看结果，另建一份会再创建一个任务。')
+                      : (addingMember
+                            ? '家人和宠物信息与上次相同。另建一份可能会重复添加。'
+                            : '任务名和积分与上次相同。另建一份可能会重复添加。'),
+                  style: const TextStyle(
+                    color: _FamilyPalette.text,
+                    fontSize: 15,
+                    height: 1.4,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                PickStarPetButton(
+                  label: review ? '回清单核对' : '继续上次提交',
+                  onPressed: () => close(
+                    review
+                        ? FamilyCreationChoice.review
+                        : FamilyCreationChoice.resume,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: PickStarPetButton(
+                        variant: PickStarPetButtonVariant.secondary,
+                        label: '取消',
+                        onPressed: close,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      flex: 2,
+                      child: PickStarPetButton(
+                        variant: PickStarPetButtonVariant.secondary,
+                        label: '另建一份',
+                        onPressed: () => close(FamilyCreationChoice.another),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
+}
+
 Future<void> showFamilyDialog(
   BuildContext context, {
   bool useRootNavigator = true,
@@ -54,30 +181,17 @@ Future<void> showFamilyDialog(
   return showAppModalDialog<void>(
     context: context,
     useRootNavigator: useRootNavigator,
-    barrierLabel: 'family_overlay',
+    barrierLabel: '关闭家庭相框',
     blurSigma: 7,
     barrierTint: PickStarPetDialogTheme.barrierTint,
     transitionDuration: const Duration(milliseconds: 220),
     beginScale: 0.96,
     beginYOffset: 16,
-    pageBuilder: (dialogContext) {
-      return AppModalShell(
-        layout: AppModalLayouts.family,
-        minimumSafeArea: const EdgeInsets.fromLTRB(
-          PickStarPetDialogGutter.large,
-          10,
-          PickStarPetDialogGutter.large,
-          8,
-        ),
-        visibleFrame: _familyDialogVisibleFrame,
-        clipChild: false,
-        child: FamilyScreen(
-          embedded: true,
-          petAvatarAssetPathsById: petAvatarAssetPathsById,
-          onClose: () => Navigator.of(dialogContext).pop(),
-        ),
-      );
-    },
+    pageBuilder: (dialogContext) => FamilyScreen(
+      embedded: true,
+      petAvatarAssetPathsById: petAvatarAssetPathsById,
+      onClose: () => Navigator.of(dialogContext).pop(),
+    ),
   );
 }
 
@@ -102,17 +216,20 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
   static const _maxMembers = FamilyMemberGrid.maxDisplayMembers;
   static const _topNoticeDuration = Duration(milliseconds: 1800);
   bool _addingMember = false;
+  bool _memberNeedsCheck = false;
+  // Preserve the user's page when the panel moves under a progress/error row.
+  final _membersPanelKey = GlobalKey();
+  int? _focusMemberId;
   int? _updatingAvatarMemberId;
   int? _deletingMemberId;
   int? _selectingPetMemberId;
   bool _didAutoPromptCurrentUserPet = false;
+  bool _initialRefreshSucceeded = false;
   bool _paywallDialogVisible = false;
   bool _didPrecacheAddMemberFlowAssets = false;
   OverlayEntry? _topNoticeEntry;
 
   late final AnimationController _entryController;
-  late final Animation<double> _contentOpacity;
-  late final Animation<Offset> _contentOffset;
 
   @override
   void initState() {
@@ -120,22 +237,16 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     _entryController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 620),
-    );
-    _contentOpacity = CurvedAnimation(
-      parent: _entryController,
-      curve: Curves.easeOut,
-    );
-    _contentOffset =
-        Tween<Offset>(begin: const Offset(0, 0.03), end: Offset.zero).animate(
-          CurvedAnimation(parent: _entryController, curve: Curves.easeOutCubic),
-        );
+    )..forward();
 
+    _focusMemberId = ref.read(familyCreationProvider).unseenMemberId;
     Future<void>.microtask(() => _loadFamily(reusePending: true));
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) _entryController.value = 1;
     if (_didPrecacheAddMemberFlowAssets) {
       return;
     }
@@ -201,18 +312,13 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
           .read(familyProvider.notifier)
           .loadFamily(reusePending: reusePending);
       if (mounted) {
-        _entryController.forward(from: 0);
+        _initialRefreshSucceeded = true;
+        _memberNeedsCheck = false;
         _maybePromptCurrentUserPetSelection();
       }
     } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      showFriendlyApiErrorSnackBar(
-        context,
-        error,
-        fallbackMessage: '加载家庭信息失败，请稍后重试',
-      );
+      // The provider keeps cached members and exposes a persistent retry state.
+      debugPrint('加载家庭信息失败：${error.runtimeType}');
     }
   }
 
@@ -237,7 +343,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
   }
 
   bool _memberHasPet(FamilyMemberViewData member) {
-    return member.pet != null || member.petId != null;
+    return member.pet != null || member.petId != null || member.petType != null;
   }
 
   FamilyMemberViewData? _currentUserMemberWithoutPet(
@@ -245,13 +351,16 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     FamilyScreenState familyState,
   ) {
     final user = authState.user;
-    if (user == null || familyState.loading || !familyState.hasFamily) {
+    if (user == null ||
+        !user.isAdmin ||
+        familyState.loading ||
+        familyState.errorMessage != null ||
+        !familyState.hasFamily) {
       return null;
     }
 
     for (final member in familyState.members) {
-      if (member.id == user.id &&
-          (member.needsPetSelection || !_memberHasPet(member))) {
+      if (member.id == user.id && !_memberHasPet(member)) {
         return member;
       }
     }
@@ -260,6 +369,7 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
 
   void _maybePromptCurrentUserPetSelection() {
     if (!mounted ||
+        !_initialRefreshSucceeded ||
         _isReadOnlyAfterTrial ||
         _didAutoPromptCurrentUserPet ||
         _selectingPetMemberId != null) {
@@ -328,10 +438,14 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     int generation, {
     required ValueChanged<bool> setBusy,
     required Future<String> Function(FamilyNotifier) save,
-    required String failure,
+    String? failure,
     bool refreshProfile = false,
-    bool reloadOnError = false,
   }) async {
+    if (failure == null &&
+        (!_isCurrent(generation) ||
+            ref.read(authProvider).user?.isAdmin != true)) {
+      throw StateError('家庭或管理权限已变化，请重新操作');
+    }
     if (!_isCurrent(generation)) return;
     setState(() => setBusy(true));
     try {
@@ -342,10 +456,12 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       final synced = ref.read(familyProvider).errorMessage == null;
       _showTopNotice(synced ? message : '$message，家庭资料暂未同步，请下拉刷新');
     } catch (error) {
-      if (!_isCurrent(generation)) return;
-      if (reloadOnError) await _loadFamily();
-      if (!mounted || generation != _generation) return;
-      showFriendlyApiErrorSnackBar(context, error, fallbackMessage: failure);
+      // The creation session outlives this route. Even if navigation has
+      // disposed the editor, it must still learn of a missing receipt.
+      if (failure == null) rethrow;
+      if (mounted && generation == _generation) {
+        showFriendlyApiErrorSnackBar(context, error, fallbackMessage: failure);
+      }
     } finally {
       if (mounted) setState(() => setBusy(false));
     }
@@ -363,6 +479,15 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       return;
     }
 
+    if (ref.read(familyProvider.notifier).isSelectingPet(member.id)) {
+      if (!autoPrompt) _showTopNotice('正在核对宠物，请稍后再试');
+      return;
+    }
+    if (_memberHasPet(member) ||
+        ref.read(familyProvider).errorMessage != null) {
+      if (!autoPrompt) _showTopNotice('请先刷新家庭，核对宠物信息');
+      return;
+    }
     if (_selectingPetMemberId != null) return;
     if (authState.user?.isAdmin != true) {
       if (!autoPrompt) {
@@ -372,28 +497,26 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     }
 
     final generation = _generation;
-    final draft = await showSelectPetFlowDialog(
+    final showId = member.needsIdIn(ref.read(familyProvider).members);
+    await showSelectPetFlowDialog(
       context,
-      memberName: member.nickname,
-    );
-    if (draft == null) {
-      return;
-    }
-
-    await _saveMemberChange(
-      generation,
-      setBusy: (busy) => _selectingPetMemberId = busy ? member.id : null,
-      refreshProfile: authState.user?.id == member.id,
-      reloadOnError: true,
-      failure: '选择宠物失败，请稍后重试',
-      save: (family) async {
-        await family.assignMemberPet(
-          memberId: member.id,
-          petType: draft.petType,
-          petName: draft.petName,
-        );
-        return '${member.nickname} 已领养 ${draft.petName}';
-      },
+      owner: (actor: authState.user?.id, family: authState.user?.familyId),
+      memberName: member.displayName(showId: showId, compact: true),
+      onSave: (draft) => _saveMemberChange(
+        generation,
+        setBusy: (busy) => _selectingPetMemberId = busy ? member.id : null,
+        refreshProfile: authState.user?.id == member.id,
+        save: (family) async {
+          final checked = await family.assignMemberPet(
+            memberId: member.id,
+            petType: draft.petType,
+            petName: draft.petName,
+          );
+          final name = member.displayName(showId: showId);
+          final pet = checked?.pet;
+          return pet == null ? '$name 的宠物待核对' : '$name 已领养 ${pet.name}';
+        },
+      ),
     );
   }
 
@@ -450,9 +573,17 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     }
 
     final generation = _generation;
+    final memberName = member.displayName(
+      showId: member.needsIdIn(ref.read(familyProvider).members),
+    );
+    final label = [
+      memberName,
+      if (member.pet?.name case final String name) name,
+    ].join(' · ');
     final confirm = await showDeleteMemberDialog(
       context,
-      memberName: member.nickname,
+      memberName: label,
+      familyProfile: member.familyProfile,
     );
     if (!confirm) {
       return;
@@ -461,10 +592,12 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     await _saveMemberChange(
       generation,
       setBusy: (busy) => _deletingMemberId = busy ? member.id : null,
-      failure: '删除成员失败，请稍后重试',
+      failure: '移除成员失败，请稍后重试',
       save: (family) async {
         await family.deleteMember(memberId: member.id);
-        return '已删除${member.nickname}';
+        return member.familyProfile == true
+            ? '已删除$memberName的家庭档案'
+            : '已将$memberName移出家庭';
       },
     );
   }
@@ -473,7 +606,11 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     AuthState authState,
     FamilyScreenState familyState,
   ) async {
-    if (familyState.loading || _addingMember) {
+    if (!mounted ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        familyState.loading ||
+        familyState.errorMessage != null ||
+        _addingMember) {
       return;
     }
 
@@ -495,39 +632,94 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
     }
 
     final generation = _generation;
-    final draft = await showAddMemberFlowDialog(context);
-    if (draft == null) {
-      return;
-    }
-
-    await _saveMemberChange(
-      generation,
-      setBusy: (busy) => _addingMember = busy,
-      reloadOnError: true,
-      failure: '添加成员失败，请稍后重试',
-      save: (family) async {
-        final member = await family.addMemberWithPet(
+    final creation = ref.read(familyCreationProvider).draft();
+    final result = await showAddMemberFlowDialog(
+      context,
+      creation: creation,
+      owner: (actor: user?.id, family: user?.familyId),
+      onSave: (draft) => creation.submit(
+        details: (
           nickname: draft.nickname,
           petType: draft.petType,
           petName: draft.petName,
-        );
-        return '已添加${member.nickname}，并领养了${draft.petName}';
-      },
+        ),
+        choose: () =>
+            showFamilyCreationChoice(context, creation, addingMember: true),
+        write: (submissionId) => _saveMemberChange(
+          generation,
+          setBusy: (busy) => _addingMember = busy,
+          save: (family) async {
+            final member = await family.addMemberWithPet(
+              submissionId: submissionId,
+              reusingSubmission: creation.reusingSubmission,
+              initialMemberIds: creation.initialMemberIds,
+              onMemberCreated: creation.memberCreated,
+              nickname: draft.nickname,
+              petType: draft.petType,
+              petName: draft.petName,
+            );
+            final name = member.displayName(
+              showId: member.needsIdIn(familyState.members),
+            );
+            if (member.petType == null) {
+              if (_isCurrent(generation) && _isReadOnlyAfterTrial) {
+                return '已添加$name，暂未选择宠物';
+              }
+              return _isCurrent(generation) &&
+                      ref.read(familyProvider).errorMessage == null
+                  ? '已添加$name，点成员卡片选择宠物'
+                  : '已添加$name，宠物待核对';
+            }
+            return '已添加$name，并领养了${member.pet?.name ?? draft.petName}';
+          },
+        ),
+      ),
     );
+    if (!_isCurrent(generation)) return;
+    if (result != null && creation.createdMemberId != null) {
+      setState(() => _focusMemberId = creation.createdMemberId);
+    } else if (result == null && creation.unconfirmed) {
+      _memberNeedsCheck = true;
+      await _loadFamily();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final authState = ref.watch(authProvider);
     final familyState = ref.watch(familyProvider);
+    // A notification may have removed the editor that initiated the write.
+    // Only a new member receipt can focus a page, never an ordinary refresh.
+    ref.listen(
+      familyCreationProvider.select((session) => session.unseenMemberId),
+      (_, id) {
+        if (id != null) setState(() => _focusMemberId = id);
+      },
+    );
     ref.listen(authProvider.select((s) => (s.user?.id, s.user?.familyId)), (
       _,
       _,
     ) {
       _didAutoPromptCurrentUserPet = false;
+      _memberNeedsCheck = false;
+      _focusMemberId = null;
       _topNoticeEntry?.remove();
       _topNoticeEntry = null;
     });
+    final creations = ref.read(familyCreationProvider);
+    final focus = creations.unseenMemberId;
+    if (focus != null &&
+        focus == _focusMemberId &&
+        familyState.members.any((member) => member.id == focus) &&
+        ModalRoute.isCurrentOf(context) != false) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            _membersPanelKey.currentContext != null &&
+            ModalRoute.isCurrentOf(context) != false) {
+          creations.memberShown(focus);
+        }
+      });
+    }
     if (!ref.watch(coreMutationBlockedProvider) &&
         !_didAutoPromptCurrentUserPet) {
       WidgetsBinding.instance.addPostFrameCallback(
@@ -535,8 +727,31 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
       );
     }
 
+    final size = MediaQuery.sizeOf(context);
+    final padding = MediaQuery.paddingOf(context);
+    final width = size.width - padding.horizontal;
+    final height =
+        size.height - math.max(10, padding.top) - math.max(8, padding.bottom);
+    final wide = width > height && height > 0 && height < 470;
+    final aspectRatio = familyState.members.length <= 2
+        ? 1.0
+        : wide
+        ? (width / height).clamp(1.3, 2.04).toDouble()
+        : 0.64;
+    final body = _buildBody(authState, familyState, aspectRatio);
     if (widget.embedded) {
-      return _buildBody(authState, familyState);
+      return AppModalShell(
+        layout: AppModalLayouts.family(aspectRatio),
+        minimumSafeArea: const EdgeInsets.fromLTRB(
+          PickStarPetDialogGutter.large,
+          10,
+          PickStarPetDialogGutter.large,
+          8,
+        ),
+        visibleFrame: _familyDialogVisibleFrame,
+        clipChild: false,
+        child: body,
+      );
     }
 
     final content = DecoratedBox(
@@ -547,31 +762,25 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
           colors: [_FamilyPalette.pageTop, _FamilyPalette.pageBottom],
         ),
       ),
-      child: SafeArea(bottom: false, child: _buildBody(authState, familyState)),
+      child: SafeArea(bottom: false, child: body),
     );
 
     return Scaffold(backgroundColor: _FamilyPalette.pageBottom, body: content);
   }
 
-  Widget _buildBody(AuthState authState, FamilyScreenState familyState) {
-    if (!authState.isAuthenticated) {
-      return const FamilyHintCard(title: '请先登录', message: '登录后可查看家庭成员。');
-    }
-
-    if (familyState.loading) {
-      return const Center(
-        child: CircularProgressIndicator(color: _FamilyPalette.accentDark),
-      );
-    }
-
-    if (!familyState.hasFamily) {
-      return const FamilyHintCard(title: '暂未加入家庭', message: '先创建家庭或通过邀请码加入吧。');
-    }
-
+  Widget _buildBody(
+    AuthState authState,
+    FamilyScreenState familyState,
+    double stageAspectRatio,
+  ) {
     final members = familyState.members;
     final petCount = _petCount(members);
     final familyTitle = _familyTitle(familyState.familyName);
-    final canManageMembers = authState.user?.isAdmin == true;
+    final canManageMembers =
+        authState.user?.isAdmin == true &&
+        familyState.hasFamily &&
+        !familyState.loading &&
+        familyState.errorMessage == null;
 
     void onAddMemberTap() {
       _onAddMemberTap(authState, familyState);
@@ -593,7 +802,6 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
                     .clamp(0.0, double.infinity)
                     .toDouble()
               : double.infinity;
-          const stageAspectRatio = 0.64;
           final heightFromWidth = availableWidth / stageAspectRatio;
           final stageHeight = availableHeight.isFinite
               ? math.min(heightFromWidth, availableHeight)
@@ -601,39 +809,42 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
 
           final stage = SizedBox(
             height: stageHeight,
-            child: FadeTransition(
-              opacity: _contentOpacity,
-              child: SlideTransition(
-                position: _contentOffset,
-                child: _FamilyStageCard(
-                  embedded: widget.embedded,
-                  title: familyTitle,
-                  petCount: petCount,
-                  memberCount: members.length,
-                  canManageMembers: canManageMembers,
-                  addingMember: _addingMember,
-                  onLeadingTap: _handleLeadingAction,
-                  onAddMemberTap: onAddMemberTap,
-                  membersPanel: _FamilyMembersPanel(
-                    compact: widget.embedded,
-                    members: members,
-                    petAvatarAssetPathsById: widget.petAvatarAssetPathsById,
-                    entryAnimation: _entryController,
-                    canManageMembers: canManageMembers,
-                    onAddMemberTap: onAddMemberTap,
-                    onPetTap: _openPetDetail,
-                    onMissingPetTap: (member) =>
-                        _onMissingPetTap(authState, member),
-                    canEditAvatar: (member) =>
-                        _canEditAvatarForMember(authState, member),
-                    onAvatarEditTap: (member) =>
-                        _onAvatarEditTap(authState, member),
-                    updatingAvatarMemberId: _updatingAvatarMemberId,
-                    canDeleteMember: (member) =>
-                        _canDeleteMember(authState, member),
-                    onMemberLongPress: (member) =>
-                        _onMemberLongPress(authState, member),
-                  ),
+            child: _FamilyStageCard(
+              embedded: widget.embedded,
+              aspectRatio: stageAspectRatio,
+              title: familyTitle,
+              petCount: petCount,
+              memberCount: members.length,
+              canManageMembers: canManageMembers,
+              addingMember: _addingMember,
+              onLeadingTap: _handleLeadingAction,
+              onAddMemberTap: onAddMemberTap,
+              membersPanel: _buildMembersContent(
+                authState,
+                familyState,
+                _FamilyMembersPanel(
+                  key: _membersPanelKey,
+                  focusMemberId: _focusMemberId,
+                  compact: widget.embedded,
+                  members: members,
+                  petAvatarAssetPathsById: widget.petAvatarAssetPathsById,
+                  entryAnimation: _entryController,
+                  canManageMembers: authState.user?.isAdmin == true,
+                  onAddMemberTap: canManageMembers && !_addingMember
+                      ? onAddMemberTap
+                      : null,
+                  onPetTap: _openPetDetail,
+                  onMissingPetTap: (member) =>
+                      _onMissingPetTap(authState, member),
+                  canEditAvatar: (member) =>
+                      _canEditAvatarForMember(authState, member),
+                  onAvatarEditTap: (member) =>
+                      _onAvatarEditTap(authState, member),
+                  updatingAvatarMemberId: _updatingAvatarMemberId,
+                  canDeleteMember: (member) =>
+                      _canDeleteMember(authState, member),
+                  onMemberLongPress: (member) =>
+                      _onMemberLongPress(authState, member),
                 ),
               ),
             ),
@@ -654,6 +865,67 @@ class _FamilyScreenState extends ConsumerState<FamilyScreen>
         },
       ),
     );
+  }
+
+  Widget _buildMembersContent(
+    AuthState auth,
+    FamilyScreenState family,
+    Widget panel,
+  ) {
+    if (!auth.isAuthenticated) {
+      return const FamilyHintCard(title: '请先登录', message: '登录后可查看家庭成员。');
+    }
+    final cached = family.members.isNotEmpty;
+    if (family.loading) {
+      return cached
+          ? Column(
+              children: [
+                const LinearProgressIndicator(color: _FamilyPalette.accentDark),
+                Expanded(child: panel),
+              ],
+            )
+          : const Center(
+              child: CircularProgressIndicator(
+                color: _FamilyPalette.accentDark,
+              ),
+            );
+    }
+    if (family.errorMessage != null) {
+      final retry = Semantics(
+        liveRegion: true,
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                _memberNeedsCheck
+                    ? '添加结果待核对'
+                    : cached
+                    ? '刷新失败，显示上次的成员'
+                    : '暂时无法加载家庭成员',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: _FamilyPalette.text),
+              ),
+            ),
+            TextButton(
+              onPressed: () => _loadFamily(reusePending: true),
+              child: const Text('重试'),
+            ),
+          ],
+        ),
+      );
+      return cached
+          ? Column(
+              children: [
+                retry,
+                Expanded(child: panel),
+              ],
+            )
+          : Center(child: retry);
+    }
+    if (!family.hasFamily) {
+      return const FamilyHintCard(title: '暂未加入家庭', message: '先创建家庭或通过邀请码加入吧。');
+    }
+    return panel;
   }
 }
 
@@ -708,6 +980,7 @@ class _FamilyTopNoticeCard extends StatelessWidget {
 class _FamilyStageCard extends StatelessWidget {
   const _FamilyStageCard({
     required this.embedded,
+    required this.aspectRatio,
     required this.title,
     required this.petCount,
     required this.memberCount,
@@ -727,11 +1000,12 @@ class _FamilyStageCard extends StatelessWidget {
   final VoidCallback onLeadingTap;
   final VoidCallback onAddMemberTap;
   final Widget membersPanel;
+  final double aspectRatio;
 
   @override
   Widget build(BuildContext context) {
     return AspectRatio(
-      aspectRatio: 0.64,
+      aspectRatio: aspectRatio,
       child: Stack(
         clipBehavior: Clip.none,
         fit: StackFit.expand,
@@ -741,8 +1015,13 @@ class _FamilyStageCard extends StatelessWidget {
             builder: (context, constraints) {
               final width = constraints.maxWidth;
               final height = constraints.maxHeight;
-              final titleWidth = (width * 0.32).clamp(132.0, 210.0).toDouble();
+              final titleWidth = math.min(
+                height * 0.52,
+                (width * 0.32).clamp(132.0, 210.0).toDouble(),
+              );
               final titleHeight = titleWidth / 3.03;
+              final headerBottom =
+                  height * 0.058 + math.max(50.0, titleHeight) + 6;
 
               return Stack(
                 clipBehavior: Clip.none,
@@ -750,7 +1029,10 @@ class _FamilyStageCard extends StatelessWidget {
                   Positioned(
                     left: width * 0.070,
                     top: height * 0.058,
-                    child: canManageMembers
+                    child:
+                        canManageMembers &&
+                            memberCount != 1 &&
+                            memberCount < FamilyMemberGrid.maxDisplayMembers
                         ? _HeroAddButton(
                             compact: embedded || width < 430,
                             busy: addingMember,
@@ -768,7 +1050,7 @@ class _FamilyStageCard extends StatelessWidget {
                   Positioned(
                     left: width * 0.055,
                     right: width * 0.055,
-                    top: height * 0.158,
+                    top: math.max(height * 0.158, headerBottom),
                     bottom: height * 0.062,
                     child: membersPanel,
                   ),
@@ -1079,7 +1361,6 @@ class _HeroAddButtonState extends State<_HeroAddButton> {
     if (!_enabled) {
       return;
     }
-    Feedback.forTap(context);
     setState(() {
       _pressed = true;
       _tapPending = true;
@@ -1101,6 +1382,7 @@ class _HeroAddButtonState extends State<_HeroAddButton> {
     return Material(
       color: Colors.transparent,
       child: InkWell(
+        enableFeedback: false,
         onTap: _enabled ? _handleTap : null,
         onTapDown: (_) => _setPressed(true),
         onTapCancel: () {
@@ -1112,7 +1394,9 @@ class _HeroAddButtonState extends State<_HeroAddButton> {
         child: AnimatedScale(
           duration: const Duration(milliseconds: 90),
           curve: Curves.easeOutCubic,
-          scale: _pressed ? 0.86 : 1,
+          scale: _pressed && !MediaQuery.disableAnimationsOf(context)
+              ? 0.86
+              : 1,
           child: AnimatedOpacity(
             duration: const Duration(milliseconds: 90),
             opacity: _pressed ? 0.76 : 1,
@@ -1169,6 +1453,8 @@ class _HeroAddButtonState extends State<_HeroAddButton> {
 
 class _FamilyMembersPanel extends StatelessWidget {
   const _FamilyMembersPanel({
+    super.key,
+    required this.focusMemberId,
     required this.compact,
     required this.members,
     required this.petAvatarAssetPathsById,
@@ -1184,12 +1470,13 @@ class _FamilyMembersPanel extends StatelessWidget {
     required this.onMemberLongPress,
   });
 
+  final int? focusMemberId;
   final bool compact;
   final List<FamilyMemberViewData> members;
   final Map<int, String> petAvatarAssetPathsById;
   final Animation<double> entryAnimation;
   final bool canManageMembers;
-  final VoidCallback onAddMemberTap;
+  final VoidCallback? onAddMemberTap;
   final FamilyPetTap onPetTap;
   final ValueChanged<FamilyMemberViewData> onMissingPetTap;
   final bool Function(FamilyMemberViewData member) canEditAvatar;
@@ -1204,6 +1491,7 @@ class _FamilyMembersPanel extends StatelessWidget {
       padding: EdgeInsets.symmetric(horizontal: compact ? 0 : 4),
       child: FamilyMemberGrid(
         members: members,
+        focusMemberId: focusMemberId,
         petAvatarAssetPathsById: petAvatarAssetPathsById,
         entryAnimation: entryAnimation,
         canAddMembers: canManageMembers,

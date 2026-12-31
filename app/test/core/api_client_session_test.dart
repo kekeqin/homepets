@@ -26,15 +26,23 @@ class _DelayedRemoval extends Fake implements SharedPreferences {
   final removal = Completer<bool>();
   final started = Completer<void>();
   final values = <String, String>{ApiConstants.tokenKey: 'initial'};
+  final flags = <String, bool>{};
   final writes = <String>[];
   Future<bool>? nextTokenWrite;
 
   @override
   String? getString(String key) => values[key];
   @override
-  Object? get(String key) => getString(key);
+  Object? get(String key) => flags[key] ?? getString(key);
   @override
-  bool containsKey(String key) => values.containsKey(key);
+  bool containsKey(String key) =>
+      values.containsKey(key) || flags.containsKey(key);
+  @override
+  Future<bool> setBool(String key, bool value) async {
+    flags[key] = value;
+    return true;
+  }
+
   @override
   Future<bool> setString(String key, String value) async {
     writes.add(key);
@@ -54,6 +62,7 @@ class _DelayedRemoval extends Fake implements SharedPreferences {
     final result = await removal.future;
     // Simulate the platform applying the deletion after its local cache.
     values.remove(key);
+    if (result) flags.remove(key);
     return result;
   }
 }
@@ -574,26 +583,51 @@ void main() {
     final family = FamilyService(api);
     final token = 'a.${base64Url.encode(utf8.encode('{"sub":"1"}'))}.c';
     await api.saveToken(token);
-    Future<int?> send() => family.submitCompletion(
-      accountId: 1,
-      familyId: 5,
-      memberId: 8,
-      taskId: 2,
+    const target = (accountId: 1, familyId: 5, memberId: 8, taskId: 2);
+    final attempt = expectLater(
+      family.submitCompletion(target),
+      throwsA(isA<DioException>()),
     );
-    final attempt = send().then<void>((_) {}, onError: (Object _) {});
     final first = await wire.request(0);
     wire.reply(0, {}, 503);
     await attempt;
-    final retry = send();
-    final second = await wire.request(1);
+    final restarted = FamilyService(api);
+    final pending = (await restarted.pendingCompletion(target))!;
+    expect(pending, first.data['submission_id']);
+    await expectLater(restarted.submitCompletion(target), throwsStateError);
+    final lookup = restarted.lookupCompletion(target, pending);
+    final read = await wire.request(1);
+    expect(read.path, endsWith('/completions/lookup'));
+    expect(read.data['submission_id'], pending);
+    wire.reply(1, {'receipt': null});
+    expect(await lookup, isNull);
+    expect(await restarted.pendingCompletion(target), pending);
+    final retry = restarted.submitCompletion(
+      target,
+      retrySubmissionId: pending,
+    );
+    final second = await wire.request(2);
     expect(second.data['submission_id'], isNotEmpty);
     expect(second.data['submission_id'], first.data['submission_id']);
-    wire.reply(1, {'task_title': '喝水', 'task_points': 7});
-    expect(await retry, 7);
-    final next = send();
-    final third = await wire.request(2);
+    const receipt = {
+      'id': 13,
+      'member_id': 8,
+      'task_id': 2,
+      'status': 'approved',
+      'created_at': '2026-12-27T10:00:00Z',
+      'task_title': '喝水',
+      'task_points': 7,
+    };
+    wire.reply(2, receipt, 200);
+    final result = await retry;
+    expect(result.points, 7);
+    expect(result.isReplay, isTrue);
+    final next = restarted.submitCompletion(target, expectedRecentId: 13);
+    final third = await wire.request(3);
     expect(third.data['submission_id'], isNot(second.data['submission_id']));
-    wire.reply(2, {});
-    await next;
+    expect(third.data['expected_recent_id'], 13);
+    wire.reply(3, {...receipt, 'id': 14}, 201);
+    expect((await next).isReplay, isFalse);
+    expect(await restarted.pendingCompletion(target), isNull);
   });
 }

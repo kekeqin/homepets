@@ -9,7 +9,6 @@ import 'package:flame/events.dart';
 import 'package:flame/game.dart';
 import 'package:flame_riverpod/flame_riverpod.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../../core/ui/sprite_atlas_flame.dart';
 import '../../../models/pet_artwork.dart';
@@ -1110,6 +1109,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     this.onTaskAddTap,
     this.onOpenPetDetail,
     this.onGuideAnchorLayoutChanged,
+    this.onHotspotActivated,
     PetImageCache? petImages,
   }) : _petImages = petImages ?? PetImageCache(),
        super(world: World()) {
@@ -1137,6 +1137,30 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   final Future<void> Function()? onTaskAddTap;
   final void Function(int petId, String avatarAssetPath)? onOpenPetDetail;
   final VoidCallback? onGuideAnchorLayoutChanged;
+  final VoidCallback? onHotspotActivated;
+  bool _reducedMotion = false;
+  bool get reducedMotion => _reducedMotion;
+
+  void setReducedMotion(bool reduce) {
+    if (reduce == _reducedMotion) return;
+    _reducedMotion = reduce;
+    if (!_ready || _exitTriggered) return;
+    if (reduce) _background.finishEntry();
+    for (final pet in _animatedComponents.whereType<_PetSpriteComponent>()) {
+      pet.syncMotion();
+    }
+  }
+
+  // Pointer taps, screen-reader activations and guide targets agree on the
+  // moment an action becomes valid. A down or a cancelled gesture is silent.
+  void activateHotspot(VoidCallback? action) {
+    if (action == null || _exitTriggered || _sceneCovered || _backgrounded) {
+      return;
+    }
+    onHotspotActivated?.call();
+    action();
+  }
+
   final PetImageCache _petImages;
   HomeSceneLayout? _layout;
   List<_PetCandidatePoint> _petCandidatePoints = _defaultHomePetCandidatePoints;
@@ -1156,7 +1180,6 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   _TaskPanelOverlay? _taskPanelOverlay;
   HomeGuideStep? _homeGuideStep;
   bool _homeGuidePetFrozen = false;
-  bool _homeGuidePetsHidden = false;
   final List<_TaskPanelEntry> _taskEntries = <_TaskPanelEntry>[];
   List<HomeScenePetSeed> _petEntries = const [];
   final Map<int, _AssignedPetPlacement> _petPlacements =
@@ -1599,7 +1622,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     bool leveledUp = false,
     int? level,
   }) {
-    if (!_ready) {
+    if (!_ready || reducedMotion) {
       return;
     }
     final petComponents = _animatedComponents.whereType<_PetSpriteComponent>();
@@ -1949,7 +1972,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     Rect backgroundRect,
     Map<int, _PetSpriteComponent> currentPets,
   ) {
-    if (_petEntries.isEmpty || _homeGuidePetsHidden) return const [];
+    if (_petEntries.isEmpty) return const [];
 
     _syncPetPlacements();
     final layout = _petLayoutProfile();
@@ -2580,7 +2603,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
       _TaskPanelEntry(
         label: label,
         highlighted: taskCount.isEven,
-        points: points > 0 ? points : 10,
+        points: points,
       ),
     );
   }
@@ -2625,7 +2648,7 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     _taskEntries[index] = _TaskPanelEntry(
       label: label,
       highlighted: current.highlighted,
-      points: points != null && points > 0 ? points : current.points,
+      points: points ?? current.points,
     );
     _taskPanelOverlay?.entriesChanged(animated: false);
     return true;
@@ -2637,7 +2660,17 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   /// Keep Flutter overlays interactive while the background is still.
   void setSceneCovered(bool covered) {
     _sceneCovered = covered;
+    if (covered) _cancelPendingTaps();
     _resumeUncoveredScene();
+  }
+
+  void _cancelPendingTaps() {
+    // Pausing the engine also pauses the tap animation's countdown. Discard
+    // the action itself so it cannot fire when the scene becomes visible.
+    for (final component in _animatedComponents) {
+      component.cancelPendingTap();
+    }
+    _taskPanelOverlay?.cancelPendingTaps();
   }
 
   void _resumeUncoveredScene() {
@@ -2652,10 +2685,8 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
 
   @override
   void lifecycleStateChange(AppLifecycleState state) {
-    _backgrounded =
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.paused ||
-        state == AppLifecycleState.detached;
+    _backgrounded = state != AppLifecycleState.resumed;
+    if (_backgrounded) _cancelPendingTaps();
     super.lifecycleStateChange(state);
     _resumeUncoveredScene();
   }
@@ -2680,6 +2711,14 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
       _pausedForOverlay = true;
       pauseEngine();
     }
+  }
+
+  @override
+  void onMount() {
+    // Flame mounts after its async load even if the route has already popped.
+    // In that case Riverpod has no live widget left to rebuild.
+    if (_exitTriggered) return;
+    super.onMount();
   }
 
   @override
@@ -2773,9 +2812,11 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
   void startExitAnimation() {
     if (_exitTriggered) return;
     _exitTriggered = true;
+    _cancelPendingTaps();
     if (!_ready) return;
     _uiRebuildGeneration += 1;
 
+    if (reducedMotion) return;
     _background.startExit();
     _homeGuideScrim.active = false;
     _taskPanelOverlay?.startExit();
@@ -2920,6 +2961,34 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
 
   Rect? taskPanelOriginRect() => _resolveTaskPanelOriginRect();
 
+  Iterable<({Rect rect, String label, VoidCallback onTap})> accessibleHotspots(
+    Map<int, String> petNames,
+  ) sync* {
+    for (final component in _animatedComponents) {
+      final onTap = component.onTap;
+      if (onTap == null) continue;
+      final label = switch (component) {
+        _SceneSpriteComponent(:final behavior) => switch (behavior) {
+          _SceneSpriteBehavior.taskNote => '打开任务面板',
+          _SceneSpriteBehavior.familyPhoto => '打开家庭相框',
+          _SceneSpriteBehavior.shopBasket => '打开星愿屋',
+          _SceneSpriteBehavior.wallBadge => '查看会员',
+          _SceneSpriteBehavior.staticOverlay => '打开设置',
+        },
+        _PetSpriteComponent(:final petId) when onOpenPetDetail != null =>
+          '查看宠物，${petNames[petId] ?? petId}',
+        _ => null,
+      };
+      if (label != null) {
+        yield (
+          rect: component.guideSceneRect,
+          label: label,
+          onTap: () => activateHotspot(onTap),
+        );
+      }
+    }
+  }
+
   Rect? familyPhotoRect() {
     final familyPhoto = _familyPhotoComponent;
     if (familyPhoto == null || !familyPhoto.isGuideAnchorReady) {
@@ -2947,16 +3016,6 @@ class HomeSceneGame extends FlameGame<World> with RiverpodGameMixin<World> {
     if (_homeGuideStep == step) return;
     _homeGuideStep = step;
     _syncHomeGuideSceneLayers();
-  }
-
-  void setHomeGuidePetsHidden(bool hidden) {
-    if (_homeGuidePetsHidden == hidden) {
-      return;
-    }
-    _homeGuidePetsHidden = hidden;
-    if (_ready) {
-      unawaited(_rebuildUiFromProfile());
-    }
   }
 
   bool isHomeGuidePetFrozen(int _) {
@@ -3557,7 +3616,8 @@ class _ResolvedPetPoseVariant {
   final List<double> animationFrameDurations;
 }
 
-class _SceneBackgroundComponent extends SpriteComponent {
+class _SceneBackgroundComponent extends SpriteComponent
+    with HasGameReference<HomeSceneGame> {
   _SceneBackgroundComponent({
     required Sprite sprite,
     required Vector2 sceneSize,
@@ -3574,6 +3634,7 @@ class _SceneBackgroundComponent extends SpriteComponent {
   @override
   Future<void> onLoad() async {
     await super.onLoad();
+    if (game.reducedMotion) return;
     opacity = 0;
     scale = Vector2.all(1.018);
 
@@ -3590,6 +3651,12 @@ class _SceneBackgroundComponent extends SpriteComponent {
         EffectController(duration: 1.32, curve: Curves.easeOutCubic),
       ),
     );
+  }
+
+  void finishEntry() {
+    removeWhere((child) => child is OpacityEffect || child is ScaleEffect);
+    opacity = 1;
+    scale.setValues(1, 1);
   }
 
   void updateSceneSize(
@@ -3686,6 +3753,10 @@ abstract class _AnimatedSceneComponent extends PositionComponent
     await super.onLoad();
 
     _restPosition = position.clone();
+    if (game.reducedMotion) {
+      makeEntryVisibleImmediately();
+      return;
+    }
     position.y += entryOffset;
     opacity = 0;
   }
@@ -3762,6 +3833,14 @@ abstract class _AnimatedSceneComponent extends PositionComponent
   @override
   void update(double dt) {
     super.update(dt);
+    if (game.reducedMotion) {
+      if (!_exitStarted && _entryTime < _entryDuration) {
+        makeEntryVisibleImmediately();
+      }
+      _targetScale = 1;
+      if (scale.x != 1) scale.setValues(1, 1);
+      return;
+    }
     // A single slow frame can cross both the delay and the end of the
     // transition. Always apply the final position and opacity in that case.
     if (_entryTime < _entryDuration && !_exitStarted) {
@@ -3786,11 +3865,8 @@ abstract class _AnimatedSceneComponent extends PositionComponent
 
   @override
   void onTapDown(TapDownEvent event) {
-    if (_exitStarted) {
+    if (_exitStarted || game._sceneCovered || game._backgrounded) {
       return;
-    }
-    if (onTap != null) {
-      unawaited(HapticFeedback.selectionClick());
     }
     _pressed = true;
     _targetScale = pressedScale;
@@ -3814,9 +3890,14 @@ abstract class _AnimatedSceneComponent extends PositionComponent
     super.onTapCancel(event);
   }
 
+  void cancelPendingTap() {
+    _pressed = false;
+    _targetScale = 1;
+  }
+
   @protected
   void triggerTapAction() {
-    onTap?.call();
+    game.activateHotspot(onTap);
   }
 }
 
@@ -3915,6 +3996,16 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent {
         _actionCountdown == null) {
       return;
     }
+    if (game.reducedMotion) {
+      angle = 0;
+      _tapElapsed = null;
+      _tapLocked = false;
+      if (_actionCountdown != null) {
+        _actionCountdown = null;
+        game.activateHotspot(onTap);
+      }
+      return;
+    }
     _ambientTime += dt;
     final tapAngle = _updateTapAnimation(dt);
     angle = _ambientAngle() + tapAngle;
@@ -3927,7 +4018,7 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent {
     final nextCountdown = countdown - dt;
     if (nextCountdown <= 0) {
       _actionCountdown = null;
-      onTap?.call();
+      game.activateHotspot(onTap);
       return;
     }
     _actionCountdown = nextCountdown;
@@ -3941,7 +4032,7 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent {
       return;
     }
 
-    final pulse = _isHomeGuideTarget()
+    final pulse = !game.reducedMotion && _isHomeGuideTarget()
         ? 1 + math.sin(_ambientTime * math.pi * 2) * 0.035
         : 1.0;
     final clip = _clip;
@@ -3958,12 +4049,25 @@ class _SceneSpriteComponent extends _AnimatedSceneComponent {
   }
 
   @override
+  void cancelPendingTap() {
+    super.cancelPendingTap();
+    _tapElapsed = null;
+    _tapLocked = false;
+    _actionCountdown = null;
+  }
+
+  @override
   void triggerTapAction() {
     if (onTap == null || _tapLocked) {
       return;
     }
 
     _tapLocked = true;
+    if (game.reducedMotion) {
+      _tapElapsed = 0;
+      game.activateHotspot(onTap);
+      return;
+    }
     _tapElapsed = 0;
     _actionCountdown = _tapActionDelay();
   }
@@ -4134,9 +4238,23 @@ class _PetSpriteComponent extends _AnimatedSceneComponent {
   @override
   void onMount() {
     super.onMount();
-    if (_staticSprite != null &&
+    syncMotion();
+  }
+
+  bool _loadingFrames = false;
+  void syncMotion() {
+    if (game.reducedMotion) {
+      _resetGuideFrozenMotion();
+      _reaction?.dispose();
+      _reaction = null;
+    } else if (!_loadingFrames &&
+        _animationFrames.isEmpty &&
+        _staticSprite != null &&
         _activePose.animationFrameAssetPaths.isNotEmpty) {
-      unawaited(_loadAnimationFrames());
+      _loadingFrames = true;
+      unawaited(
+        _loadAnimationFrames().whenComplete(() => _loadingFrames = false),
+      );
     }
   }
 
@@ -4146,7 +4264,12 @@ class _PetSpriteComponent extends _AnimatedSceneComponent {
     final pixels = _poseDisplayPixels();
     try {
       for (final path in _activePose.animationFrameAssetPaths) {
-        if (scene._exitTriggered || isRemoving || isRemoved) return;
+        if (scene.reducedMotion ||
+            scene._exitTriggered ||
+            isRemoving ||
+            isRemoved) {
+          return;
+        }
         final image = await scene._petImages.loadPetImage(path, pixels);
         if (image == null || scene._exitTriggered || !isMounted || isRemoving) {
           return;
@@ -4165,6 +4288,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent {
   void update(double dt) {
     super.update(dt);
 
+    if (game.reducedMotion) return;
     if (game.isHomeGuidePetFrozen(petId)) {
       _guidePulseElapsed += dt;
       _resetGuideFrozenMotion();
@@ -4202,13 +4326,18 @@ class _PetSpriteComponent extends _AnimatedSceneComponent {
     }
 
     final guideFrozen = game.isHomeGuidePetFrozen(petId);
-    final guideTarget = guideFrozen && game.isHomeGuidePetPulseTarget(petId);
+    final guideTarget =
+        !game.reducedMotion &&
+        guideFrozen &&
+        game.isHomeGuidePetPulseTarget(petId);
     if (!guideFrozen) {
       _renderContactShadow(canvas);
       _renderCompletionSpotlight(canvas);
     }
 
-    final weight = guideFrozen ? 0.0 : _currentMotionWeight();
+    final weight = guideFrozen || game.reducedMotion
+        ? 0.0
+        : _currentMotionWeight();
     final floatOffset = _currentFloatOffset(weight);
     final breathScale = _currentBreathScale(weight);
     final guidePulseScale = guideTarget
@@ -4713,9 +4842,13 @@ class _PetSpriteComponent extends _AnimatedSceneComponent {
     required int? level,
   }) {
     _reaction?.dispose();
+    if (points <= 0) {
+      _reaction = null;
+      return;
+    }
     _reaction = _PetCompletionReaction(
       message: message,
-      points: math.max(points, 0),
+      points: points,
       leveledUp: leveledUp,
       level: level,
     );
@@ -4775,7 +4908,7 @@ class _PetSpriteComponent extends _AnimatedSceneComponent {
 
   @override
   void triggerTapAction() {
-    onTap?.call();
+    game.activateHotspot(onTap);
   }
 
   static double debugInitialFramePlaybackDelay({
@@ -4903,6 +5036,12 @@ class _TaskPanelOverlay extends PositionComponent
       math.max(1, (taskEntries.length + _pageSize - 1) ~/ _pageSize);
 
   bool get _showsPagination => taskEntries.length > _pageSize;
+
+  void cancelPendingTaps() {
+    if (!_panelReady) return;
+    _addTaskButton.cancelPendingTap();
+    _nextPageButton?.cancelPendingTap();
+  }
 
   List<_TaskPanelEntry> get _visibleEntries {
     final start = _currentPage * _pageSize;
@@ -5821,7 +5960,7 @@ class _TaskPanelActionButton extends PositionComponent
 
     _tapActionCountdown = null;
     _setPressed(false);
-    onTap?.call();
+    game.activateHotspot(onTap);
   }
 
   void _setPressed(bool pressed) {
@@ -5835,7 +5974,6 @@ class _TaskPanelActionButton extends PositionComponent
   @override
   void onTapDown(TapDownEvent event) {
     _setPressed(true);
-    unawaited(HapticFeedback.selectionClick());
     super.onTapDown(event);
   }
 
@@ -5847,10 +5985,14 @@ class _TaskPanelActionButton extends PositionComponent
     super.onTapUp(event);
   }
 
-  @override
-  void onTapCancel(TapCancelEvent event) {
+  void cancelPendingTap() {
     _tapActionCountdown = null;
     _setPressed(false);
+  }
+
+  @override
+  void onTapCancel(TapCancelEvent event) {
+    cancelPendingTap();
     super.onTapCancel(event);
   }
 }

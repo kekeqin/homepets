@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/pet.dart';
+import '../../models/task_completion.dart';
 import '../../providers/auth_provider.dart';
+import '../../providers/member_activity_provider.dart';
 import '../../widgets/pet_avatar.dart';
 import '../pet/pet_detail_screen.dart';
 
@@ -46,8 +48,8 @@ class _MemberOverview extends ConsumerStatefulWidget {
 
 class _MemberOverviewState extends ConsumerState<_MemberOverview> {
   List<Pet> _myPets = [];
-  List<Map<String, dynamic>> _todayTasks = [];
-  List<Map<String, dynamic>> _recentActivities = [];
+  List<FamilyTask> _tasks = [];
+  Timer? _taskExpiry;
   bool _loading = true;
   bool _loadFailed = false;
   int _loadVersion = 0;
@@ -58,15 +60,21 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
     _loadData();
   }
 
+  @override
+  void dispose() {
+    _taskExpiry?.cancel();
+    super.dispose();
+  }
+
   Future<void> _loadData() async {
     if (!mounted) return;
+    _taskExpiry?.cancel();
     final load = ++_loadVersion;
     final user = ref.read(authProvider).user;
     if (user?.familyId == null) {
       setState(() {
         _myPets = [];
-        _todayTasks = [];
-        _recentActivities = [];
+        _tasks = [];
         _loading = false;
         _loadFailed = false;
       });
@@ -78,17 +86,15 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
       final dio = ref.read(apiClientProvider).dio;
       final familyId = user!.familyId!;
       final userId = user.id;
+      if (load > 1) {
+        ref.invalidate(memberActivityProvider((userId, familyId)));
+      }
       final options = Options(extra: {'expectedUserId': userId});
 
       final results = await Future.wait([
         dio.get('/api/families/$familyId/pets', options: options),
         dio.get(
           '/api/families/$familyId/tasks',
-          queryParameters: {'mine': true},
-          options: options,
-        ),
-        dio.get(
-          '/api/families/$familyId/completions',
           queryParameters: {'mine': true},
           options: options,
         ),
@@ -100,24 +106,20 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
           .toList();
 
       final tasks = (results[1].data as List)
-          .map((item) => Map<String, dynamic>.from(item as Map))
+          .whereType<Map>()
           .where((task) => task['is_active'] != false)
-          .toList();
-
-      final activities = (results[2].data as List)
-          .map((item) => Map<String, dynamic>.from(item as Map))
-          .where((completion) => completion['member_id'] == userId)
-          .take(10)
+          .map(FamilyTask.fromJson)
           .toList();
 
       if (!mounted || load != _loadVersion) {
         return;
       }
 
+      final delay = FamilyTask.nextRefresh(tasks);
+      if (delay != null) _taskExpiry = Timer(delay, _loadData);
       setState(() {
         _myPets = pets;
-        _todayTasks = tasks;
-        _recentActivities = activities;
+        _tasks = tasks;
         _loading = false;
         _loadFailed = false;
       });
@@ -145,29 +147,6 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
     return '晚上好';
   }
 
-  String _formatTimeAgo(String raw) {
-    final parsed = DateTime.tryParse(raw);
-    final date = (parsed?.isUtc == true ? parsed : DateTime.tryParse('${raw}Z'))
-        ?.toLocal();
-    if (date == null) {
-      return '';
-    }
-    final diff = DateTime.now().difference(date);
-    if (diff.inMinutes < 1) {
-      return '刚刚';
-    }
-    if (diff.inMinutes < 60) {
-      return '${diff.inMinutes} 分钟前';
-    }
-    if (diff.inHours < 24) {
-      return '${diff.inHours} 小时前';
-    }
-    if (diff.inDays < 7) {
-      return '${diff.inDays} 天前';
-    }
-    return '${date.month}/${date.day}';
-  }
-
   @override
   Widget build(BuildContext context) {
     final authState = ref.watch(authProvider);
@@ -176,9 +155,20 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
     final maxWidth = isTablet ? 980.0 : 460.0;
     final nickname = (user?.nickname ?? '成员').toString();
     final greeting = _greeting(DateTime.now().hour);
+    final scope = user?.familyId == null ? null : (user!.id, user.familyId!);
+    final recentCount = scope == null
+        ? 0
+        : ref.watch(memberActivityProvider(scope)).asData?.value.length;
 
     return Scaffold(
       backgroundColor: _MemberHomeColors.background,
+      appBar: Navigator.canPop(context)
+          ? AppBar(
+              backgroundColor: _MemberHomeColors.background,
+              foregroundColor: _MemberHomeColors.text,
+              title: const Text('成员主页'),
+            )
+          : null,
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _loadFailed
@@ -211,15 +201,15 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
                         nickname: nickname,
                         points: user?.points ?? 0,
                         petCount: _myPets.length,
-                        taskCount: _todayTasks.length,
+                        taskCount: _tasks.length,
                       ),
                       const SizedBox(height: 12),
                       Row(
                         children: [
                           Expanded(
                             child: _MetricCard(
-                              label: '今日任务',
-                              value: '${_todayTasks.length}',
+                              label: '家庭任务',
+                              value: '${_tasks.length}',
                               background: _MemberHomeColors.blue,
                               foreground: _MemberHomeColors.blueText,
                               icon: Icons.task_alt_rounded,
@@ -239,7 +229,7 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
                           Expanded(
                             child: _MetricCard(
                               label: '最近记录',
-                              value: '${_recentActivities.length}',
+                              value: recentCount?.toString() ?? '—',
                               background: _MemberHomeColors.pink,
                               foreground: _MemberHomeColors.pinkText,
                               icon: Icons.history_rounded,
@@ -249,22 +239,24 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
                       ),
                       const SizedBox(height: 12),
                       _SectionCard(
-                        title: '今日任务',
-                        child: _todayTasks.isEmpty
+                        title: '我的任务 · 近 4 小时',
+                        child: _tasks.isEmpty
                             ? const _EmptySection(
                                 icon: '🛋️',
-                                title: '今天没有安排任务',
+                                title: '暂时没有安排任务',
                                 message: '可以好好休息，也可以看看宠物现在过得怎么样。',
                               )
                             : SizedBox(
                                 height: 142,
                                 child: ListView.separated(
                                   scrollDirection: Axis.horizontal,
-                                  itemCount: _todayTasks.length,
+                                  itemCount: _tasks.length,
                                   separatorBuilder: (_, _) =>
                                       const SizedBox(width: 10),
-                                  itemBuilder: (context, index) =>
-                                      _TaskCard(task: _todayTasks[index]),
+                                  itemBuilder: (context, index) => _TaskCard(
+                                    task: _tasks[index],
+                                    memberId: user!.id,
+                                  ),
                                 ),
                               ),
                       ),
@@ -275,7 +267,7 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
                             ? const _EmptySection(
                                 icon: '🥚',
                                 title: '还没有宠物伙伴',
-                                message: '完成任务后会更容易孵化和养成属于你的宠物。',
+                                message: '没有宠物也可以完成任务，积分会记在你的名下。',
                               )
                             : SizedBox(
                                 height: 168,
@@ -298,38 +290,11 @@ class _MemberOverviewState extends ConsumerState<_MemberOverview> {
                               ),
                       ),
                       const SizedBox(height: 12),
-                      _SectionCard(
-                        title: '最近活动',
-                        child: _recentActivities.isEmpty
-                            ? const _EmptySection(
-                                icon: '📝',
-                                title: '还没有活动记录',
-                                message: '完成任务之后，这里会自动出现你的成长轨迹。',
-                              )
-                            : Column(
-                                children: _recentActivities
-                                    .map(
-                                      (activity) => Padding(
-                                        padding: const EdgeInsets.only(top: 10),
-                                        child: _ActivityTile(
-                                          title:
-                                              (activity['task_title'] ??
-                                                      '任务 #${activity['task_id']}')
-                                                  .toString(),
-                                          points:
-                                              activity['task_points'] as int? ??
-                                              0,
-                                          status: activity['status'] as String?,
-                                          timeLabel: _formatTimeAgo(
-                                            (activity['created_at'] ?? '')
-                                                .toString(),
-                                          ),
-                                        ),
-                                      ),
-                                    )
-                                    .toList(),
-                              ),
-                      ),
+                      if (scope != null)
+                        _SectionCard(
+                          title: '最近活动',
+                          child: MemberActivityList(scope: scope),
+                        ),
                     ],
                   ),
                 ),
@@ -411,7 +376,7 @@ class _MemberHero extends StatelessWidget {
                       foreground: _MemberHomeColors.greenDark,
                     ),
                     _Pill(
-                      label: '📋 $taskCount 个今日任务',
+                      label: '📋 $taskCount 个家庭任务',
                       background: _MemberHomeColors.blue,
                       foreground: _MemberHomeColors.blueText,
                     ),
@@ -521,29 +486,16 @@ class _MetricCard extends StatelessWidget {
 }
 
 class _TaskCard extends StatelessWidget {
-  const _TaskCard({required this.task});
+  const _TaskCard({required this.task, required this.memberId});
 
-  final Map<String, dynamic> task;
+  final FamilyTask task;
+  final int memberId;
 
   @override
   Widget build(BuildContext context) {
-    final title = (task['title'] ?? '未命名任务').toString();
-    final points = task['points'] as int? ?? 0;
-    final completed =
-        task['completed_today'] == true ||
-        task['status'] == 'completed' ||
-        task['is_completed'] == true;
-    final type = (task['task_type'] ?? 'daily').toString();
-    final badgeColor = switch (type) {
-      'limited' => _MemberHomeColors.gold,
-      'challenge' => _MemberHomeColors.pink,
-      _ => _MemberHomeColors.blue,
-    };
-    final badgeTextColor = switch (type) {
-      'limited' => _MemberHomeColors.goldText,
-      'challenge' => _MemberHomeColors.pinkText,
-      _ => _MemberHomeColors.blueText,
-    };
+    final points = task.points;
+    final count = task.recent[memberId]?.count ?? 0;
+    final completed = count > 0 || task.legacyFamilyCompletion;
 
     return Container(
       width: 180,
@@ -555,38 +507,18 @@ class _TaskCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                decoration: BoxDecoration(
-                  color: badgeColor,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  switch (type) {
-                    'limited' => '限时',
-                    'challenge' => '挑战',
-                    _ => '日常',
-                  },
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    color: badgeTextColor,
-                  ),
-                ),
-              ),
-              const Spacer(),
-              if (completed)
-                const Icon(
-                  Icons.check_circle_rounded,
-                  color: _MemberHomeColors.green,
-                ),
-            ],
+          _Pill(
+            label: task.legacyFamilyCompletion
+                ? '近 4 小时已记过'
+                : count > 0
+                ? '近 4 小时已记 $count 次'
+                : '近 4 小时未记',
+            background: _MemberHomeColors.blue,
+            foreground: _MemberHomeColors.blueText,
           ),
           const Spacer(),
           Text(
-            title,
+            task.title,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -599,13 +531,17 @@ class _TaskCard extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            '${points >= 0 ? '+' : ''}$points 积分',
+            points < 0
+                ? '任务分值 $points 分'
+                : points == 0
+                ? '不计分'
+                : '+$points 积分',
             style: TextStyle(
               fontSize: 12,
               fontWeight: FontWeight.w700,
-              color: points >= 0
+              color: points > 0
                   ? _MemberHomeColors.greenDark
-                  : _MemberHomeColors.pinkText,
+                  : _MemberHomeColors.text,
             ),
           ),
         ],
@@ -687,6 +623,63 @@ class _PetCard extends StatelessWidget {
   }
 }
 
+class MemberActivityList extends ConsumerWidget {
+  const MemberActivityList({super.key, required this.scope});
+
+  final (int, int) scope;
+
+  String _formatTimeAgo(String raw) {
+    final parsed = DateTime.tryParse(raw);
+    final date = (parsed?.isUtc == true ? parsed : DateTime.tryParse('${raw}Z'))
+        ?.toLocal();
+    if (date == null) return '';
+    final diff = DateTime.now().difference(date);
+    if (diff.inMinutes < 1) return '刚刚';
+    if (diff.inMinutes < 60) return '${diff.inMinutes} 分钟前';
+    if (diff.inHours < 24) return '${diff.inHours} 小时前';
+    if (diff.inDays < 7) return '${diff.inDays} 天前';
+    return '${date.month}/${date.day}';
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final provider = memberActivityProvider(scope);
+    return ref
+        .watch(provider)
+        .when(
+          loading: () => const LinearProgressIndicator(),
+          error: (_, _) => Row(
+            children: [
+              const Expanded(child: Text('暂时无法获取完成记录')),
+              TextButton(
+                onPressed: () => ref.invalidate(provider),
+                child: const Text('重试'),
+              ),
+            ],
+          ),
+          data: (activities) => activities.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Text('还没有完成记录，打卡后就会显示在这里。'),
+                )
+              : Column(
+                  children: [
+                    for (final activity in activities)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10),
+                        child: _ActivityTile(
+                          title: activity.title,
+                          points: activity.points,
+                          status: activity.status,
+                          timeLabel: _formatTimeAgo(activity.createdAt),
+                        ),
+                      ),
+                  ],
+                ),
+        );
+  }
+}
+
 class _ActivityTile extends StatelessWidget {
   const _ActivityTile({
     required this.title,
@@ -703,7 +696,8 @@ class _ActivityTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (label, icon) = switch (status) {
-      'approved' when points < 0 => ('$points', Icons.remove_rounded),
+      'approved' when points < 0 => ('任务分值 $points 分', Icons.history_rounded),
+      'approved' when points == 0 => ('不计分', Icons.check_rounded),
       'approved' => ('+$points', Icons.add_rounded),
       'pending' => ('待确认', Icons.schedule_rounded),
       'rejected' => ('未通过', Icons.close_rounded),
@@ -714,7 +708,10 @@ class _ActivityTile extends StatelessWidget {
         _MemberHomeColors.pinkText,
         _MemberHomeColors.pink,
       ),
-      'approved' => (_MemberHomeColors.greenDark, const Color(0xFFD7ECCB)),
+      'approved' when points > 0 => (
+        _MemberHomeColors.greenDark,
+        const Color(0xFFD7ECCB),
+      ),
       _ => (_MemberHomeColors.muted, _MemberHomeColors.card),
     };
 
@@ -760,12 +757,16 @@ class _ActivityTile extends StatelessWidget {
               ],
             ),
           ),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w900,
-              color: foreground,
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 120),
+            child: Text(
+              label,
+              textAlign: TextAlign.end,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w900,
+                color: foreground,
+              ),
             ),
           ),
         ],

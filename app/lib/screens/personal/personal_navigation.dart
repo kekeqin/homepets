@@ -21,22 +21,28 @@ class PersonalNavigation extends StatelessWidget {
     super.key,
     required this.active,
     required this.adopted,
+    this.hasFriends = false,
     required this.onChanged,
     required this.avatar,
   });
   final PersonalTab active;
-  final bool adopted;
+  final bool adopted, hasFriends;
   final ValueChanged<PersonalTab>? onChanged;
   final Piglet avatar;
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final tabs = adopted
-        ? PersonalTab.values
+        ? [
+            for (final item in PersonalTab.values)
+              if (item != PersonalTab.friends || hasFriends) item,
+          ]
         : const [PersonalTab.today, PersonalTab.me];
     final motion = !MediaQuery.disableAnimationsOf(context);
+    final landscape = MediaQuery.sizeOf(context).height <= 440;
     return Material(
-      color: const Color(0xfffcfffd),
+      color: tones.softNight ? tones.surface : const Color(0xfffcfffd),
       child: DecoratedBox(
         decoration: const BoxDecoration(
           border: Border(top: BorderSide(color: Color(0x120b5748))),
@@ -57,21 +63,27 @@ class PersonalNavigation extends StatelessWidget {
                       onTap: onChanged == null ? null : () => onChanged!(tab),
                       excludeSemantics: true,
                       child: InkWell(
+                        enableFeedback: false,
                         key: ValueKey('tab-${tab.name}'),
                         onTap: onChanged == null ? null : () => onChanged!(tab),
                         borderRadius: BorderRadius.circular(16),
                         child: AnimatedContainer(
                           duration: Duration(milliseconds: motion ? 185 : 0),
-                          constraints: const BoxConstraints(minHeight: 56),
+                          constraints: BoxConstraints(
+                            minHeight: landscape ? 48 : 56,
+                          ),
                           padding: const EdgeInsets.symmetric(vertical: 3),
                           margin: const EdgeInsets.symmetric(horizontal: 1),
                           decoration: BoxDecoration(
                             color: tab == active
-                                ? PersonalPalette.sage
+                                ? tones.sage
                                 : Colors.transparent,
                             borderRadius: BorderRadius.circular(18),
                           ),
-                          child: Column(
+                          child: Flex(
+                            direction: landscape
+                                ? Axis.horizontal
+                                : Axis.vertical,
                             mainAxisSize: MainAxisSize.min,
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
@@ -88,23 +100,25 @@ class PersonalNavigation extends StatelessWidget {
                                         painter: _TabArt(tab),
                                       ),
                               ),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 1,
-                                ),
-                                child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  child: Text(
-                                    tab.label,
-                                    maxLines: 1,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      color: tab == active
-                                          ? PersonalPalette.pine
-                                          : PersonalPalette.muted,
-                                      fontWeight: tab == active
-                                          ? FontWeight.w800
-                                          : FontWeight.w600,
+                              Flexible(
+                                child: Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: landscape ? 5 : 1,
+                                  ),
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text(
+                                      tab.label,
+                                      maxLines: 1,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        color: tab == active
+                                            ? tones.pine
+                                            : tones.muted,
+                                        fontWeight: tab == active
+                                            ? FontWeight.w800
+                                            : FontWeight.w600,
+                                      ),
                                     ),
                                   ),
                                 ),

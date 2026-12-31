@@ -199,7 +199,7 @@ class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
         Text(
           _idHelp,
           style: theme.textTheme.bodyMedium?.copyWith(
-            color: PersonalPalette.muted,
+            color: PersonalSurfaces.of(context).muted,
           ),
         ),
         const SizedBox(height: 10),
@@ -209,6 +209,7 @@ class _DeleteAccountDialogPanelState extends State<_DeleteAccountDialogPanel> {
           inputFormatters: _idFormatters,
           textInputAction: TextInputAction.done,
           decoration: personalFieldDecoration(
+            context,
             hintText: '请输入专属 ID',
           ).copyWith(errorText: _errorText, errorMaxLines: 3, counterText: ''),
           onFieldSubmitted: (_) => _handleConfirm(),

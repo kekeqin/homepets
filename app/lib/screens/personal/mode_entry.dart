@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../providers/auth_provider.dart';
 import '../../services/personal_service.dart';
+import 'companion_day.dart';
 import 'personal_theme.dart';
+import 'practice_library.dart';
 
 /// Only a tap on the family button can create this in-memory route argument.
 class FamilyVisit {
@@ -68,17 +72,22 @@ Future<void> openFamilySpace(
     ).showSnackBar(const SnackBar(content: Text('暂时无法读取家庭信息，请稍后重试。')));
     return;
   }
-  await context.push<void>(
+  // A deep link can replace this route without popping it. Do not keep the
+  // personal page locked for the duration of the family visit.
+  final visit = context.push<void>(
     '/home',
     extra: FamilyVisit._(user!.id, family, panel),
   );
-  // Consume a notification once. A later tap opens the regular family page.
-  if (panel != null && context.mounted && current()) {
-    final uri = GoRouter.of(context).routerDelegate.currentConfiguration.uri;
-    if (uri.path == '/personal' && uri.queryParameters['family'] == panel) {
-      context.go('/personal?tab=me');
-    }
-  }
+  if (panel == null) return;
+  unawaited(
+    visit.then((_) {
+      if (!context.mounted || !current()) return;
+      final uri = GoRouter.of(context).routerDelegate.currentConfiguration.uri;
+      if (uri.path == '/personal' && uri.queryParameters['family'] == panel) {
+        context.go('/personal?tab=me');
+      }
+    }),
+  );
 }
 
 class PersonalModeButton extends StatelessWidget {
@@ -89,19 +98,32 @@ class PersonalModeButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     const icon = Icon(Icons.arrow_back_rounded, size: 20);
-    return Tooltip(
-      message: '返回我的',
-      child: OutlinedButton.icon(
-        onPressed: () => context.pop(),
-        style: OutlinedButton.styleFrom(
-          minimumSize: const Size(48, 48),
-          padding: compact ? EdgeInsets.zero : null,
-          backgroundColor: PersonalPalette.surface,
-          foregroundColor: PersonalPalette.pine,
-          side: const BorderSide(color: PersonalPalette.line),
+    void goBack() => context.pop();
+    return Semantics(
+      container: true,
+      button: true,
+      excludeSemantics: true,
+      label: '返回我的',
+      onTap: goBack,
+      child: Tooltip(
+        message: '返回我的',
+        child: OutlinedButton.icon(
+          onPressed: goBack,
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            padding: compact ? EdgeInsets.zero : null,
+            backgroundColor: const Color(0xfffff7e6),
+            foregroundColor: const Color(0xff623e28),
+            textStyle: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              fontFamily: 'sans-serif',
+            ),
+            side: const BorderSide(color: Color(0xffa77445), width: 1.5),
+          ),
+          icon: compact ? null : icon,
+          label: compact ? icon : const Text('我的'),
         ),
-        icon: compact ? null : icon,
-        label: compact ? icon : const Text('我的'),
       ),
     );
   }
@@ -120,6 +142,7 @@ class _ModeEntryState extends ConsumerState<ModeEntry> {
   bool retrying = false;
   bool retryFailed = false;
   Future<void> retry() async {
+    if (retrying || !ref.read(authProvider).isAuthenticated) return;
     setState(() => retrying = true);
     await ref.read(authProvider.notifier).refreshUser();
     if (!mounted) return;
@@ -127,6 +150,21 @@ class _ModeEntryState extends ConsumerState<ModeEntry> {
       retrying = false;
       retryFailed = ref.read(authProvider).user == null;
     });
+  }
+
+  void practice() {
+    final auth = ref.read(authProvider);
+    if (!auth.isAuthenticated || auth.user != null || retrying) return;
+    // No account, companion ID or cached data. PracticeSession cannot save.
+    final day = CompanionDay.practicePreview();
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (context) => Theme(
+          data: personalTheme(Theme.of(context)),
+          child: PracticeLibrary(day: day, onRefresh: () async {}),
+        ),
+      ),
+    );
   }
 
   @override
@@ -166,11 +204,34 @@ class _ModeEntryState extends ConsumerState<ModeEntry> {
                     textAlign: TextAlign.center,
                   ),
                 ),
-                if (user == null)
+                if (user == null && auth.isAuthenticated) ...[
+                  const SizedBox(height: 16),
+                  if (showFailure) ...[
+                    FilledButton.icon(
+                      icon: const Icon(Icons.refresh),
+                      onPressed: retry,
+                      label: const Text('重试'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: practice,
+                      child: const Text('先做个练习'),
+                    ),
+                    const Text(
+                      '离线练习不会保存或同步。',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: PersonalPalette.muted),
+                    ),
+                  ] else
+                    TextButton(
+                      onPressed: retrying ? null : retry,
+                      child: const Text('重新获取账号'),
+                    ),
                   TextButton(
-                    onPressed: retrying ? null : retry,
-                    child: const Text('重新获取账号'),
+                    onPressed: ref.read(authProvider.notifier).logout,
+                    child: const Text('切换账号'),
                   ),
+                ],
               ],
             ),
           ),

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:shared_preferences/shared_preferences.dart';
 
 enum HomeGuideStep {
@@ -41,25 +42,24 @@ class HomeGuideProgress {
 
 class HomeGuideSnapshot {
   const HomeGuideSnapshot({
+    this.canManageMembers = true,
     required this.hasFamilyMembers,
     required this.hasActiveTasks,
     required this.hasCurrentUserPet,
     required this.hasMembersMissingPets,
   });
 
+  final bool canManageMembers;
   final bool hasFamilyMembers;
   final bool hasActiveTasks;
   final bool hasCurrentUserPet;
   final bool hasMembersMissingPets;
 
-  bool get hasFamilySetupGap =>
-      !hasFamilyMembers || !hasCurrentUserPet || hasMembersMissingPets;
-
   bool get hasFinishedFirstDaySetup =>
       hasFamilyMembers &&
       hasActiveTasks &&
       hasCurrentUserPet &&
-      !hasMembersMissingPets;
+      (!canManageMembers || !hasMembersMissingPets);
 }
 
 class HomeGuideController {
@@ -73,6 +73,7 @@ class HomeGuideController {
   final SharedPreferences _preferences;
   final String _scopeId;
   final int guideVersion;
+  final _unsaved = <String, Object>{};
 
   String get _safeScopeId {
     final safe = _scopeId
@@ -92,9 +93,30 @@ class HomeGuideController {
   String get _completionPaywallShownKey =>
       '${_prefix}_completion_paywall_shown';
 
+  bool _flag(String key) =>
+      _unsaved[key] as bool? ?? _preferences.getBool(key) ?? false;
+
+  // A guide write must never interrupt an action such as a settled check-in.
+  // Keep failed writes local to this account's controller for later refreshes.
+  Future<void> _save(String key, Object value) async {
+    _unsaved[key] = value;
+    try {
+      final saved = value is bool
+          ? await _preferences.setBool(key, value)
+          : await _preferences.setString(key, value as String);
+      if (!saved) {
+        debugPrint('家庭引导进度保存失败');
+      } else if (_unsaved[key] == value) {
+        _unsaved.remove(key);
+      }
+    } catch (error) {
+      debugPrint('家庭引导进度保存失败：${error.runtimeType}');
+    }
+  }
+
   HomeGuideProgress readProgress(HomeGuideSnapshot snapshot) {
-    final completed = _preferences.getBool(_completedKey) ?? false;
-    final skipped = _preferences.getBool(_skippedKey) ?? false;
+    final completed = _flag(_completedKey);
+    final skipped = _flag(_skippedKey);
     if (completed || skipped) {
       return HomeGuideProgress(
         currentStep: HomeGuideStep.done,
@@ -103,7 +125,9 @@ class HomeGuideController {
       );
     }
 
-    final storedStepValue = _preferences.getString(_currentStepKey);
+    final storedStepValue =
+        _unsaved[_currentStepKey] as String? ??
+        _preferences.getString(_currentStepKey);
     if (storedStepValue == null && snapshot.hasFinishedFirstDaySetup) {
       return const HomeGuideProgress(
         currentStep: HomeGuideStep.done,
@@ -122,8 +146,7 @@ class HomeGuideController {
     HomeGuideStep completedStep,
     HomeGuideSnapshot snapshot,
   ) async {
-    final nextStep = _firstAvailableStepAfterCompletion(
-      completedStep,
+    final nextStep = _firstAvailableStep(
       _nextStepAfter(completedStep),
       snapshot,
     );
@@ -135,40 +158,14 @@ class HomeGuideController {
       );
     }
 
-    await _preferences.setString(_currentStepKey, nextStep.storageValue);
+    await _save(_currentStepKey, nextStep.storageValue);
     return HomeGuideProgress(currentStep: nextStep);
   }
 
-  HomeGuideStep _firstAvailableStepAfterCompletion(
-    HomeGuideStep completedStep,
-    HomeGuideStep preferred,
-    HomeGuideSnapshot snapshot,
-  ) {
-    if (completedStep == HomeGuideStep.familyFrame) {
-      if (snapshot.hasFamilySetupGap) {
-        return HomeGuideStep.familyFrame;
-      }
-      return _firstAvailableStep(preferred, snapshot);
-    }
-
-    if (snapshot.hasFamilySetupGap) {
-      return HomeGuideStep.familyFrame;
-    }
-
-    var step = preferred;
-    while (step != HomeGuideStep.done && _shouldSkipStep(step, snapshot)) {
-      step = _nextStepAfter(step);
-    }
-    return step;
-  }
-
   Future<HomeGuideProgress> skip() async {
-    await _preferences.setBool(_skippedKey, true);
-    await _preferences.setBool(_completionPaywallPendingKey, false);
-    await _preferences.setString(
-      _currentStepKey,
-      HomeGuideStep.done.storageValue,
-    );
+    await _save(_skippedKey, true);
+    await _save(_completionPaywallPendingKey, false);
+    await _save(_currentStepKey, HomeGuideStep.done.storageValue);
     return const HomeGuideProgress(
       currentStep: HomeGuideStep.done,
       skipped: true,
@@ -176,26 +173,23 @@ class HomeGuideController {
   }
 
   Future<void> markCompleted() async {
-    await _preferences.setBool(_completedKey, true);
-    await _preferences.setBool(_completionPaywallPendingKey, true);
-    await _preferences.setString(
-      _currentStepKey,
-      HomeGuideStep.done.storageValue,
-    );
+    await _save(_completedKey, true);
+    await _save(_completionPaywallPendingKey, true);
+    await _save(_currentStepKey, HomeGuideStep.done.storageValue);
   }
 
   bool shouldShowCompletionPaywall() {
-    final pending = _preferences.getBool(_completionPaywallPendingKey) ?? false;
-    final shown = _preferences.getBool(_completionPaywallShownKey) ?? false;
-    return pending && !shown;
+    return _flag(_completionPaywallPendingKey) &&
+        !_flag(_completionPaywallShownKey);
   }
 
   Future<void> markCompletionPaywallShown() async {
-    await _preferences.setBool(_completionPaywallShownKey, true);
-    await _preferences.setBool(_completionPaywallPendingKey, false);
+    await _save(_completionPaywallShownKey, true);
+    await _save(_completionPaywallPendingKey, false);
   }
 
   Future<void> reset() async {
+    _unsaved.clear();
     await _preferences.remove(_completedKey);
     await _preferences.remove(_skippedKey);
     await _preferences.remove(_currentStepKey);
@@ -207,11 +201,9 @@ class HomeGuideController {
     HomeGuideStep preferred,
     HomeGuideSnapshot snapshot,
   ) {
-    if (snapshot.hasFamilySetupGap) {
-      return HomeGuideStep.familyFrame;
-    }
-
-    if (!snapshot.hasActiveTasks && preferred == HomeGuideStep.taskSticker) {
+    // A saved family step may predate a role change. Viewing tasks is always
+    // available, even when another member still needs to adopt a pet.
+    if (!snapshot.canManageMembers && preferred != HomeGuideStep.done) {
       return HomeGuideStep.taskSticker;
     }
 
@@ -226,7 +218,7 @@ class HomeGuideController {
     return switch (step) {
       HomeGuideStep.taskSticker => snapshot.hasActiveTasks,
       HomeGuideStep.familyFrame => false,
-      HomeGuideStep.petArea => false,
+      HomeGuideStep.petArea => !snapshot.hasCurrentUserPet,
       HomeGuideStep.done => true,
     };
   }

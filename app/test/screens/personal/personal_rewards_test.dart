@@ -160,6 +160,7 @@ void main() {
     _Seasons api, {
     double scale = 1,
     ValueChanged<String>? action,
+    List<Json>? goals,
     Future<void> Function()? onRefresh,
   }) async {
     tester.view.physicalSize = const Size(320, 568);
@@ -184,6 +185,7 @@ void main() {
                     'day': api.date,
                     'coat': 'cream',
                     'egg': {'count': 3, 'target': 7, 'goal_id': 1},
+                    'goals': ?goals,
                   }),
                   onAction: action ?? (_) {},
                   onRefresh: onRefresh ?? () async {},
@@ -202,6 +204,58 @@ void main() {
     await tester.tap(target);
     await tester.pumpAndSettle();
   }
+
+  for (final (state, change) in <(String, Json?)>[
+    ('已归档', null),
+    ('已结束', {'finished': true}),
+    ('暂停', {'paused': true}),
+    ('改成一次', {'weekdays': ''}),
+    ('已在新日期归档', {'can_bind_egg': false}),
+  ]) {
+    testWidgets('孵化目标$state后从奖励直接换一件，显示保留的进度', (tester) async {
+      final actions = <String>[];
+      await render(
+        tester,
+        _Seasons('2027-01-09'),
+        scale: 2,
+        action: actions.add,
+        goals: [
+          if (change != null)
+            {'id': 1, 'title': '喝几口水', 'weekdays': '26', ...change},
+          {'id': 2, 'title': '浇花', 'weekdays': '1234567'},
+        ],
+      );
+      expect(find.textContaining('已保留 3 / 7'), findsOneWidget);
+      await tap(tester, find.text('换一件小事'));
+      expect(actions, ['egg']);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('没有可换绑的小事，直接到全部目标添加或恢复', (tester) async {
+    final actions = <String>[];
+    await render(
+      tester,
+      _Seasons('2027-01-09'),
+      goals: [],
+      action: actions.add,
+    );
+    expect(find.textContaining('已保留 3 / 7'), findsOneWidget);
+    await tap(tester, find.text('添加或恢复重复小事'));
+    expect(actions, ['goals']);
+  });
+
+  testWidgets('绑定的小事今天没排到但仍有效，无需换绑', (tester) async {
+    await render(
+      tester,
+      _Seasons('2027-01-09'),
+      goals: [
+        {'id': 1, 'title': '喝几口水', 'weekdays': '2', 'visible': false},
+      ],
+    );
+    expect(find.text('孵化进度 3 / 7'), findsOneWidget);
+    expect(find.text('换一件小事'), findsNothing);
+  });
 
   testWidgets('领取请求尚未返回就离开奖励页，结算后仍通知父页同步钱包', (tester) async {
     final api = _Seasons('2027-01-09')..waiting = Completer<void>();
@@ -253,10 +307,14 @@ void main() {
     await tap(tester, find.text('每月活动'));
     expect(api.enabled, isFalse);
     expect(find.text('雪夜明信片'), findsNothing);
+    expect(find.textContaining('关闭期间不累计'), findsOneWidget);
+    expect(find.textContaining('下月 14 日'), findsOneWidget);
+    expect(find.textContaining('已领的礼物保留'), findsOneWidget);
     expect(find.textContaining('上月还有'), findsNothing);
     await tap(tester, find.text('每月活动'));
     expect(api.enabled, isTrue);
     expect(find.text('雪夜明信片'), findsOneWidget);
+    expect(find.text('本月已攒满 14 天能量'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

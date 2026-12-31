@@ -9,14 +9,23 @@ import 'package:flame_riverpod/flame_riverpod.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart'
     show ByteData, CachingAssetBundle, rootBundle;
-import 'package:flutter/widgets.dart' show GlobalKey, SizedBox;
+import 'package:flutter/widgets.dart'
+    show Directionality, GlobalKey, SizedBox, Stack;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pickstarpet/providers/auth_provider.dart';
 import 'package:pickstarpet/screens/home/game/home_scene_game.dart';
 import 'package:pickstarpet/screens/home/game/home_scene_layout.dart';
 import 'package:pickstarpet/screens/home/game/pet_image_cache.dart';
 import 'package:pickstarpet/screens/home/guide/home_guide_controller.dart';
+import 'package:pickstarpet/screens/home/home_scene_semantics.dart';
 import 'package:pickstarpet/screens/home/task_panel_sprite_catalog.dart';
+import 'package:pickstarpet/services/auth_service.dart';
+
+class _NoSession extends Fake implements AuthService {
+  @override
+  Future<String?> getSavedToken() async => null;
+}
 
 class _CountingBundle extends CachingAssetBundle {
   int reads = 0;
@@ -82,25 +91,40 @@ Future<void> _mount(
   WidgetTester tester,
   HomeSceneGame game, {
   int attempts = 24,
+  bool showSemantics = false,
 }) async {
   await tester.runAsync(() async {
     await HomeSceneLayout.load();
     await HomePetPositions.load();
   });
-  await tester.pumpWidget(
-    ProviderScope(
-      child: RiverpodAwareGameWidget<HomeSceneGame>(
-        key: GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>(),
-        game: game,
-      ),
-    ),
+  final scene = RiverpodAwareGameWidget<HomeSceneGame>(
+    key: GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>(),
+    game: game,
   );
+  final overrides = [authServiceProvider.overrideWithValue(_NoSession())];
+  await tester.pumpWidget(ProviderScope(overrides: overrides, child: scene));
   for (var i = 0; i < attempts && game.taskPanelOriginRect() == null; i++) {
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
     await tester.pump(const Duration(milliseconds: 100));
   }
   expect(game.taskPanelOriginRect(), isNotNull);
   await tester.pump(const Duration(seconds: 2));
+  if (showSemantics) {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: overrides,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: [
+              scene,
+              HomeSceneSemantics(game: game),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _SceneCanvas extends TestRecordingCanvas {
@@ -246,6 +270,37 @@ void main() {
         throwsFormatException,
       );
     }
+  });
+
+  testWidgets('引导期间立即离开，晚到的房间背景不会重新挂载已销毁的页面', (tester) async {
+    await tester.runAsync(() async {
+      await HomeSceneLayout.load();
+      await HomePetPositions.load();
+    });
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(600, 800);
+    addTearDown(tester.view.reset);
+    final images = _SceneImages()..pausePortrait = Completer<void>();
+    final game = images.game();
+    await tester.pumpWidget(
+      ProviderScope(
+        child: RiverpodAwareGameWidget<HomeSceneGame>(
+          key: GlobalKey<RiverpodAwareGameWidgetState<HomeSceneGame>>(),
+          game: game,
+        ),
+      ),
+    );
+    for (var i = 0; i < 24 && images.sceneLoads == 0; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(images.sceneLoads, 1);
+    game.startExitAnimation();
+    await tester.pumpWidget(const SizedBox());
+    images.pausePortrait!.complete();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(game.taskPanelOriginRect(), isNull);
   });
 
   testWidgets('场景启动前打开任务面板也只调用一次外部入口', (tester) async {
@@ -600,6 +655,60 @@ void main() {
     expect(game.isHomeGuidePetPulseTarget(9), isTrue);
     game.setHomeGuideStep(HomeGuideStep.done);
     expect(game.isHomeGuidePetPulseTarget(9), isFalse);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('房间里的可点物件各有独立读屏动作，普通点击仍由画布处理', (tester) async {
+    final tapped = <String>[];
+    final images = _SceneImages();
+    final game =
+        HomeSceneGame(
+            device: HomeSceneDevice.mobile,
+            petImages: images,
+            onTaskTap: () => tapped.add('任务'),
+            onOpenFamily: () => tapped.add('相框'),
+            onOpenShop: () => tapped.add('商店'),
+            onOpenPaywall: () => tapped.add('会员'),
+            onOpenSettings: () => tapped.add('设置'),
+            onOpenPetDetail: (id, _) => tapped.add('宠物$id'),
+          )
+          ..images = images
+          ..replacePetEntries(const [
+            HomeScenePetSeed(petId: 5, petType: 'cat'),
+          ]);
+    await _mount(tester, game, showSemantics: true);
+    for (final label in [
+      '打开任务面板',
+      '打开家庭相框',
+      '打开星愿屋',
+      '查看会员',
+      '打开设置',
+      '查看宠物，5',
+    ]) {
+      tester.semantics.tap(find.semantics.byLabel(label));
+    }
+    expect(tapped, ['任务', '相框', '商店', '会员', '设置', '宠物5']);
+    expect(
+      tester.getRect(find.bySemanticsLabel('打开家庭相框')),
+      game.familyPhotoRect(),
+    );
+    await tester.tapAt(game.taskPanelOriginRect()!.center);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tapped.last, '任务');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('零分和扣分任务不会在宠物上画出奖励', (tester) async {
+    final game = _SceneImages().game()
+      ..replacePetEntries(const [HomeScenePetSeed(petId: 1, petType: 'dog')]);
+    await _mount(tester, game);
+    for (final points in [5, 0, -5]) {
+      game.playPetCompletionReaction(message: '已记录', points: points);
+      await tester.pump(const Duration(seconds: 1));
+      final canvas = _SceneCanvas();
+      game.render(canvas);
+      expect(canvas.paragraphs, hasLength(points > 0 ? 2 : 0));
+    }
     await tester.pumpWidget(const SizedBox());
   });
 

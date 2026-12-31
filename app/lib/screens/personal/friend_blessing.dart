@@ -46,6 +46,7 @@ class _FriendBlessingState extends State<FriendBlessing> {
 
   @override
   Widget build(BuildContext context) {
+    final tones = PersonalSurfaces.of(context);
     final night = kind == Greeting.night;
     final ink = night ? Colors.white : PersonalPalette.ink;
     final colors = switch (kind) {
@@ -61,10 +62,7 @@ class _FriendBlessingState extends State<FriendBlessing> {
           style: TextStyle(fontSize: 23, fontWeight: FontWeight.w800),
         ),
         const SizedBox(height: 6),
-        const Text(
-          '挑一句心意，翻给身边的人看。卡片只在本机展示。',
-          style: TextStyle(color: PersonalPalette.muted),
-        ),
+        Text('挑一句心意，翻给身边的人看。卡片只在本机展示。', style: TextStyle(color: tones.muted)),
         const SizedBox(height: 14),
         Wrap(
           spacing: 8,
@@ -77,10 +75,10 @@ class _FriendBlessingState extends State<FriendBlessing> {
                 avatar: Icon(
                   choice.icon,
                   size: 18,
-                  color: kind == choice ? Colors.white : PersonalPalette.pine,
+                  color: kind == choice ? Colors.white : tones.pine,
                 ),
-                selectedColor: PersonalPalette.pine,
-                backgroundColor: Colors.white,
+                selectedColor: tones.pine,
+                backgroundColor: tones.surface,
                 label: Text(
                   choice.label,
                   style: TextStyle(
