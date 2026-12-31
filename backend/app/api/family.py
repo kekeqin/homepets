@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlmodel import Session, col, select
 
 from app.core.dependencies import (
@@ -18,8 +18,8 @@ from app.schemas.family import (
     MemberPetSelection,
     MemberResponse,
 )
-from app.services.account_deletion import erase_pets
-from app.services.family_capacity import has_family_capacity
+from app.services.account_deletion import remove_family_member
+from app.services.family_capacity import reserve_creation
 from app.services.pet_service import (
     VALID_SELECTABLE_PET_TYPES,
     build_pet_response,
@@ -65,6 +65,7 @@ def _build_member_response(member: User, pet: Pet | None) -> MemberResponse:
         id=member.id or 0,
         nickname=member.nickname,
         role=member.role,
+        family_profile=member.family_profile,
         avatar_url=member.avatar_url,
         points=member.points,
         pet_id=pet.id if pet else None,
@@ -146,14 +147,31 @@ def get_family(
 def add_member(
     family_id: DatabaseId,
     body: MemberCreate,
+    response: Response,
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin_with_active_access),
 ) -> MemberResponse:
     _family_for(db, family_id, admin, manage=True)
 
     pet_selection = _pet_selection(body)
-    if not has_family_capacity(db, family_id, "members"):
-        raise HTTPException(status_code=409, detail="当前家庭最多支持 8 位成员")
+    draft = reserve_creation(
+        db, family_id, "members", body.submission_id, (body.nickname, pet_selection)
+    )
+    if draft is not None and draft.created_id is not None:
+        saved = db.get(User, draft.created_id)
+        if (
+            saved is None
+            or saved.family_id != family_id
+            or not saved.family_profile
+            or saved.nickname != body.nickname
+        ):
+            raise HTTPException(409, "这次添加的成员已变更，请刷新家庭成员")
+        saved_pet = _get_member_pet(db, saved)
+        if (None if saved_pet is None else (saved_pet.pet_type, saved_pet.name)) != pet_selection:
+            raise HTTPException(409, "这次添加的宠物已变更，请刷新家庭成员")
+        response.status_code = status.HTTP_200_OK
+        return _build_member_response(saved, saved_pet)
+
     member = User(
         nickname=body.nickname,
         role="child",
@@ -162,6 +180,9 @@ def add_member(
     )
     db.add(member)
     db.flush()
+    if draft is not None:
+        draft.created_id = member.account_id
+        db.add(draft)
 
     pet = create_member_pet(family_id, member.account_id, *pet_selection) if pet_selection else None
     return _save_member(db, member, pet)
@@ -213,10 +234,7 @@ def delete_member(
     if member.id == admin.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能删除自己")
 
-    erase_pets(db, (col(Pet.owner_id) == member_id) & (col(Pet.family_id) == family_id))
-    member.family_id = None
-    member.points = 0
-    db.add(member)
+    remove_family_member(db, member, family_id)
     db.commit()
 
 

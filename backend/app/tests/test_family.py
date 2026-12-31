@@ -62,6 +62,7 @@ def test_get_family_success(client: TestClient, db: Session) -> None:
     response = client.get(f"/api/families/{family_id}", headers=_auth_header(token))
     assert response.status_code == 200
     assert "Admin" in [member["nickname"] for member in response.json()["members"]]
+    assert response.json()["supports_creation_replay"] is True
 
 
 def test_family_includes_only_current_pets_in_one_member_query(
@@ -387,3 +388,117 @@ def test_parallel_additions_share_final_slot(
     delete_url = url if resource == "members" else "/api/tasks"
     client.delete(f"{delete_url}/{removable['id']}", headers=headers).raise_for_status()
     assert client.post(url, headers=headers, json=body).status_code == 201
+
+
+@pytest.mark.parametrize(("resource", "cap"), [("members", 8), ("tasks", 12)])
+def test_retry_creation_uses_one_slot_even_at_capacity(
+    client: TestClient, concurrent_family_engine: Engine, resource: str, cap: int
+) -> None:
+    with Session(concurrent_family_engine) as db:
+        _create_admin(db)
+    token = _login(client)
+    family = _get_me(client, token)["family_id"]
+    headers = _auth_header(token)
+    url = f"/api/families/{family}/{resource}"
+    body: dict[str, str | int] = (
+        {"nickname": "小羽", "pet_type": "cat", "pet_name": "尾巴"}
+        if resource == "members"
+        else {"title": "叠衣服", "points": 8}
+    )
+    used = len(client.get(url, headers=headers).json())
+    for _ in range(cap - 1 - used):
+        client.post(url, headers=headers, json=body).raise_for_status()
+    draft = {**body, "submission_id": "draft-32"}
+    barrier = Barrier(3)
+
+    def retry(_: int) -> tuple[int, dict[str, Any]]:
+        barrier.wait(timeout=5)
+        result = client.post(url, headers=headers, json=draft)
+        return result.status_code, result.json()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(retry, range(3)))
+    assert sorted(code for code, _ in results) == [200, 200, 201]
+    saved = results[0][1]
+    assert all(row == saved for _, row in results)
+    assert "submission_id" not in saved
+    assert len(client.get(url, headers=headers).json()) == cap
+    if resource == "members":
+        pets = _list_pets(client, token, family)
+        assert len(pets) == cap - used
+        assert sum(pet["id"] == saved["pet_id"] for pet in pets) == 1
+
+    new_draft = {**draft, "submission_id": "another"}
+    assert client.post(url, headers=headers, json=new_draft).status_code == 409
+    delete_url = url if resource == "members" else "/api/tasks"
+    client.delete(f"{delete_url}/{saved['id']}", headers=headers).raise_for_status()
+    # A delayed retry cannot recreate a deleted profile, pet or task.
+    assert client.post(url, headers=headers, json=draft).status_code == 409
+    assert client.post(url, headers=headers, json=new_draft).status_code == 201
+    assert client.post(url, headers=headers, json=draft).status_code == 409
+
+
+@pytest.mark.parametrize("resource", ["tasks", "members"])
+def test_creation_retries_are_scoped_to_the_family_and_original_draft(
+    client: TestClient, db: Session, resource: str
+) -> None:
+    body: dict[str, str | int] = (
+        {"nickname": "小羽", "pet_type": "rabbit", "pet_name": "毛毛"}
+        if resource == "members"
+        else {"title": "浇花", "points": 5}
+    )
+    changes: list[dict[str, str | int]] = (
+        [{"nickname": "小宇"}, {"pet_name": "小白"}, {"pet_type": "cat"}]
+        if resource == "members"
+        else [{"title": "洗碗"}, {"points": 7}]
+    )
+    draft = {**body, "submission_id": "same-draft"}
+    for phone in ("13800000001", "13800000002"):
+        _create_admin(db, phone)
+        token = _login(client, phone)
+        family = _get_me(client, token)["family_id"]
+        headers = _auth_header(token)
+        url = f"/api/families/{family}/{resource}"
+        for invalid in (" ", "a" * 65, "bad\x00id"):
+            bad = {**draft, "submission_id": invalid}
+            assert client.post(url, headers=headers, json=bad).status_code == 422
+        first = client.post(url, headers=headers, json=draft)
+        assert first.status_code == 201
+        replay = client.post(url, headers=headers, json=draft)
+        assert replay.status_code == 200
+        assert replay.json() == first.json()
+        for change in changes:
+            response = client.post(url, headers=headers, json={**draft, **change})
+            assert response.status_code == 409
+        separate = {**draft, "submission_id": "different-draft"}
+        second = client.post(url, headers=headers, json=separate)
+        assert second.status_code == 201
+        assert second.json()["id"] != first.json()["id"]
+        if resource == "members":
+            assert len(_list_pets(client, token, family)) == 2
+        else:
+            assert len(client.get(url, headers=headers).json()) == 2
+            client.put(
+                f"/api/tasks/{first.json()['id']}", headers=headers, json={"points": 20}
+            ).raise_for_status()
+            assert client.post(url, headers=headers, json=draft).status_code == 409
+            changed = {**draft, "points": 20}
+            assert client.post(url, headers=headers, json=changed).status_code == 409
+
+
+def test_retry_cannot_attach_a_later_pet_to_the_original_draft(
+    client: TestClient, db: Session
+) -> None:
+    _create_admin(db)
+    token = _login(client)
+    headers = _auth_header(token)
+    family = _get_me(client, token)["family_id"]
+    url = f"/api/families/{family}/members"
+    original = {"nickname": "小明", "submission_id": "member-before-pet"}
+    saved = client.post(url, headers=headers, json=original)
+    assert saved.status_code == 201
+    pet = {"name": "雪球", "pet_type": "cat"}
+    client.put(f"{url}/{saved.json()['id']}/pet", headers=headers, json=pet).raise_for_status()
+    assert client.post(url, headers=headers, json={**original, **pet}).status_code == 409
+    assert client.post(url, headers=headers, json=original).status_code == 409
+    assert len(_list_pets(client, token, family)) == 1

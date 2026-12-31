@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlmodel import Session, col, select
 
 from app.core.database import commit_snapshot, lock_row
@@ -15,6 +15,8 @@ from app.models.task import Task, TaskCompletion
 from app.models.user import User
 from app.schemas.common import DatabaseId
 from app.schemas.task import (
+    CompletionLookup,
+    CompletionLookupResult,
     CompletionResponse,
     CompletionSubmit,
     TaskCreate,
@@ -22,13 +24,15 @@ from app.schemas.task import (
     TaskResponse,
     TaskUpdate,
 )
-from app.services.family_capacity import has_family_capacity
+from app.services.family_capacity import reserve_creation
 from app.services.pet_service import calculate_level
 from app.services.task_service import (
     active_tasks,
     completion_payload,
+    find_submission,
     preserve_task_history,
     recent_completions,
+    recent_task_counts,
 )
 from app.services.user_lock import lock_user
 
@@ -48,6 +52,7 @@ def _require_family_access(family_id: int, current_user: User) -> None:
 def create_family_task(
     family_id: DatabaseId,
     body: TaskCreate,
+    response: Response,
     db: Session = Depends(get_db),
     admin: User = Depends(get_current_admin_with_active_access),
 ) -> Task:
@@ -56,13 +61,30 @@ def create_family_task(
     if admin.family_id != family_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权操作此家庭")
 
-    if not has_family_capacity(db, family_id, "tasks"):
-        raise HTTPException(status_code=409, detail="最多可添加 12 个有效任务")
+    draft = reserve_creation(db, family_id, "tasks", body.submission_id, (body.title, body.points))
+    if draft is not None and draft.created_id is not None:
+        saved = db.get(Task, draft.created_id)
+        if (
+            saved is None
+            or saved.family_id != family_id
+            or not saved.is_active
+            or saved.title != body.title
+            or saved.points != body.points
+        ):
+            raise HTTPException(409, "这次添加的任务已变更，请刷新任务清单")
+        response.status_code = status.HTTP_200_OK
+        return saved
+
     task = Task(title=body.title, points=body.points, family_id=family_id)
+    if draft is not None:
+        db.add(task)
+        db.flush()
+        draft.created_id = task.id
+        db.add(draft)
     return commit_snapshot(db, task)
 
 
-# 列出家庭当前有效任务，并标记今日和本周是否完成过。
+# 列出家庭当前有效任务，分别标记近四小时和本周的完成情况。
 @router.get("/families/{family_id}/tasks", response_model=list[TaskListItemResponse])
 def list_tasks(
     family_id: DatabaseId,
@@ -118,7 +140,46 @@ def delete_task(
     db.commit()
 
 
-# 提交任务完成记录，并立即给成员和名下宠物结算奖励。
+def _completion_target(
+    db: Session, task_id: int, member_id: int, current_user: User
+) -> tuple[Task, User]:
+    family_id = db.exec(select(Task.family_id).where(Task.id == task_id)).one_or_none()
+    if family_id is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if current_user.family_id != family_id:
+        raise HTTPException(status_code=403, detail="无权提交此任务")
+
+    # A lookup must wait for an in-flight settlement for this member as well.
+    member = lock_user(db, member_id, family_id=family_id)
+    # Read the current task after waiting for the member lock. A shared lock
+    # blocks edits but allows different members to complete the same task.
+    task = db.get(Task, task_id, with_for_update={"read": True})
+    if task is None or task.family_id != family_id:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    # The person recording for someone else might have left while waiting.
+    # Read the current membership without taking two member locks in reverse order.
+    if current_user.account_id != member_id:
+        actor = db.exec(
+            select(User.id).where(User.id == current_user.account_id, User.family_id == family_id)
+        ).first()
+        if actor is None:
+            raise HTTPException(status_code=403, detail="无权提交此任务")
+    return task, member
+
+
+@router.post("/tasks/{task_id}/completions/lookup", response_model=CompletionLookupResult)
+def lookup_completion(
+    task_id: DatabaseId,
+    body: CompletionLookup,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """Read a lost receipt without creating or re-awarding a completion."""
+    task, member = _completion_target(db, task_id, body.member_id, current_user)
+    previous = find_submission(db, task_id, body.member_id, body.submission_id)
+    return {"receipt": completion_payload(previous, task, member.nickname) if previous else None}
+
+
 @router.post(
     "/tasks/{task_id}/completions",
     response_model=CompletionResponse,
@@ -126,37 +187,45 @@ def delete_task(
 )
 def submit_completion(
     task_id: DatabaseId,
+    response: Response,
     body: CompletionSubmit | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user_with_active_access),
 ) -> dict[str, object]:
-    family_id = db.exec(select(Task.family_id).where(Task.id == task_id)).one_or_none()
-    if family_id is None:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    if current_user.family_id != family_id:
-        raise HTTPException(status_code=403, detail="无权提交此任务")
-
+    """Settle once, checking the selected member's latest receipt under the same lock."""
     member_id = body.member_id if body and body.member_id is not None else current_user.account_id
-    # Serialize submissions to this member, including rewards from different tasks.
-    member = lock_user(db, member_id, family_id=family_id)
-    # Read the current task after waiting for the member lock. A shared lock
-    # blocks edits but allows different members to complete the same task.
-    task = db.get(Task, task_id, with_for_update={"read": True})
-    if task is None or task.family_id != family_id:
-        raise HTTPException(status_code=404, detail="任务不存在")
+    task, member = _completion_target(db, task_id, member_id, current_user)
     submission_id = body.submission_id if body else None
     if submission_id:
-        previous = db.exec(
-            select(TaskCompletion).where(
-                TaskCompletion.task_id == task_id,
-                TaskCompletion.member_id == member_id,
-                TaskCompletion.submission_id == submission_id,
-            )
-        ).first()
+        previous = find_submission(db, task_id, member_id, submission_id)
         if previous is not None:
+            response.status_code = status.HTTP_200_OK
             return completion_payload(previous, task, member.nickname)
     if not task.is_active:
         raise HTTPException(status_code=404, detail="任务不存在")
+    if body and (
+        (body.expected_title is not None and task.title != body.expected_title)
+        or (body.expected_points is not None and task.points != body.expected_points)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "任务已修改，请核对后再确认",
+                "task": {"id": task.id, "title": task.title, "points": task.points},
+            },
+        )
+    if body and body.expected_recent_id is not None:
+        recent = recent_task_counts(
+            db, task.family_id, task_ids=[task_id], member_id=member_id, now=datetime.now(UTC)
+        )
+        if recent and recent[0][1].latest_id != body.expected_recent_id:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "刚有新的打卡记录，请确认是否再记一次",
+                    "recent": recent[0][1].model_dump(mode="json"),
+                },
+            )
 
     completion = TaskCompletion(
         task_id=task_id,

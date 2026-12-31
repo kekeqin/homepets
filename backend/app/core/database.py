@@ -52,6 +52,7 @@ def create_db_and_tables() -> None:
             _upgrade_postgres_family(conn)
         _ensure_public_ids(conn)
         _ensure_completion_snapshots(conn)
+        _ensure_family_receipt_digests(conn)
         _upgrade_personal_progress(conn)
         _ensure_query_indexes(conn)
 
@@ -132,6 +133,13 @@ def _ensure_completion_snapshots(conn: Connection) -> None:
     ):
         if name not in columns:
             conn.exec_driver_sql(f"ALTER TABLE task_completions ADD COLUMN {name} {kind}")
+
+
+def _ensure_family_receipt_digests(conn: Connection) -> None:
+    """Keep old submission IDs reserved. Edits make original request data unknowable."""
+    columns = {c["name"] for c in inspect(conn).get_columns("family_creations")}
+    if "original_digest" not in columns:
+        conn.exec_driver_sql("ALTER TABLE family_creations ADD COLUMN original_digest VARCHAR(64)")
 
 
 def _upgrade_personal_progress(conn: Connection) -> None:

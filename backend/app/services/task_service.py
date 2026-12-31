@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from functools import cache
 
 from sqlalchemy import ARRAY, DateTime, Integer, any_, bindparam, cast, func, true, update
+from sqlalchemy import select as sa_select
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 from sqlmodel.sql.expression import Select
@@ -11,7 +12,7 @@ from sqlmodel.sql.expression import Select
 from app.core.time import as_utc
 from app.models.task import Task, TaskCompletion
 from app.models.user import User
-from app.schemas.task import TaskListItemResponse
+from app.schemas.task import RecentCompletion, TaskListItemResponse
 
 LOCAL_DAY_ZONE = timezone(timedelta(hours=8), name="Asia/Shanghai")
 TASK_COMPLETION_RESET_WINDOW = timedelta(hours=4)
@@ -24,7 +25,7 @@ _MEMBER = bindparam("member", type_=Integer)
 
 @cache
 def _activity_query(member_only: bool, postgres: bool) -> Select[tuple[Task, datetime]]:
-    # Both flags depend only on the latest approved completion. The correlated
+    # The weekly flag only needs the latest approved completion. The correlated
     # lookup stops at the first matching timestamp for each active task.
     latest = select(TaskCompletion.created_at).where(
         col(TaskCompletion.task_id) == col(Task.id),
@@ -61,21 +62,78 @@ def active_tasks(
     local_now = now.astimezone(LOCAL_DAY_ZONE)
     midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = (midnight - timedelta(days=local_now.weekday())).astimezone(UTC)
-    reset_cutoff = now - TASK_COMPLETION_RESET_WINDOW
-
     query = _activity_query(member_id is not None, db.get_bind().dialect.name == "postgresql")
-    params = {"family": family_id, "member": member_id, "cutoff": min(week_start, reset_cutoff)}
-    tasks = []
+    params = {"family": family_id, "member": member_id, "cutoff": week_start}
+    tasks: dict[int, TaskListItemResponse] = {}
     for task, timestamp in db.exec(query, params=params):
         item = TaskListItemResponse.model_validate(task, from_attributes=True)
         if timestamp is not None:
-            completed_at = as_utc(timestamp)
-            item.completed_this_week = completed_at >= week_start
-            item.completed_today = completed_at >= reset_cutoff
-            if item.completed_today:
-                item.status = "completed"
-        tasks.append(item)
-    return tasks
+            item.completed_this_week = as_utc(timestamp) >= week_start
+        tasks[item.id] = item
+
+    for task_id, recent in recent_task_counts(
+        db, family_id, task_ids=list(tasks), member_id=member_id, now=now
+    ):
+        item = tasks[task_id]
+        item.recent_completions.append(recent)
+        item.completed_today = True
+        item.status = "completed"
+    return list(tasks.values())
+
+
+def recent_task_counts(
+    db: Session, family_id: int, *, task_ids: list[int], member_id: int | None, now: datetime
+) -> list[tuple[int, RecentCompletion]]:
+    """Count approved check-ins per current member for the given family's visible tasks."""
+    if not task_ids:
+        return []
+    entry = TaskCompletion
+    query = (
+        sa_select(
+            col(entry.task_id),
+            col(entry.member_id),
+            func.count(),
+            func.max(entry.id),
+            func.min(entry.created_at),
+        )
+        .join(User, col(User.id) == col(entry.member_id))
+        .where(
+            col(entry.task_id).in_(task_ids),
+            col(entry.status) == "approved",
+            col(entry.created_at) >= now - TASK_COMPLETION_RESET_WINDOW,
+            col(User.family_id) == family_id,
+        )
+        .group_by(col(entry.task_id), col(entry.member_id))
+        .order_by(func.max(entry.id).desc())
+    )
+    if member_id is not None:
+        query = query.where(col(entry.member_id) == member_id)
+    return [
+        (
+            task_id,
+            RecentCompletion(
+                member_id=uid,
+                count=count,
+                latest_id=latest,
+                expires_at=as_utc(oldest) + TASK_COMPLETION_RESET_WINDOW,
+            ),
+        )
+        for task_id, uid, count, latest, oldest in db.connection().execute(query)
+        if latest is not None
+    ]
+
+
+def find_submission(
+    db: Session, task_id: int, member_id: int, submission_id: str
+) -> TaskCompletion | None:
+    """Resolve the exact submission, independently of the four-hour display window."""
+    return db.exec(
+        select(TaskCompletion).where(
+            TaskCompletion.task_id == task_id,
+            TaskCompletion.member_id == member_id,
+            TaskCompletion.submission_id == submission_id,
+        )
+    ).first()
 
 
 _PRESERVE_HISTORY = (

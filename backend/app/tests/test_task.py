@@ -162,6 +162,189 @@ def test_list_tasks_only_loads_visible_tasks_and_the_caller(
     assert loaded == {"Task": 2, "User": 1}
 
 
+def test_recent_counts_are_per_member_scoped_and_rolling(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token, family, child, _ = _setup_family(client, db)
+    headers = _auth_header(token)
+    owner = client.get("/api/auth/me", headers=headers).json()["id"]
+    task = _create_task(client, token, family)
+    former = User(nickname="已离开")
+    db.add(former)
+    db.flush()
+    clock = datetime(2026, 11, 22, 17, tzinfo=UTC)  # Monday 01:00 in Shanghai.
+
+    class Clock:
+        @staticmethod
+        def now(tz: Any = None) -> datetime:
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr("app.api.task.datetime", Clock)
+    entries = [
+        TaskCompletion(
+            task_id=task["id"],
+            member_id=uid,
+            status=status,
+            created_at=clock - timedelta(hours=age),
+        )
+        for uid, status, age in (
+            (child, "approved", 5),
+            (child, "approved", 4),
+            (child, "approved", 2),
+            (owner, "approved", 1),
+            (child, "rejected", 0),
+            (former.account_id, "approved", 0),
+        )
+    ]
+    db.add_all(entries)
+    db.commit()
+    path = f"/api/families/{family}/tasks"
+
+    def counts(suffix: str = "") -> dict[int, tuple[int, int]]:
+        items = client.get(path + suffix, headers=headers).json()[0]["recent_completions"]
+        return {row["member_id"]: (row["count"], row["latest_id"]) for row in items}
+
+    assert counts() == {child: (2, entries[2].id), owner: (1, entries[3].id)}
+    assert counts("?mine=true") == {owner: (1, entries[3].id)}
+    clock += timedelta(seconds=1)
+    assert counts()[child] == (1, entries[2].id)
+    clock += timedelta(hours=3)
+    assert counts() == {}
+
+
+def test_completion_lookup_never_awards_points_and_repeats_need_fresh_confirmation(
+    client: TestClient, db: Session
+) -> None:
+    token, family, child, pet_id = _setup_family(client, db)
+    headers = _auth_header(token)
+    owner = client.get("/api/auth/me", headers=headers).json()["id"]
+    task = _create_task(client, token, family)
+    path = f"/api/tasks/{task['id']}/completions"
+    lookup = f"{path}/lookup"
+    body = {"member_id": child, "submission_id": "new"}
+    assert client.post(lookup, headers=headers, json=body).json() == {"receipt": None}
+    assert not db.exec(select(TaskCompletion)).all()
+    assert client.post(lookup, headers=headers, json={"member_id": child}).status_code == 422
+
+    first = client.post(path, headers=headers, json={**body, "expected_recent_id": 0})
+    assert first.status_code == 201
+    original = first.json()
+    again = client.post(path, headers=headers, json={**body, "expected_recent_id": 0})
+    assert again.json() == original and again.status_code == 200
+    second = {"member_id": child, "submission_id": "different", "expected_recent_id": 0}
+    stale = client.post(path, headers=headers, json=second)
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["recent"]["count"] == 1
+    assert stale.json()["detail"]["recent"]["latest_id"] == original["id"]
+    db.expire_all()
+    assert db.exec(select(User.points).where(User.id == child)).one() == 20
+    assert db.exec(select(Pet.experience).where(Pet.id == pet_id)).one() == 20
+    second["expected_recent_id"] = original["id"]
+    assert client.post(path, headers=headers, json=second).status_code == 201
+    # A different recipient has an independent window and a different submission namespace.
+    own = {**body, "member_id": owner, "expected_recent_id": 0}
+    assert client.post(lookup, headers=headers, json=own).json() == {"receipt": None}
+    assert client.post(path, headers=headers, json=own).status_code == 201
+    client.put(f"/api/tasks/{task['id']}", headers=headers, json={"points": 10}).raise_for_status()
+    db.exec(update(TaskCompletion).values(created_at=datetime.now(UTC) - timedelta(days=1)))
+    db.commit()
+    receipt = client.post(lookup, headers=headers, json=body).json()["receipt"]
+    assert receipt["id"] == original["id"] and receipt["task_points"] == 20
+    assert db.exec(select(User.points).where(User.id == child)).one() == 40
+    assert db.exec(select(Pet.experience).where(Pet.id == pet_id)).one() == 40
+    assert len(db.exec(select(TaskCompletion)).all()) == 3
+
+
+@pytest.mark.parametrize("change", [{"title": "擦桌子"}, {"points": -5}, {"points": 0}])
+def test_completion_requires_reconfirmation_after_task_changes(
+    client: TestClient, db: Session, change: dict[str, object]
+) -> None:
+    token, family, child, pet_id = _setup_family(client, db)
+    headers = _auth_header(token)
+    task = _create_task(client, token, family, title="浇花", points=10)
+    url = f"/api/tasks/{task['id']}"
+    path = f"{url}/completions"
+    body = {
+        "member_id": child,
+        "submission_id": "displayed",
+        "expected_title": task["title"],
+        "expected_points": task["points"],
+    }
+    updated = client.put(url, headers=headers, json=change).json()
+    stale = client.post(path, headers=headers, json=body)
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["task"] == {
+        "id": task["id"],
+        "title": updated["title"],
+        "points": updated["points"],
+    }
+    db.expire_all()
+    assert not db.exec(select(TaskCompletion)).all()
+    assert db.exec(select(User.points).where(User.id == child)).one() == 0
+    assert db.exec(select(Pet.experience).where(Pet.id == pet_id)).one() == 0
+    fresh = {**body, "expected_title": updated["title"], "expected_points": updated["points"]}
+    receipt = client.post(path, headers=headers, json=fresh)
+    assert receipt.status_code == 201
+    # A receipt remains valid after further edits and can never pay twice.
+    client.put(url, headers=headers, json={"points": 30}).raise_for_status()
+    replay = client.post(path, headers=headers, json=fresh)
+    assert replay.status_code == 200 and replay.json() == receipt.json()
+
+
+def test_ordinary_member_can_record_self_and_family_but_not_other_families(
+    client: TestClient, db: Session
+) -> None:
+    token, family, child, _ = _setup_family(client, db)
+    ordinary = User(nickname="小禾", role="member", family_id=family, phone="13800000002")
+    db.add(ordinary)
+    db.commit()
+
+    def login(phone: str) -> dict[str, str]:
+        response = client.post("/api/auth/login", json={"phone": phone, "code": "123456"})
+        return _auth_header(response.json()["access_token"])
+
+    headers = login("13800000002")
+    stranger = login("13800000003")
+    other = client.get("/api/auth/me", headers=stranger).json()["id"]
+    task = _create_task(client, token, family, "阅读", 5)
+    path = f"/api/tasks/{task['id']}/completions"
+    for uid in (ordinary.account_id, child):
+        body = {"submission_id": "one-check-in", "member_id": uid, "expected_recent_id": 0}
+        receipt = client.post(path, headers=headers, json=body)
+        assert receipt.status_code == 201
+        assert receipt.json()["member_id"] == uid
+        assert receipt.json()["status"] == "approved"
+        assert client.post(path, headers=headers, json=body).json() == receipt.json()
+        assert db.exec(select(User.points).where(User.id == uid)).one() == 5
+        for url in (path, f"{path}/lookup"):
+            assert client.post(url, headers=stranger, json=body).status_code == 403
+            forbidden = client.post(url, headers=headers, json={**body, "member_id": other})
+            assert forbidden.status_code == 404
+    assert db.exec(select(User.points).where(User.id == other)).one() == 0
+    assert len(db.exec(select(TaskCompletion)).all()) == 2
+
+
+@pytest.mark.parametrize("points", [-5, 0, 5])
+def test_title_only_edit_preserves_signed_score_and_growth(
+    client: TestClient, db: Session, points: int
+) -> None:
+    token, family, child, pet_id = _setup_family(client, db)
+    headers = _auth_header(token)
+    initial = _create_task(client, token, family, "整理玩具", 20)
+    client.post(
+        f"/api/tasks/{initial['id']}/completions", headers=headers, json={"member_id": child}
+    ).raise_for_status()
+    task = _create_task(client, token, family, "旧任务", points)
+    path = f"/api/tasks/{task['id']}"
+    assert client.put(path, headers=headers, json={"title": "改名"}).json()["points"] == points
+    receipt = client.post(f"{path}/completions", headers=headers, json={"member_id": child})
+    assert receipt.json()["task_points"] == points
+    assert db.exec(select(User.points).where(User.id == child)).one() == 20 + points
+    assert db.exec(select(Pet.experience).where(Pet.id == pet_id)).one() == 20 + points
+    history = client.get(f"/api/families/{family}/completions", headers=headers).json()
+    assert history[0]["task_points"] == points and history[0]["task_title"] == "改名"
+
+
 def test_list_tasks_resets_completed_status_after_four_hours(
     client: TestClient,
     db: Session,

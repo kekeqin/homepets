@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field
 
-from app.schemas.common import NonBlankText, UtcTimestamp
+from app.schemas.common import NonBlankText, SubmissionId, UtcTimestamp
 from app.schemas.pet import PetResponse
 
 
@@ -9,6 +9,7 @@ class MemberCreate(BaseModel):
     pet_type: NonBlankText | None = Field(default=None, max_length=50)
     pet_name: NonBlankText | None = Field(default=None, max_length=50)
     name: NonBlankText | None = Field(default=None, max_length=50)
+    submission_id: SubmissionId | None = None
 
 
 class MemberPetSelection(BaseModel):
@@ -20,6 +21,7 @@ class MemberResponse(BaseModel):
     id: int
     nickname: str
     role: str
+    family_profile: bool
     avatar_url: str | None
     points: int = 0
     pet_id: int | None = None
@@ -35,6 +37,8 @@ class FamilyResponse(BaseModel):
     created_at: UtcTimestamp
     members: list[MemberResponse] = Field(default_factory=list)
     pets: list[PetResponse] = Field(default_factory=list)
+    # Earlier servers silently ignored submission_id on both create endpoints.
+    supports_creation_replay: bool = True
 
 
 class FamilyUpdate(BaseModel):

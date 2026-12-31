@@ -68,6 +68,33 @@ def test_startup_upgrades_existing_completion_table_and_keeps_old_rows(
             conn.execute(text("UPDATE task_completions SET submission_id='one' WHERE id=2"))
 
 
+def test_startup_preserves_family_receipts_without_assuming_original_content(
+    migration_engine: Engine,
+) -> None:
+    with migration_engine.begin() as conn:
+        conn.execute(
+            text("""
+            CREATE TABLE family_creations (
+                family_id INTEGER NOT NULL, resource VARCHAR(7) NOT NULL,
+                submission_id VARCHAR(64) NOT NULL, created_id INTEGER,
+                PRIMARY KEY (family_id, resource, submission_id)
+            )""")
+        )
+        conn.execute(text("INSERT INTO family_creations VALUES (1, 'task', 'old', 3)"))
+    create_db_and_tables()
+    with migration_engine.begin() as conn:
+        assert conn.execute(
+            text("SELECT created_id, original_digest FROM family_creations")
+        ).one() == (3, None)
+        conn.execute(text("INSERT INTO family_creations VALUES (1, 'member', 'new', 5, 'stored')"))
+    create_db_and_tables()
+    with migration_engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT created_id, original_digest FROM family_creations ORDER BY created_id")
+        ).all()
+        assert [tuple(row) for row in rows] == [(3, None), (5, "stored")]
+
+
 def test_startup_restores_query_indexes_on_existing_tables(
     migration_engine: Engine,
 ) -> None:

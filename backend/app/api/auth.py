@@ -11,6 +11,7 @@ from app.core.dependencies import get_current_user, get_db
 from app.core.family_names import default_family_name, normalize_family_name
 from app.core.security import access_token_expires_in_seconds, create_access_token
 from app.models.family import Family
+from app.models.personal import Companion
 from app.models.user import User
 from app.schemas.auth import (
     AccountDeletionRequest,
@@ -114,8 +115,14 @@ def _register_verified_user(db: Session, user: User) -> User:
 
 def _create_session_token(db: Session, user: User, personal: bool, journal: bool) -> TokenResponse:
     if journal:
+        pet = db.get(Companion, user.account_id)
+        # Older clients may omit the journal key, even after an empty read.
+        claims = {
+            "journal_owner": str(user.account_id),
+            "journal_companion": pet.companion_id if pet is not None else "unadopted",
+        }
         return TokenResponse(
-            access_token=create_access_token({"journal_owner": str(user.id)}, timedelta(minutes=5)),
+            access_token=create_access_token(claims, timedelta(minutes=5)),
             expires_in=300,
         )
     if not personal:
@@ -284,14 +291,11 @@ def erase_account(
 ) -> dict[str, bool]:
     if body.public_id.upper() != current_user.public_id:
         raise HTTPException(403, "请核对当前账号的专属 ID")
-    manual_revocation = False
+    identity = None
     if current_user.apple_sub and body.apple:
         identity = _verify_apple(body.apple, apple_verifier, deleting=True)
         if identity.subject != current_user.apple_sub or not identity.recent:
             raise HTTPException(403, "请重新使用当前 Apple 账号验证")
-        manual_revocation = not revoke_apple_authorization(
-            body.apple.authorization_code, identity, apple_verifier
-        )
     elif current_user.phone and body.sms_code and not current_user.apple_sub:
         try:
             verify_sms_code(
@@ -303,7 +307,14 @@ def erase_account(
             raise
     else:
         raise HTTPException(403, "请验证当前账号的登录身份")
+    # A family consistency check may refuse deletion. Keep Apple sign-in intact
+    # until the local transaction has committed and released its locks.
     delete_account(db, current_user.account_id)
+    manual_revocation = False
+    if identity is not None and body.apple:
+        manual_revocation = not revoke_apple_authorization(
+            body.apple.authorization_code, identity, apple_verifier
+        )
     return {"apple_manual_revocation": manual_revocation}
 
 

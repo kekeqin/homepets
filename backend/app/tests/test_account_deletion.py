@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime
 from unittest.mock import patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy import event, text
@@ -11,10 +12,141 @@ from sqlmodel import Session, select
 from app.core.config import settings
 from app.main import app
 from app.models import Family, Pet, Subscription, Task, TaskCompletion, User
+from app.models.family import FamilyCreation
 from app.models.personal import CheckIn, Companion, DailyGoal, MoodEntry
 from app.services.apple_identity import AppleIdentity, get_apple_identity_verifier
 from app.services.sms_verification import get_sms_verification_client
 from app.tests.test_personal import login
+
+
+@pytest.mark.parametrize("remove_first", [False, True])
+def test_family_profiles_are_erased_in_either_order(
+    client: TestClient, db: Session, remove_first: bool
+) -> None:
+    headers = login(client)
+    owner = client.get("/api/auth/me", headers=headers).json()
+    family = client.post("/api/personal/family", headers=headers).json()["family_id"]
+    url = f"/api/families/{family}/members"
+    children = [
+        client.post(
+            url,
+            headers=headers,
+            json={"nickname": "小雨", "pet_type": "cat", "pet_name": pet, "submission_id": pet},
+        ).json()
+        for pet in ("团团", "圆圆")
+    ]
+    task = Task(title="浇花", family_id=family)
+    db.add(task)
+    db.flush()
+    assert task.id is not None
+    for child in children:
+        db.add(TaskCompletion(task_id=task.id, member_id=child["id"]))
+    db.commit()
+    first, second = (child["id"] for child in children)
+    if remove_first:
+        client.delete(f"{url}/{first}", headers=headers).raise_for_status()
+        db.expire_all()
+        assert db.get(User, first) is None
+        assert db.get(Pet, children[0]["pet_id"]) is None
+        assert db.get(User, second) is not None
+        receipts = db.exec(select(FamilyCreation)).all()
+        assert {r.created_id for r in receipts} == {None, second}
+        assert all((r.original_digest is None) == (r.created_id is None) for r in receipts)
+        assert db.get(Pet, children[1]["pet_id"]) is not None
+        assert db.exec(select(TaskCompletion.member_id)).all() == [second]
+        assert client.delete(f"{url}/{first}", headers=headers).status_code == 404
+    client.request(
+        "DELETE",
+        "/api/auth/me",
+        headers=headers,
+        json={"public_id": owner["public_id"], "sms_code": "123456"},
+    ).raise_for_status()
+    db.expire_all()
+    for model in (Family, FamilyCreation, User, TaskCompletion, Task, Pet):
+        assert not db.exec(select(model)).all()
+    assert all(child["family_profile"] for child in children)
+
+
+@pytest.mark.parametrize("link", ["task", "subscription", "legacy_pet"])
+def test_removing_profile_with_records_from_another_family_preserves_both(
+    client: TestClient, db: Session, link: str
+) -> None:
+    headers = login(client)
+    owner = client.get("/api/auth/me", headers=headers).json()
+    other = login(client, "13800000002")
+    fid = client.post("/api/personal/family", headers=headers).json()["family_id"]
+    second = client.post("/api/personal/family", headers=other).json()["family_id"]
+    path = f"/api/families/{fid}/members"
+    member = client.post(
+        path, headers=headers, json={"nickname": "小雨", "pet_type": "cat", "pet_name": "团团"}
+    ).json()
+    uid = member["id"]
+    if link == "task":
+        task = Task(title="旧任务", family_id=second)
+        db.add(task)
+        db.flush()
+        assert task.id is not None
+        db.add(TaskCompletion(task_id=task.id, member_id=uid))
+    elif link == "subscription":
+        db.add(Subscription(user_id=uid, family_id=second, revenuecat_app_user_id="test"))
+    else:
+        db.execute(
+            text("CREATE TABLE pet_history_events (pet_id int, owner_id int, family_id int)")
+        )
+        db.execute(
+            text("INSERT INTO pet_history_events VALUES (:p, :u, :f)"),
+            {"p": member["pet_id"], "u": uid, "f": second},
+        )
+    db.commit()
+    result = client.delete(f"{path}/{uid}", headers=headers)
+    assert result.status_code == 409
+    result = client.request(
+        "DELETE",
+        "/api/auth/me",
+        headers=headers,
+        json={"public_id": owner["public_id"], "sms_code": "123456"},
+    )
+    assert result.status_code == 409
+    db.expire_all()
+    assert db.get(User, owner["id"]) is not None
+    assert db.exec(select(User.family_id).where(User.id == uid)).one() == fid
+    assert db.get(Pet, member["pet_id"]) is not None
+    if link == "task":
+        assert db.exec(select(TaskCompletion.member_id)).all() == [uid]
+    elif link == "subscription":
+        assert (
+            db.exec(select(Subscription.family_id).where(Subscription.user_id == uid)).one()
+            == second
+        )
+    else:
+        assert db.execute(text("SELECT family_id FROM pet_history_events")).scalar_one() == second
+
+
+@pytest.mark.parametrize("identity", [{"phone": "13800000002"}, {"apple_sub": "login-apple"}])
+def test_removal_preserves_independent_sign_in_and_private_records(
+    client: TestClient, db: Session, identity: dict[str, str]
+) -> None:
+    headers = login(client)
+    fid = client.post("/api/personal/family", headers=headers).json()["family_id"]
+    url = f"/api/families/{fid}/members"
+    member = User(**identity, nickname="小雨", family_id=fid, role="child", points=10)
+    db.add(member)
+    db.flush()
+    uid = member.account_id
+    db.add(Companion(user_id=uid, name="独立伙伴"))
+    db.add(MoodEntry(user_id=uid, day=date.today(), mood="开心", note="保留"))
+    db.add(Pet(owner_id=uid, family_id=fid, name="家庭宠物"))
+    db.commit()
+    records = client.get(url, headers=headers).json()
+    row = next(item for item in records if item["id"] == uid)
+    assert not row["family_profile"]
+    assert not {"phone", "apple_sub", "email"}.intersection(row)
+    client.delete(f"{url}/{uid}", headers=headers).raise_for_status()
+    db.refresh(member)
+    assert member.family_id is None and member.points == 0
+    assert db.get(Companion, uid) is not None
+    assert db.exec(select(MoodEntry).where(MoodEntry.user_id == uid)).one().note == "保留"
+    assert not db.exec(select(Pet).where(Pet.owner_id == uid)).all()
 
 
 def test_delete_account_requires_owner_and_preserves_other_accounts(
@@ -112,6 +244,17 @@ def test_apple_deletion_requires_fresh_matching_identity(
 
         for invalid in ("old", "wrong"):
             assert close(invalid).status_code == 403
+        # A profile linked to a different household can block the transaction.
+        # Failed deletion must leave the owner able to sign in with Apple.
+        with (
+            patch("app.api.auth.delete_account", side_effect=HTTPException(409, "成员记录冲突")),
+            patch(
+                "app.services.apple_identity._apple_token_request", return_value=b"{}"
+            ) as rejected,
+        ):
+            assert close("fresh").status_code == 409
+            rejected.assert_not_called()
+            assert client.get("/api/auth/me", headers=headers).is_success
         with patch(
             "app.services.apple_identity._apple_token_request",
             side_effect=[

@@ -27,6 +27,11 @@ class User(SQLModel, table=True):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @property
+    def family_profile(self) -> bool:
+        """Only a child profile without its own sign-in belongs to the family."""
+        return self.role == "child" and self.phone is None and self.apple_sub is None
+
+    @property
     def account_id(self) -> int:
         """Return the database identity of an authenticated account."""
         if self.id is None:
