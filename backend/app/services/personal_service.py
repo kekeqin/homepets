@@ -64,16 +64,29 @@ def balance(db: Session, uid: int) -> int:
     return int(db.execute(_STAR_TOTAL, {"uid": uid}).scalar_one())
 
 
-def set_equipped(db: Session, owned: Possession, wear: bool) -> None:
+def set_equipped(
+    db: Session, owned: Possession, wear: bool, *, expected_keepsake: str | None = None
+) -> None:
     """Apply an owned item to its slot as part of the caller's locked transaction."""
     if wear:
         slot = catalog.SHOP[owned.item][1]
-        for other in db.exec(
-            select(Possession).where(Possession.user_id == owned.user_id, Possession.equipped)
-        ):
-            listing = catalog.SHOP.get(other.item)
-            if listing and listing[1] == slot and other.item != owned.item:
-                other.equipped = False
+        replaced = [
+            other
+            for other in db.exec(
+                select(Possession).where(Possession.user_id == owned.user_id, Possession.equipped)
+            )
+            if (listing := catalog.SHOP.get(other.item))
+            and listing[1] == slot
+            and other.item != owned.item
+        ]
+        # An empty string means the story preview showed a vacant windowsill.
+        # A retry after a lost acknowledgement can already be in place.
+        if slot == "keepsake" and expected_keepsake is not None and not owned.equipped:
+            previous = replaced[0].item if replaced else ""
+            if expected_keepsake != previous:
+                raise HTTPException(409, "窗边的纪念品已更换，请在背包里重新确认")
+        for other in replaced:
+            other.equipped = False
     owned.equipped = wear
     db.add(owned)
 

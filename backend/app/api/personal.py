@@ -1,5 +1,5 @@
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
@@ -182,17 +182,25 @@ def action_day(
 ActionDay = Annotated[date, Depends(action_day)]
 
 
+class VerifiedOwner(NamedTuple):
+    account_id: int
+    companion_id: str
+
+
 def private_owner(
     user: Owner, response: Response, x_journal_proof: str = Header(default="")
-) -> User:
+) -> VerifiedOwner:
     response.headers["Cache-Control"] = "no-store"
     proof = decode_access_token(x_journal_proof)
     if not proof or proof.get("journal_owner") != str(user.account_id):
         raise HTTPException(403, "请重新验证身份")
-    return user
+    companion_id = proof.get("journal_companion")
+    if not isinstance(companion_id, str) or not companion_id:
+        raise HTTPException(403, "请重新验证身份")
+    return VerifiedOwner(user.account_id, companion_id)
 
 
-Private = Annotated[User, Depends(private_owner)]
+Private = Annotated[VerifiedOwner, Depends(private_owner)]
 
 
 def current_pet(
@@ -218,10 +226,11 @@ def home(
     offset: Offset = 480,
     journey_limit: Annotated[int | None, Query(ge=1, le=50)] = None,
 ) -> dict[str, Any]:
-    return {
-        **service.home(db, user, service.local_day(offset), journey_limit),
-        "enrollment_open": settings.PERSONAL_ENROLLMENT_OPEN,
-    }
+    data = service.home(db, user, service.local_day(offset), journey_limit)
+    # Navigation hint only. Board reads and writes still check live approval.
+    data["social_enabled"] = bool(data.get("adopted") and social.approval(db, user.account_id))
+    data["enrollment_open"] = settings.PERSONAL_ENROLLMENT_OPEN
+    return data
 
 
 @router.post("/visits")
@@ -357,10 +366,15 @@ def edit_goal(
         if body.matches(db, goal, day):
             return {"ok": True}
         raise HTTPException(409, "这个目标已经结束")
-    if "target" in body.model_fields_set:
-        record = db.get(GoalProgress, (goal_id, day))
-        if record and record.count and record.target != body.target:
-            raise HTTPException(409, "今天已有打卡，明天可以调整次数")
+    record = progress.progress_for_edit(db, goal, day)
+    if (
+        "target" in body.model_fields_set
+        and record
+        and record.count
+        and not record.backfilled
+        and record.target != body.target
+    ):
+        raise HTTPException(409, "今天已有打卡，明天可以调整次数")
     progress.preserve_legacy_plan(db, goal, day)
     if goal.title != body.title or goal.weekdays != body.weekdays:
         social.revoke_for_goal(db, goal_id)
@@ -380,6 +394,22 @@ def backfill_goal(
     progress.backfill(db, owned_goal(db, pet.user_id, goal_id), body.day, day)
     db.commit()
     return {"ok": True}
+
+
+def _progress_receipt(
+    db: Session, pet: Companion, changed: GoalProgress | None
+) -> dict[str, bool | int]:
+    """The same progress and milestone signals for a tap or a linked practice."""
+    result: dict[str, bool | int] = {
+        "advanced": changed is not None,
+        "credited": changed is not None and changed.count >= changed.target,
+        "experience": pet.experience,
+    }
+    if changed is not None:
+        result.update(count=changed.count, target=changed.target)
+        if changed.egg_credit and progress.profile(db, pet.user_id).hatchling:
+            result["hatched"] = True
+    return result
 
 
 @router.post("/goals/{goal_id}/{action}")
@@ -413,14 +443,22 @@ def change_goal(
                 goal_id,
                 expected_revision=body.expected_revision if body else None,
             ):
-                return {"ok": True, "credited": False, "experience": pet.experience}
+                if action == "complete":
+                    result["advanced"] = False
+                return {**result, "credited": False, "experience": pet.experience}
         if action == "undo":
             progress.undo(db, pet, goal, day)
-            credited = False
+            result.update(credited=False, experience=pet.experience)
         else:
-            credited = progress.check_in(db, pet, goal, day, has_event=bool(event_id))
+            changed = progress.check_in(db, pet, goal, day, has_event=bool(event_id))
+            if event_id:
+                result.update(_progress_receipt(db, pet, changed))
+            else:
+                result.update(
+                    credited=changed is not None and changed.count >= changed.target,
+                    experience=pet.experience,
+                )
         social.update_clock(db, user.account_id, offset)
-        result.update(credited=credited, experience=pet.experience)
     elif action == "retire":
         goal.finished = True
         record = db.get(GoalProgress, (goal_id, day))
@@ -430,6 +468,9 @@ def change_goal(
         raise HTTPException(409, "这个目标已经结束")
     elif action in ("skip", "snooze"):
         defer = day + timedelta(days=1) if action == "snooze" else None
+        record = db.get(GoalProgress, (goal_id, day))
+        if record and record.backfilled:
+            raise HTTPException(409, "这一天已经补记，不能再跳过或推迟")
         if db.get(CheckIn, (goal_id, day)):
             raise HTTPException(409, "今天已经完成这个目标")
         if not goal.paused and goal.skipped_day == day and goal.deferred_until == defer:
@@ -451,16 +492,16 @@ def change_goal(
 @router.post("/practices")
 def practice(
     body: Practice, db: Database, pet: CurrentPet, day: ActionDay, offset: Offset = 480
-) -> dict[str, bool]:
+) -> dict[str, bool | int]:
     goal = owned_goal(db, pet.user_id, body.goal_id) if body.goal_id is not None else None
-    if (
-        progress.record_event(db, pet.user_id, day, body.submission_id, body.kind, body.goal_id)
-        and goal
-    ):
+    result: dict[str, bool | int] = {"ok": True}
+    fresh = progress.record_event(db, pet.user_id, day, body.submission_id, body.kind, body.goal_id)
+    if goal and fresh:
         try:
-            if db.get(CheckIn, (goal.id, day)):
+            changed = progress.check_in(db, pet, goal, day, has_event=True)
+            if changed is None:
                 raise HTTPException(409, "这件小事已经完成")
-            progress.check_in(db, pet, goal, day, has_event=True)
+            result.update(_progress_receipt(db, pet, changed))
         except HTTPException as conflict:
             if conflict.status_code != 409:
                 raise
@@ -472,8 +513,10 @@ def practice(
                 headers={"X-Practice-Conflict": "goal-unavailable"},
             ) from conflict
         social.update_clock(db, pet.user_id, offset)
+    elif goal:
+        result.update(advanced=False, credited=False)
     db.commit()
-    return {"ok": True}
+    return result
 
 
 @router.get("/history")
@@ -625,7 +668,7 @@ def redeem(item: str, db: Database, user: Writer, wear: bool = False) -> dict[st
     owned = db.get(Possession, (user.account_id, item))
     if owned is not None:
         # A retried purchase must not undo a later outfit change on another device.
-        return {"ok": True, "equipped": owned.equipped}
+        return {"ok": True, "equipped": owned.equipped, "changed": False}
     if listing[3] and not service.premium(db, user):
         raise HTTPException(403, "这件装扮需要主题会员")
     if service.balance(db, user.account_id) < listing[2]:
@@ -633,24 +676,48 @@ def redeem(item: str, db: Database, user: Writer, wear: bool = False) -> dict[st
     db.add(StarEntry(user_id=user.account_id, reference=f"shop/{item}", amount=-listing[2]))
     service.set_equipped(db, Possession(user_id=user.account_id, item=item), wear)
     db.commit()
-    return {"ok": True, "equipped": wear}
+    return {"ok": True, "equipped": wear, "changed": True}
 
 
 @router.post("/equip/{item}")
-def equip(item: DatabaseText, db: Database, user: Writer, wear: bool = True) -> dict[str, bool]:
+def equip(
+    item: DatabaseText,
+    db: Database,
+    user: Writer,
+    wear: bool = True,
+    expected_keepsake: Annotated[str | None, Query(pattern=r"^(find_[0-9]{1,5})?$")] = None,
+) -> dict[str, bool]:
     owned = db.get(Possession, (user.account_id, item))
     if not owned or item not in catalog.SHOP:
         raise HTTPException(404, "还没有获得这件物品")
-    service.set_equipped(db, owned, wear)
+    changed = owned.equipped != wear
+    service.set_equipped(db, owned, wear, expected_keepsake=expected_keepsake)
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "equipped": wear, "changed": changed}
+
+
+def _journal_changed() -> HTTPException:
+    return HTTPException(
+        403, "伙伴已更新，请重新打开手记", headers={"X-Journal-Conflict": "companion"}
+    )
 
 
 @router.get("/moods")
 def moods(
-    db: Database, user: Private, response: Response, key: JournalKey = None
+    db: Database,
+    user: Private,
+    response: Response,
+    key: JournalKey = None,
+    companion_id: CompanionId = None,
 ) -> list[MoodEntry]:
-    uid = user.account_id
+    # Match the proof and the initiating home page in the same query as the
+    # entries, including a second read after initializing a legacy journal.
+    scope = and_(
+        col(Companion.user_id) == user.account_id,
+        col(Companion.companion_id) == user.companion_id,
+    )
+    if companion_id is not None:
+        scope = and_(scope, col(Companion.companion_id) == companion_id)
     query = (
         select(Companion.journal_key, MoodEntry)
         .outerjoin(
@@ -660,7 +727,7 @@ def moods(
                 col(MoodEntry.user_id) == col(Companion.user_id),
             ),
         )
-        .where(Companion.user_id == uid)
+        .where(scope)
         .order_by(col(MoodEntry.id).desc())
     )
     if key is not None:
@@ -670,32 +737,52 @@ def moods(
         # An upgraded companion can have its journal opened on two devices at once.
         db.execute(
             update(Companion)
-            .where(col(Companion.user_id) == uid, col(Companion.journal_key).is_(None))
+            .where(scope, col(Companion.journal_key).is_(None))
             .values(journal_key=uuid4().hex)
         )
         db.commit()
         rows = db.exec(query).all()
     current_key = rows[0][0] if rows else None
     if key is not None and key != current_key:
-        raise HTTPException(403, "个人空间已更换，请重新验证身份")
-    if current_key is None:
+        raise _journal_changed()
+    if not current_key:
         return []
+    response.headers["X-Companion-Id"] = user.companion_id
     response.headers["X-Journal-Space"] = current_key
     return [entry for _, entry in rows if entry is not None]
 
 
+def _lock_journal(
+    db: Session, user: VerifiedOwner, companion_id: str | None, *keys: str | None
+) -> None:
+    """Recheck ownership under the same account lock as deletion and adoption."""
+    lock_user(db, user.account_id)
+    pet = db.get(Companion, user.account_id)
+    if (
+        pet is None
+        or pet.companion_id != user.companion_id
+        # Only clients predating X-Companion-Id may rely on the scoped proof alone.
+        or (companion_id is not None and (companion_id != pet.companion_id or not any(keys)))
+        or not pet.journal_key
+        or any(key is not None and key != pet.journal_key for key in keys)
+    ):
+        raise _journal_changed()
+
+
 @router.post("/moods")
 def add_mood(
-    body: Mood, db: Database, user: Private, day: ActionDay, key: JournalKey = None
+    body: Mood,
+    db: Database,
+    user: Private,
+    day: ActionDay,
+    key: JournalKey = None,
+    companion_id: CompanionId = None,
 ) -> dict[str, bool]:
     uid = user.account_id
-    lock_user(db, uid)
-    pet = service.companion(db, uid)
-    if any(value is not None and value != pet.journal_key for value in (body.journal_key, key)):
-        raise HTTPException(403, "个人空间已更换，请重新验证身份")
+    _lock_journal(db, user, companion_id, key, body.journal_key)
     if body.submission_id is not None:
         if body.journal_key is None:
-            raise HTTPException(403, "个人空间已更换，请重新验证身份")
+            raise _journal_changed()
         receipt = db.get(MoodSubmission, (uid, body.submission_id))
         if receipt is not None:
             existing = db.get(MoodEntry, receipt.entry_id)
@@ -717,13 +804,13 @@ def add_mood(
 @router.delete("/moods")
 @router.delete("/moods/{entry_id}")
 def erase_moods(
-    db: Database, user: Private, entry_id: DatabaseId | None = None, key: JournalKey = None
+    db: Database,
+    user: Private,
+    entry_id: DatabaseId | None = None,
+    key: JournalKey = None,
+    companion_id: CompanionId = None,
 ) -> dict[str, bool]:
-    lock_user(db, user.account_id)
-    if key is not None:
-        pet = db.get(Companion, user.account_id)
-        if pet is None or pet.journal_key != key:
-            raise HTTPException(403, "个人空间已更换，请重新验证身份")
+    _lock_journal(db, user, companion_id, key)
     reserve_existing_ids(db.connection(), "moodentry")
     query = delete(MoodEntry).where(col(MoodEntry.user_id) == user.account_id)
     if entry_id is not None:
@@ -736,7 +823,11 @@ def erase_moods(
 @router.delete("")
 def erase_space(db: Database, user: Private, companion_id: CompanionId = None) -> dict[str, bool]:
     lock_user(db, user.account_id)
-    check_companion(db, user.account_id, companion_id)
+    # Even a client that omits the header must not reuse a proof issued for a
+    # deleted companion (or before the new companion was adopted).
+    check_companion(db, user.account_id, user.companion_id)
+    if companion_id is not None and companion_id != user.companion_id:
+        raise HTTPException(409, "个人空间已更换，请回到首页刷新")
     service.erase_space_rows(db, user.account_id)
     db.commit()
     return {"ok": True}

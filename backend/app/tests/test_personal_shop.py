@@ -24,7 +24,9 @@ def test_redeem_and_apply_replaces_only_its_slot_and_a_retry_preserves_later_cho
     db.commit()
 
     for item in ("cap", "cup", "book"):
-        client.post(f"{base}/redeem/{item}?wear=true", headers=headers).raise_for_status()
+        purchase = client.post(f"{base}/redeem/{item}?wear=true", headers=headers)
+        purchase.raise_for_status()
+        assert purchase.json()["changed"] is True
     client.post(f"{base}/redeem/clock", headers=headers).raise_for_status()
     home = client.get(base, headers=headers).json()
     assert set(home["equipped"]) == {"cap", "book"}
@@ -34,6 +36,11 @@ def test_redeem_and_apply_replaces_only_its_slot_and_a_retry_preserves_later_cho
     retry = client.post(f"{base}/redeem/cup?wear=true", headers=headers)
     assert retry.status_code == 200
     assert retry.json()["equipped"] is False
+    assert retry.json()["changed"] is False
+    for expected in (True, False):
+        response = client.post(f"{base}/equip/cap?wear=false", headers=headers)
+        assert response.json()["changed"] is expected
+    assert client.post(f"{base}/equip/cap", headers=headers).json()["changed"] is True
     assert client.post(f"{base}/redeem/plant?wear=true", headers=headers).status_code == 409
     again = client.get(base, headers=headers).json()
     assert again["stars"] == 0

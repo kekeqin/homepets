@@ -110,7 +110,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Practice-Conflict"],
+    expose_headers=[
+        "X-Practice-Conflict",
+        "X-Companion-Id",
+        "X-Journal-Space",
+        "X-Journal-Conflict",
+    ],
 )
 
 app.include_router(personal_router)

@@ -80,14 +80,18 @@ def test_off_by_default_even_for_admin_and_independent_approval_required(
 ) -> None:
     a = Member(client, 1)
     client.post(BASE + "/family", headers=a.headers).raise_for_status()
+    assert a.home()["social_enabled"] is False
     assert a.board() == {"enabled": False}
     a.post("/invite", status=403)
     monkeypatch.setattr(settings, "PERSONAL_SOCIAL_OPEN", True)
+    assert a.home()["social_enabled"] is False
     assert a.board() == {"enabled": False}
     a.post("/settings", status=403, allow_visits=True, verified=True)
     a.approve(db)
+    assert a.home()["social_enabled"] is True
     assert a.board()["enabled"]
     monkeypatch.setattr(settings, "PERSONAL_SOCIAL_OPEN", False)
+    assert a.home()["social_enabled"] is False
     assert a.board() == {"enabled": False}
     a.post("/invite", status=403)
 

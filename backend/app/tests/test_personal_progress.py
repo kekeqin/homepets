@@ -108,6 +108,327 @@ def test_goal_metadata_order_focus_across_edits_and_skip(space: Space) -> None:
     assert space.get(f"/history?day={previous}")["goals"][0]["skipped"]
 
 
+def test_focus_rejects_future_only_schedule_without_losing_today(space: Space) -> None:
+    current = space.goal("喝水", focus=True)
+    result = space.post("/goals", status=422, title="散步", weekdays="2", focus=True)
+    assert "今日重点" in result["detail"]
+    assert [(g["id"], g["focus"]) for g in space.get()["goals"]] == [(current, True)]
+
+    future = space.post("/goals", title="散步", weekdays="2")["id"]
+    space.put(f"/goals/{future}", title="跑步", weekdays="2", focus=True, status=422)
+    assert [(g["title"], g["focus"]) for g in space.get()["goals"]] == [
+        ("喝水", True),
+        ("散步", False),
+    ]
+    space.put(f"/goals/{future}", title="跑步", weekdays="1", focus=True)
+    assert [g["id"] for g in space.get()["goals"] if g["focus"]] == [future]
+
+
+@pytest.mark.parametrize("action", ["pause", "skip", "snooze", "complete", "pause_space"])
+def test_focus_rejects_unavailable_goal_without_replacing_existing(
+    space: Space, action: str
+) -> None:
+    current = space.goal("喝水", focus=True)
+    other = space.goal("散步")
+    if action == "pause_space":
+        space.put("/pause", paused=True)
+    else:
+        space.post(f"/goals/{other}/{action}")
+    space.put(f"/goals/{other}", title="散步", weekdays="1234567", focus=True, status=422)
+    if action == "pause_space":
+        space.put("/pause", paused=False)
+    assert [g["id"] for g in space.get()["goals"] if g["focus"]] == [current]
+
+
+def test_backfilled_goal_cannot_replace_focus_when_local_date_goes_back(space: Space) -> None:
+    current = space.goal("散步", focus=True)
+    other = space.goal("浇花")
+    path = f"/goals/{other}"
+    previous = space.day
+    space.day += timedelta(days=1)
+    space.post(path + "/backfill", day=str(previous))
+    space.day = previous
+    home = space.get()
+    item = next(g for g in home["goals"] if g["id"] == other)
+    assert item["backfilled"] and not item["visible"] and not item["can_undo"]
+    space.put(path, title="浇花", weekdays="1234567", focus=True, status=422)
+    space.post(path + "/complete", submission_id=uuid4().hex, status=409)
+    space.post("/practices", kind="focus", goal_id=other, submission_id=uuid4().hex, status=409)
+    home = space.get()
+    assert [g["id"] for g in home["goals"] if g["focus"]] == [current]
+    assert home["energy"] == home["experience"] == home["stars"] == 0
+    old = space.get(f"/history?day={previous}")["goals"]
+    assert next(g for g in old if g["id"] == other)["done"]
+    space.day += timedelta(days=1)
+    space.put(path, title="浇花", weekdays="1234567", focus=True)
+    assert [g["id"] for g in space.get()["goals"] if g["focus"]] == [other]
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_backfilled_day_keeps_history_separate_from_editable_plan(
+    space: Space, db: Session, count: int
+) -> None:
+    day = space.day
+    gid = space.goal("喝水", area="饮食", target=2, focus=True)
+    path = f"/goals/{gid}"
+    if count:
+        space.post(path + "/complete", submission_id=uuid4().hex)
+    space.day += timedelta(days=1)
+    space.post(path + "/backfill", day=str(day))
+    space.day = day
+    edit: dict[str, Any] = dict(title="散步", area="活动", target=4, weekdays="1234567")
+    space.put(path, **edit)
+    home = space.get()
+    [item] = home["goals"]
+    assert (item["title"], item["area"], item["count"], item["target"]) == ("散步", "活动", 0, 4)
+    assert item["backfilled"] and not any(item[k] for k in ("visible", "done", "can_undo", "focus"))
+    [history] = space.get(f"/history?day={day}")["goals"]
+    assert (history["title"], history["area"], history["count"], history["target"]) == (
+        "喝水",
+        "饮食",
+        2,
+        2,
+    )
+    assert history["done"] and history["backfilled"]
+    assert (item["recorded_title"], item["recorded_area"]) == (history["title"], history["area"])
+    space.put(path, **edit, focus=True, status=422)
+    space.post(path + "/complete", status=409)
+    space.post(path + "/complete", submission_id=uuid4().hex, status=409)
+    space.post("/practices", kind="focus", goal_id=gid, submission_id=uuid4().hex, status=409)
+    space.post(path + "/undo", submission_id=uuid4().hex, status=409)
+    space.put("/goal-order", ids=[gid], status=409)
+    assert db.get(CheckIn, (gid, day)) is None
+    assert home["energy"] == home["experience"] == home["stars"] == 0
+    assert all(not item["count"] for item in space.get("/rewards")["weekly"])
+    space.day += timedelta(days=1)
+    [next_day] = space.get()["goals"]
+    assert next_day["visible"] and not next_day["backfilled"]
+    assert (next_day["target"], next_day["count"]) == (4, 0)
+    assert "recorded_title" not in next_day and "recorded_area" not in next_day
+
+
+@pytest.mark.parametrize("action", ["skip", "snooze"])
+def test_backfilled_day_rejects_stale_skip_and_snooze(space: Space, action: str) -> None:
+    day = space.day
+    gid = space.post("/goals", title="喝水", weekdays="1")["id"]
+    path = f"/goals/{gid}"
+    space.day += timedelta(days=1)
+    space.post(path + "/backfill", day=str(day))
+    space.day = day
+    space.post(path + "/" + action, status=409)
+    assert not space.get()["goals"][0]["skipped"]
+    space.day += timedelta(days=1)
+    assert not space.get()["goals"][0]["visible"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_check_in_after_date_rollback_uses_the_entire_effective_plan(
+    space: Space, linked: bool
+) -> None:
+    day = space.day
+    gid = space.post("/goals", title="喝水", area="饮食", weekdays="1", period="morning")["id"]
+    path = f"/goals/{gid}"
+    space.day += timedelta(days=1)
+    space.put(path, title="散步", area="活动", target=4, weekdays="2", period="evening")
+    space.day = day
+    space.put(path, title="旧设备", weekdays="1", status=409)
+    [item] = space.get()["goals"]
+    assert item["visible"] and (item["title"], item["area"], item["target"]) == ("喝水", "饮食", 1)
+    assert (item["weekdays"], item["period"]) == ("1", "morning")
+    if linked:
+        result = space.post("/practices", kind="focus", goal_id=gid, submission_id=uuid4().hex)
+    else:
+        result = space.post(path + "/complete", submission_id=uuid4().hex)
+    assert result["credited"] and result["count"] == result["target"] == 1
+    [history] = space.get(f"/history?day={day}")["goals"]
+    assert (history["title"], history["area"], history["count"]) == ("喝水", "饮食", 1)
+    [weekly] = space.get("/rewards")["weekly"]
+    assert weekly["goals"] == ["喝水"] and "饮食" in weekly["title"]
+    space.day += timedelta(days=1)
+    [future] = space.get()["goals"]
+    assert (future["title"], future["area"], future["target"], future["count"]) == (
+        "散步",
+        "活动",
+        4,
+        0,
+    )
+    assert (future["weekdays"], future["period"]) == ("2", "evening")
+
+
+@pytest.mark.parametrize("action", ["pause", "retire"])
+def test_date_rollback_reordering_keeps_future_and_unstarted_plans_intact(
+    space: Space, db: Session, action: str
+) -> None:
+    gid = space.goal("喝水", area="饮食", sort_order=3)
+    path = f"/goals/{gid}"
+    space.day += timedelta(days=2)
+    space.put(path, title="散步", area="活动", target=4, weekdays="1234567")
+    space.post(path + "/" + action)
+    future = space.goal("写日记", area="记录", target=2)
+    space.day -= timedelta(days=1)
+    space.post(f"/goals/{future}/complete", submission_id=uuid4().hex, status=409)
+    space.put(f"/goals/{future}", title="过早编辑", weekdays="1234567", status=409)
+    space.put("/goal-order", ids=[future], status=409)
+    space.put("/goal-order", ids=[gid])
+    assert db.get(GoalPlan, (future, space.day)) is None
+    [active] = [item for item in space.get()["goals"] if item["visible"]]
+    assert (active["title"], active["area"], active["target"]) == ("喝水", "饮食", 1)
+    assert active["can_bind_egg"] is False
+    space.put("/egg", goal_id=gid, status=409)
+    assert space.post(path + "/complete")["credited"]
+    space.day += timedelta(days=1)
+    goals = {item["id"]: item for item in space.get()["goals"]}
+    if action == "retire":
+        assert gid not in goals
+    else:
+        assert goals[gid]["paused"] and goals[gid]["title"] == "散步" and goals[gid]["target"] == 4
+    assert (goals[future]["area"], goals[future]["target"]) == ("记录", 2)
+
+
+def test_rollback_does_not_offer_a_one_time_goal_that_cannot_finish(space: Space) -> None:
+    gid = space.post("/goals", title="喝水", weekdays="")["id"]
+    space.day += timedelta(days=1)
+    space.put(f"/goals/{gid}", title="喝茶", weekdays="1234567")
+    space.day -= timedelta(days=1)
+    assert not space.get()["goals"][0]["visible"]
+    space.post(f"/goals/{gid}/complete", status=409)
+    space.day += timedelta(days=1)
+    assert space.get()["goals"][0]["visible"]
+
+
+def test_date_rollback_undo_of_repeating_goal_keeps_future_one_time_plan(space: Space) -> None:
+    gid = space.goal("喝水")
+    path = f"/goals/{gid}"
+    space.day += timedelta(days=1)
+    space.put(path, title="散步", weekdays="")
+    space.day -= timedelta(days=1)
+    assert space.post(path + "/complete")["credited"]
+    space.post(path + "/undo", submission_id=uuid4().hex)
+    assert space.get()["experience"] == 0
+    space.day += timedelta(days=1)
+    [item] = space.get()["goals"]
+    assert item["visible"] and (item["title"], item["weekdays"]) == ("散步", "")
+
+
+def test_pre_counter_reward_stays_in_its_paid_area_after_upgrade(space: Space, db: Session) -> None:
+    ids = [space.goal(f"喝水{i}") for i in range(3)]
+    db.add_all(CheckIn(goal_id=gid, day=space.day) for gid in ids)
+    db.commit()
+    [daily] = space.get("/rewards")["weekly"]
+    assert space.post("/rewards/claim", id=daily["id"])["credited"]
+    # Older writers could change the plan even after settlement, with no counter.
+    for gid in ids:
+        plan = db.get(GoalPlan, (gid, space.day))
+        assert plan is not None
+        plan.area = "活动"
+    db.commit()
+    for gid in ids:
+        space.put(f"/goals/{gid}", title="散步", area="活动", weekdays="1234567")
+    weekly = space.get("/rewards")["weekly"]
+    assert not [item for item in weekly if item["state"] == "ready"]
+    assert next(item for item in weekly if item["id"] == daily["id"])["count"] == 3
+    assert space.get()["stars"] == 2
+
+
+@pytest.mark.parametrize("area", ["日常", "饮食"])
+def test_legacy_checkins_keep_original_history_and_weekly_credit_after_edit(
+    space: Space, db: Session, area: str
+) -> None:
+    day = space.day
+    gid = space.goal("喝水", area=area)
+    if area == "日常":
+        plan = db.get(GoalPlan, (gid, day))
+        assert plan is not None
+        db.delete(plan)
+    space.day += timedelta(days=1)
+    db.add_all([CheckIn(goal_id=gid, day=day), CheckIn(goal_id=gid, day=space.day)])
+    db.commit()
+    # Before counters, every check-in was paid as 日常 even for a custom plan.
+    paid_area = "日常"
+    extra = space.goal("吃饭", area=paid_area)
+    space.post(f"/goals/{extra}/complete")
+    path = f"/goals/{gid}"
+    for _ in range(2):
+        space.put(path, title="散步", weekdays="1234567", area="活动")
+    [item, _] = space.get()["goals"]
+    assert item["done"] and not item["can_undo"]
+    assert (item["recorded_title"], item["recorded_area"]) == ("喝水", paid_area)
+    for when in (day, space.day):
+        [history, *_] = space.get(f"/history?day={when}")["goals"]
+        assert (history["title"], history["area"], history["count"]) == ("喝水", paid_area, 1)
+    assert not space.post(path + "/complete", submission_id=uuid4().hex)["credited"]
+    space.post(path + "/undo", submission_id=uuid4().hex, status=409)
+    weekly = space.get("/rewards")["weekly"]
+    prize = next(item for item in weekly if paid_area in item["title"])
+    assert prize["goals"] == ["喝水", "喝水", "吃饭"]
+    assert [item["count"] for item in weekly if "活动" in item["title"]] == [0]
+    surplus = space.goal("吃水果", area=paid_area)
+    space.post(f"/goals/{surplus}/complete")
+    assert space.post("/rewards/claim", id=prize["id"])["credited"]
+    assert not space.post("/rewards/claim", id=prize["id"])["credited"]
+    space.post(f"/goals/{extra}/undo", submission_id=uuid4().hex, status=409)
+    space.post(f"/goals/{surplus}/undo", submission_id=uuid4().hex)
+    assert space.get()["stars"] == prize["stars"]
+
+
+def test_omitting_focus_while_paused_keeps_today_choice(space: Space) -> None:
+    original = space.goal("散步", focus=True)
+    space.put("/pause", paused=True)
+    space.put(f"/goals/{original}", title="走两圈", weekdays="1234567")
+    space.put("/pause", paused=False)
+    [same] = space.get()["goals"]
+    assert same["title"] == "走两圈" and same["focus"]
+
+
+def test_focus_accepts_goal_deferred_to_today(space: Space) -> None:
+    deferred = space.post("/goals", title="散步", weekdays="1")["id"]
+    space.post(f"/goals/{deferred}/snooze")
+    space.day += timedelta(days=1)
+    space.goal("喝水", focus=True)
+    space.put(f"/goals/{deferred}", title="散步", weekdays="1", focus=True)
+    assert [g["id"] for g in space.get()["goals"] if g["focus"]] == [deferred]
+
+
+def test_edit_after_progress_explains_which_title_and_area_were_credited(space: Space) -> None:
+    gid = space.goal("喝水", area="饮食", target=2)
+    path = f"/goals/{gid}"
+    space.post(path + "/complete", submission_id=uuid4().hex)
+    space.put(path, title="倒一杯水", area="日常", weekdays="1234567", target=2)
+    first = space.get()["goals"][0]
+    assert (first["title"], first["area"], first["count"]) == ("倒一杯水", "日常", 1)
+    assert (first["recorded_title"], first["recorded_area"]) == ("喝水", "饮食")
+    space.post(path + "/complete", submission_id=uuid4().hex)
+    space.post(path + "/complete", submission_id=uuid4().hex)
+    assert space.get()["experience"] == 1
+    previous = space.day
+    space.day += timedelta(days=1)
+    history = space.get(f"/history?day={previous}")["goals"][0]
+    assert (history["title"], history["area"], history["count"]) == ("喝水", "饮食", 2)
+    assert "recorded_title" not in history
+    space.post(path + "/complete", submission_id=uuid4().hex)
+    current = space.get()["goals"][0]
+    assert (current["title"], current["area"], current["count"]) == ("倒一杯水", "日常", 1)
+    assert "recorded_title" not in current
+    assert "recorded_area" not in current
+
+
+def test_goal_receipt_distinguishes_partial_progress_from_replay(space: Space) -> None:
+    goal = space.goal(target=2)
+    path = f"/goals/{goal}/complete"
+    first = uuid4().hex
+    partial = space.post(path, submission_id=first, expected_revision=0)
+    assert partial["advanced"] and not partial["credited"]
+    assert (partial["count"], partial["target"]) == (1, 2)
+    again = space.post(path, submission_id=first, expected_revision=0)
+    assert not again["advanced"] and not again["credited"]
+    final = space.post(path, submission_id=uuid4().hex, expected_revision=1)
+    assert final["advanced"] and final["credited"]
+    assert (final["count"], final["target"], final["experience"]) == (2, 2, 1)
+    duplicate = space.post(path, submission_id=uuid4().hex, expected_revision=2)
+    assert not duplicate["advanced"] and not duplicate["credited"]
+    assert space.get()["experience"] == 1
+
+
 def test_goal_revision_survives_undo_and_stale_double_submit(space: Space) -> None:
     goal = space.goal(target=2)
     initial = space.get()["goals"][0]["revision"]
@@ -211,6 +532,24 @@ def test_pause_freezes_streak_keeps_practices_available_and_checks_space(space: 
     space.day += timedelta(days=2)
     space.post("/visits")
     assert space.get()["visit_streak"] == 1
+
+
+def test_practice_reports_only_new_goal_progress_and_never_replays_feedback(space: Space) -> None:
+    gid = space.goal(target=2)
+    practice: dict[str, Any] = {"kind": "stretch", "submission_id": uuid4().hex, "goal_id": gid}
+    first = space.post("/practices", **practice)
+    assert first["advanced"] is True and first["credited"] is False
+    assert (first["count"], first["target"], first["experience"]) == (1, 2, 0)
+    repeat = space.post("/practices", **practice)
+    assert repeat["advanced"] is False and repeat["credited"] is False
+    assert space.get()["experience"] == 0
+    last = space.post("/practices", **{**practice, "submission_id": uuid4().hex})
+    assert last["advanced"] is True and last["credited"] is True
+    assert (last["count"], last["target"], last["experience"]) == (2, 2, 1)
+    space.post("/practices", status=409, **{**practice, "submission_id": uuid4().hex})
+    solo = space.post("/practices", kind="focus", submission_id=uuid4().hex)
+    assert solo["ok"] and not solo.get("advanced")
+    assert space.get()["experience"] == 1
 
 
 def test_practice_and_rewards_validate_real_progress_and_clear_all_data(space: Space) -> None:
@@ -403,8 +742,9 @@ def test_egg_rebinding_once_per_completion_and_weekly_area_snapshots(space: Spac
             space.put("/egg", goal_id=other)
             gid = other
         event = uuid4().hex
-        for _ in range(2):
-            space.post(f"/goals/{gid}/complete", submission_id=event)
+        for attempt in range(2):
+            receipt = space.post(f"/goals/{gid}/complete", submission_id=event)
+            assert receipt.get("hatched", False) == (n == 6 and attempt == 0)
         assert space.get()["egg"]["count"] == n + 1
         if n == 2:
             item = next(r for r in space.get("/rewards")["weekly"] if "饮食" in r["title"])

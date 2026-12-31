@@ -1,6 +1,7 @@
 """Calendar and event rules for personal goals. Callers hold the account lock on writes."""
 
 import secrets
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -132,6 +133,52 @@ def plan_at(db: Session, goal: DailyGoal, day: date) -> GoalPlan:
     )
 
 
+def _effective_goal(goal: DailyGoal, plan: GoalPlan | None) -> DailyGoal:
+    """Read the whole schedule for one date without changing the latest saved goal."""
+    if plan is None:
+        return goal
+    return goal.model_copy(update={key: getattr(plan, key) for key in SCHEDULE})
+
+
+def _has_later_plan(db: Session, goal: DailyGoal, day: date) -> bool:
+    return (
+        db.exec(
+            select(col(GoalPlan.day))
+            .where(GoalPlan.goal_id == goal.id, GoalPlan.day > day)
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def _action_plan(db: Session, goal: DailyGoal, day: date) -> GoalPlan:
+    """Older writers update only DailyGoal, which remains authoritative on the latest date."""
+    plan = plan_at(db, goal, day)
+    if any(getattr(plan, key) != getattr(goal, key) for key in SCHEDULE) and not _has_later_plan(
+        db, goal, day
+    ):
+        return plan.model_copy(update={key: getattr(goal, key) for key in SCHEDULE})
+    return plan
+
+
+def _snapshot(plan: GoalPlan, day: date) -> GoalProgress:
+    return GoalProgress(
+        goal_id=plan.goal_id, day=day, title=plan.title, area=plan.area, target=plan.target
+    )
+
+
+def progress_for_edit(db: Session, goal: DailyGoal, day: date) -> GoalProgress | None:
+    """Freeze an old completion before its only copy of today's plan is overwritten."""
+    record = db.get(GoalProgress, (goal.id, day))
+    if record is None and db.get(CheckIn, (goal.id, day)) is not None:
+        record = _snapshot(_action_plan(db, goal, day), day)
+        # The pre-counter ledger always settled these check-ins under 日常.
+        record.area = "日常"
+        record.count = record.target
+        db.add(record)
+    return record
+
+
 def preserve_legacy_plan(db: Session, goal: DailyGoal, day: date) -> None:
     """Capture an old goal's initial settings before the first upgraded write changes them."""
     if goal.start_day < day and db.get(GoalPlan, (goal.id, goal.start_day)) is None:
@@ -143,14 +190,7 @@ def save_plan(
 ) -> None:
     """Record schedule changes under the same lock as the legacy DailyGoal."""
     assert goal.id is not None
-    if (
-        day < goal.start_day
-        or db.exec(
-            select(col(GoalPlan.day))
-            .where(GoalPlan.goal_id == goal.id, GoalPlan.day > day)
-            .limit(1)
-        ).first()
-    ):
+    if day < goal.start_day or _has_later_plan(db, goal, day):
         raise HTTPException(409, "目标日期已更新，请刷新后再试")
     plan = plan_at(db, goal, day)
     if plan.day != day:
@@ -163,6 +203,15 @@ def save_plan(
                 setattr(plan, key, options[key])
         if "focus" in options:
             if options["focus"]:
+                # A second device may have backfilled today from a later time zone.
+                counter = db.get(GoalProgress, (goal.id, day))
+                if (
+                    (counter is not None and counter.backfilled)
+                    or not scheduled_today(db, goal, day)
+                    or db.get(CheckIn, (goal.id, day)) is not None
+                    or profile(db, goal.user_id, save=False).paused
+                ):
+                    raise HTTPException(422, "只有今天待做的小事才能设为今日重点")
                 owned = select(DailyGoal.id).where(DailyGoal.user_id == goal.user_id)
                 db.execute(
                     update(GoalPlan)
@@ -182,6 +231,12 @@ _PLAN_DAY = (
     .where(col(GoalPlan.goal_id) == col(DailyGoal.id), col(GoalPlan.day) <= _DAY)
     .correlate(DailyGoal)
     .scalar_subquery()
+)
+_LATER_PLAN = (
+    select(col(GoalPlan.day))
+    .where(col(GoalPlan.goal_id) == col(DailyGoal.id), col(GoalPlan.day) > _DAY)
+    .correlate(DailyGoal)
+    .exists()
 )
 # The counter can return to its old value after an undo on another device.
 # A revision derived from committed event receipts still moves forward.
@@ -204,6 +259,7 @@ _GOALS = (
         GoalPlan,
         GoalProgress,
         func.coalesce(_REVISIONS.c.revision, 0),
+        _LATER_PLAN,
     )
     .join_from(DailyGoal, Companion)
     .outerjoin(_REVISIONS, _REVISIONS.c.goal_id == col(DailyGoal.id))
@@ -226,7 +282,13 @@ _GOALS = (
     .order_by(func.coalesce(GoalPlan.sort_order, 0), col(DailyGoal.id))
 )
 _HOME_GOALS = _GOALS.where(
-    or_(col(DailyGoal.finished).is_(False), col(CheckIn.goal_id).is_not(None))
+    or_(
+        case(
+            (_LATER_PLAN, func.coalesce(GoalPlan.finished, DailyGoal.finished)),
+            else_=col(DailyGoal.finished),
+        ).is_(False),
+        col(CheckIn.goal_id).is_not(None),
+    )
 )
 
 
@@ -234,6 +296,7 @@ def can_undo(record: GoalProgress | None) -> bool:
     """Only the latest still-unsettled action can be undone during its short window."""
     return bool(
         record
+        and not record.backfilled
         and record.count
         and record.undo_until
         and as_utc(record.undo_until) >= datetime.now(UTC)
@@ -246,12 +309,15 @@ def order_goals(db: Session, pet: Companion, day: date, ids: list[int]) -> None:
         _HOME_GOALS, {"uid": pet.user_id, "day": day, "yesterday": day - ONE_DAY}
     ).all()
     selected = set(ids)
-    visible = {
-        goal.id
-        for goal, today, yesterday, *_ in rows
-        if (today is not None and not (goal.finished and goal.weekdays))
-        or _scheduled(goal, day, yesterday is not None)
-    }
+    visible = set()
+    for original, today, yesterday, _, plan, record, _, later in rows:
+        if record and record.backfilled:
+            continue
+        goal = _effective_goal(original, plan) if later else original
+        if (today is not None and not (goal.finished and goal.weekdays)) or _scheduled(
+            goal, day, yesterday is not None
+        ):
+            visible.add(goal.id)
     if len(selected) != len(ids) or not selected <= visible or profile(db, pet.user_id).paused:
         raise HTTPException(409, "清单已更新，请刷新后再排序")
     replacement = iter(ids)
@@ -261,13 +327,12 @@ def order_goals(db: Session, pet: Companion, day: date, ids: list[int]) -> None:
     }
     for goal, _, _, _, plan, *_ in rows:
         order = positions[goal.id]
-        if plan and plan.sort_order == order:
+        if day < goal.start_day or (plan and plan.sort_order == order):
             continue
-        if not plan or plan.day != day:
-            values = {key: getattr(plan, key) for key in PLAN_FIELDS} if plan else {}
-            plan = GoalPlan(
-                goal_id=goal.id, day=day, **values, **{k: getattr(goal, k) for k in SCHEDULE}
-            )
+        if not plan:
+            plan = GoalPlan(goal_id=goal.id, day=day, **{k: getattr(goal, k) for k in SCHEDULE})
+        elif plan.day != day:
+            plan = GoalPlan(**{**plan.model_dump(), "day": day})
         plan.sort_order = order
         db.add(plan)
 
@@ -284,24 +349,50 @@ def goal_views(
     params = {"uid": pet.user_id, "day": day, "yesterday": day - ONE_DAY}
     rows = db.execute(_GOALS if history else _HOME_GOALS, params=params).all()
     goals = []
-    for original, today, yesterday, _, plan, record, revision in rows:
-        goal = original
-        if history and plan:
-            goal = original.model_copy(update={key: getattr(plan, key) for key in SCHEDULE})
+    for original, today, yesterday, _, plan, record, revision, later in rows:
+        goal = _effective_goal(original, plan) if history or later else original
         backfilled = bool(record and record.backfilled)
         done = today is not None or (history and backfilled)
         scheduled = _scheduled(goal, day, yesterday is not None)
+        # Finishing a one-off would overwrite a newer schedule. The write endpoint
+        # disallows it, so don't offer it as today's action on an older device.
+        if not history and later and not goal.weekdays:
+            scheduled = False
         skipped = goal.skipped_day == day
         if history and not (done or scheduled or skipped or (record and record.count)):
             continue
-        target = record.target if record else (plan.target if plan else 1)
+        target = plan.target if plan else 1
+        if record and (history or not backfilled):
+            target = record.target
+        recorded = {}
+        area = plan.area if plan else "日常"
+        if today is not None and not record:
+            if history:
+                area = "日常"
+            elif area != "日常":
+                recorded = {"recorded_title": goal.title, "recorded_area": "日常"}
+        if (
+            not history
+            and record
+            and (record.count or backfilled)
+            and (record.title != goal.title or record.area != area)
+        ):
+            # A rename affects the plan, not the first check-in used for rewards.
+            recorded = {"recorded_title": record.title, "recorded_area": record.area}
         goals.append(
             {
                 **goal.model_dump(),
+                **recorded,
+                "can_bind_egg": bool(
+                    original.weekdays
+                    and original.start_day <= day
+                    and not original.finished
+                    and not original.paused
+                ),
                 "title": record.title if history and record else goal.title,
-                "area": record.area if history and record else (plan.area if plan else "日常"),
+                "area": record.area if history and record else area,
                 "period": plan.period if plan else "anytime",
-                "focus": bool(plan and plan.focus_day == day),
+                "focus": bool(plan and plan.focus_day == day and not backfilled),
                 "sort_order": plan.sort_order if plan else 0,
                 "target": target,
                 "count": target if done else (record.count if record and not backfilled else 0),
@@ -310,7 +401,7 @@ def goal_views(
                 "skipped": skipped,
                 "backfilled": backfilled,
                 "done": done,
-                "visible": not paused and (done or scheduled),
+                "visible": not paused and (done or (scheduled and not backfilled)),
             }
         )
     return goals, rows[0][3] if rows else pet.experience
@@ -327,13 +418,11 @@ def backfill(db: Session, goal: DailyGoal, day: date, today: date) -> None:
     if record and record.backfilled:
         return
     plan = plan_at(db, goal, day)
-    past = goal.model_copy(update={key: getattr(plan, key) for key in SCHEDULE})
+    past = _effective_goal(goal, plan)
     partial = record and 0 < record.count < record.target
     if not partial and not scheduled_today(db, past, day) and past.skipped_day != day:
         raise HTTPException(409, "那一天没有安排这件小事")
-    record = record or GoalProgress(
-        goal_id=goal.id, day=day, title=plan.title, area=plan.area, target=plan.target
-    )
+    record = record or _snapshot(plan, day)
     record.backfilled = True
     record.undo_until = None
     db.add(record)
@@ -395,6 +484,54 @@ def update_energy(db: Session, uid: int, day: date) -> None:
         db.delete(earned)
 
 
+_COMPLETIONS = (
+    sa_select(col(CheckIn.goal_id), col(CheckIn.day))
+    .join_from(CheckIn, DailyGoal)
+    .outerjoin(
+        GoalProgress,
+        and_(
+            col(GoalProgress.goal_id) == col(CheckIn.goal_id),
+            col(GoalProgress.day) == col(CheckIn.day),
+        ),
+    )
+)
+# Recover the title on the check-in date. Legacy awards were always issued under
+# 日常, even if a different plan area was selected after the reward was paid.
+_LEGACY_PLAN_DAY = (
+    select(func.max(GoalPlan.day))
+    .where(col(GoalPlan.goal_id) == col(CheckIn.goal_id), col(GoalPlan.day) <= col(CheckIn.day))
+    .correlate(CheckIn)
+    .scalar_subquery()
+)
+_WEEKLY_COMPLETIONS = _COMPLETIONS.outerjoin(
+    GoalPlan,
+    and_(
+        col(GoalProgress.goal_id).is_(None),
+        col(GoalPlan.goal_id) == col(CheckIn.goal_id),
+        col(GoalPlan.day) == _LEGACY_PLAN_DAY,
+    ),
+)
+
+
+def _completed_area() -> ColumnElement[str]:
+    return func.coalesce(GoalProgress.area, "日常")
+
+
+def completed_goals(
+    db: Session, uid: int, start: date, end: date
+) -> Iterator[tuple[date, str, str]]:
+    """Yield the original date, area and title of each rewarded completion."""
+    rows = db.execute(
+        _WEEKLY_COMPLETIONS.add_columns(
+            _completed_area(), func.coalesce(GoalProgress.title, GoalPlan.title, DailyGoal.title)
+        )
+        .where(col(DailyGoal.user_id) == uid, col(CheckIn.day).between(start, end))
+        .order_by(col(CheckIn.day), col(CheckIn.goal_id))
+    )
+    for _, day, area, title in rows:
+        yield day, area, title
+
+
 def settle(
     db: Session,
     uid: int,
@@ -413,20 +550,12 @@ def settle(
         col(CheckIn.day),
         col(CheckIn.goal_id),
     )
-    candidates = (
-        sa_select(col(CheckIn.goal_id), col(CheckIn.day))
-        .join_from(CheckIn, DailyGoal)
-        .outerjoin(
-            GoalProgress,
-            and_(
-                col(GoalProgress.goal_id) == col(CheckIn.goal_id),
-                col(GoalProgress.day) == col(CheckIn.day),
-            ),
-        )
-        .where(col(DailyGoal.user_id) == uid, col(CheckIn.day).between(start, end))
-    )
+    candidates = _COMPLETIONS
     if area is not None:
-        candidates = candidates.where(func.coalesce(GoalProgress.area, "日常") == area)
+        candidates = _WEEKLY_COMPLETIONS.where(_completed_area() == area)
+    candidates = candidates.where(
+        col(DailyGoal.user_id) == uid, col(CheckIn.day).between(start, end)
+    )
     if monthly:
         earned = (
             select(col(EnergyDay.day))
@@ -463,36 +592,36 @@ def check_in(
     day: date,
     *,
     has_event: bool,
-) -> bool:
-    """Increment once per receipt. Only reaching the target writes the legacy check-in."""
+) -> GoalProgress | None:
+    """Return the advanced counter, or None when this goal was already completed."""
     assert goal.id is not None
     if db.get(CheckIn, (goal.id, day)):
-        return False
+        return None
     row = profile(db, pet.user_id)
-    if row.paused or not scheduled_today(db, goal, day):
+    plan = _action_plan(db, goal, day)
+    if not plan.weekdays and _has_later_plan(db, goal, day):
+        raise HTTPException(409, "目标日期已更新，请刷新后再试")
+    if row.paused or not scheduled_today(db, _effective_goal(goal, plan), day):
         raise HTTPException(409, "这个目标今天未安排")
     record = db.get(GoalProgress, (goal.id, day))
     if not record:
-        plan = plan_at(db, goal, day)
-        record = GoalProgress(
-            goal_id=goal.id, day=day, title=goal.title, area=plan.area, target=plan.target
-        )
+        record = _snapshot(plan, day)
         db.add(record)
-    if record.target > 1 and not has_event:
-        raise HTTPException(422, "多次目标需要本次打卡编号")
     if record.backfilled:
         raise HTTPException(409, "已补记的日期不能再次领取进度")
+    if record.target > 1 and not has_event:
+        raise HTTPException(422, "多次目标需要本次打卡编号")
     record.count += 1
     record.undo_until = datetime.now(UTC) + UNDO_WINDOW
     if record.count < record.target:
-        return False
+        return record
     db.add(CheckIn(goal_id=goal.id, day=day))
     pet.experience += 1
-    if not goal.weekdays:
+    if not plan.weekdays:
         preserve_legacy_plan(db, goal, day)
         goal.finished = True
         save_plan(db, goal, day)
-    if goal.weekdays and row.egg_goal == goal.id and not row.hatchling:
+    if plan.weekdays and row.egg_goal == goal.id and not row.hatchling:
         record.egg_credit = True
         row.egg_count += 1
         if row.egg_count == HATCH_AT:
@@ -510,7 +639,7 @@ def check_in(
                 .values(undo_until=None)
             )
     update_energy(db, pet.user_id, day)
-    return True
+    return record
 
 
 def undo(db: Session, pet: Companion, goal: DailyGoal, day: date) -> None:
@@ -529,7 +658,7 @@ def undo(db: Session, pet: Companion, goal: DailyGoal, day: date) -> None:
     if check:
         db.delete(check)
         pet.experience -= 1
-        if not goal.weekdays:
+        if not _action_plan(db, goal, day).weekdays:
             goal.finished = False
             save_plan(db, goal, day)
         if record.egg_credit:

@@ -6,10 +6,10 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
-from sqlalchemy import and_, or_
+from sqlalchemy import or_
 from sqlmodel import Session, col, select
 
-from app.models.personal import CareEvent, CheckIn, DailyGoal, EnergyDay, GoalProgress, StarEntry
+from app.models.personal import CareEvent, EnergyDay, StarEntry
 from app.models.user import User
 from app.services import personal_progress as progress
 from app.services import personal_service as service
@@ -40,24 +40,11 @@ def _reference(day: date, key: str) -> str:
 
 def _week(db: Session, uid: int, monday: date, day: date) -> tuple[bool, dict[str, list[str]]]:
     """Use immutable completion snapshots. Renames cannot fund the same check-in twice."""
-    rows = db.exec(
-        select(col(CheckIn.day), DailyGoal.title, GoalProgress.area, GoalProgress.title)
-        .join_from(CheckIn, DailyGoal)
-        .outerjoin(
-            GoalProgress,
-            and_(
-                col(GoalProgress.goal_id) == col(CheckIn.goal_id),
-                col(GoalProgress.day) == col(CheckIn.day),
-            ),
-        )
-        .where(DailyGoal.user_id == uid, col(CheckIn.day).between(monday, day))
-        .order_by(col(CheckIn.day), col(CheckIn.goal_id))
-    )
     completed = False
     areas: dict[str, list[str]] = {}
-    for when, title, area, snapshot in rows:
+    for when, area, title in progress.completed_goals(db, uid, monday, day):
         completed |= when == day
-        areas.setdefault(area or "日常", []).append(snapshot or title)
+        areas.setdefault(area, []).append(title)
     return completed, areas
 
 

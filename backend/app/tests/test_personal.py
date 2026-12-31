@@ -246,6 +246,10 @@ def test_old_goal_and_journey_ids_are_invalid_after_readoption(client: TestClien
         return gid, jid
 
     old_goal, old_trip = start()
+    assert client.delete(base, headers={**headers, "X-Journal-Proof": proof}).status_code == 409
+    proof = client.post(
+        "/api/auth/login?journal=true", json={"phone": "13800000001", "code": "123456"}
+    ).json()["access_token"]
     client.delete(base, headers={**headers, "X-Journal-Proof": proof}).raise_for_status()
     new_goal, new_trip = start()
     assert new_goal != old_goal and new_trip != old_trip
@@ -344,11 +348,21 @@ def test_late_response_preserves_the_trip_that_awarded_a_keepsake(
     db.add(another)
     db.commit()
     respond(another.id, 0)
-    client.post(base + "/equip/find_0", headers=headers).raise_for_status()
+    place = base + "/equip/find_0?expected_keepsake="
+    assert client.post(place, headers=headers).json()["changed"] is True
+    assert client.post(place, headers=headers).json()["changed"] is False
+    assert (
+        client.post(base + "/equip/find_1?expected_keepsake=", headers=headers).status_code == 409
+    )
     room = client.get(base, headers=headers, params={"journey_limit": 1}).json()
     assert room["last_memory"]["id"] == another.id
     assert (room["keepsake_memory"]["id"], room["keepsake_memory"]["answer"]) == (first_claim, 1)
-    client.post(base + "/equip/find_0?wear=false", headers=headers).raise_for_status()
+    replace = client.post(base + "/equip/find_1?expected_keepsake=find_0", headers=headers)
+    assert replace.json()["changed"] is True
+    replaced = client.get(base, headers=headers).json()
+    assert replaced["equipped"] == ["find_1"]
+    assert "find_0" in replaced["owned"]
+    client.post(base + "/equip/find_1?wear=false", headers=headers).raise_for_status()
     assert client.get(base, headers=headers).json()["keepsake_memory"] is None
 
 
